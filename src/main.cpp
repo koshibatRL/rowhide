@@ -13,7 +13,8 @@
 //   rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
 //                                            those of the program, the others are source files; the
 //                                            text is the first one in TOKENS
-//   rowhide drop MODEL                       makes macOS forget its copy of the file in memory
+//   rowhide drop MODEL                       makes macOS forget its copy of the file in memory,
+//                                            and prints the share that stays
 // With --share S before all that, only a share S of the experts stays in memory (0 to 1).
 // TOKENS is a file with the ids of the tokens, separated by spaces, one text per line.
 #include <mach/mach_time.h>
@@ -175,7 +176,7 @@ int main(int argc, char **argv) try {
     return 2;
   }
   if (what == "drop") {
-    if (rowhide::drop_from_cache(argv[2]) > 0) throw std::runtime_error("macOS keeps the file");
+    std::printf("%.4f\n", rowhide::drop_from_cache(argv[2]));
     return 0;
   }
   const Gguf file(argv[2]);

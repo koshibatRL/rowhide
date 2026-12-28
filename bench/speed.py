@@ -91,12 +91,12 @@ def llama(program: str, model: str, cache: int, texts: list[list[int]]) -> list[
     rows = []
     with server(program, model, cache):
         for text in texts:
-            if cache:
-                say(ROWHIDE, "drop", model)
+            kept = float(say(ROWHIDE, "drop", model)) if cache else 1
             how = {"prompt": text, "n_predict": COUNT, "temperature": 0, "ignore_eos": True}
             got = call("/completion", how | {"cache_prompt": False, "return_tokens": True})
             assert got["timings"]["predicted_n"] == COUNT
-            rows.append({"ms": got["timings"]["predicted_ms"] / COUNT, "tokens": got["tokens"]})
+            ms = got["timings"]["predicted_ms"] / COUNT
+            rows.append({"ms": ms, "tokens": got["tokens"], "kept": kept})
     return rows
 
 
@@ -169,6 +169,11 @@ def report(share: float, rows: list[dict[str, Any]]) -> None:
     print(
         f"  the first tokens are the same, on average {mean(list(map(float, same))):.0f} of {COUNT}"
     )
+    if share < 1:
+        kept = max(r["kept"] for r in rows if "kept" in r)
+        print(
+            f"  macOS kept at most {kept:.1%} of the file in memory before an answer of llama.cpp"
+        )
     busy = max(r["busy"] for r in rows)
     print(f"  other programs needed at most {busy:.0f}% of a core before a run")
 
