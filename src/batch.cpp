@@ -210,8 +210,9 @@ void Batch::count_uses() {
       const int at = t * MOST_CHOSEN + c;
       const auto expert = static_cast<size_t>(names[at]);
       std::vector<int> &by = named.at(expert);
-      // It happens if the scores are no numbers. The lists would become too long for their memory.
-      if (!by.empty() && by.back() == t) throw std::runtime_error("a step names an expert twice");
+      if (!by.empty() && by.back() == t) {  // the lists would become too long for their memory
+        throw std::runtime_error("the scores of the experts are no numbers; is the model broken?");
+      }
       by.push_back(t);
       uses[expert].push_back({t, weights[at].weight});
     }

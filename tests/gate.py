@@ -64,13 +64,18 @@ class Mutant:
     # this one (the last is needed if it only shows when the engine writes ahead or needs the SSD),
     # and the others are programs with arguments.
     test: str = "reading"
-    says: str = ""  # a part of the message, if the engine notices it by itself
+    says: tuple[str, ...] = ()  # parts of messages, one of which comes if the engine notices it
 
 
 OWN = ("reading", "many", "writing")  # tests, see Mutant
 
-# What the engine says if it gets numbers that are none, at the end or when it chooses experts
-NONE, TWICE = "the scores are no numbers", "a step names an expert twice"
+# What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
+# one token or for many
+NONE = (
+    "the scores are no numbers",
+    "a step names an expert twice",
+    "the scores of the experts are no numbers",
+)
 
 MUTANTS = [
     Mutant("no eps", "/width + eps)", "/width)"),
@@ -116,7 +121,7 @@ MUTANTS = [
         "chosen[i].down = unit(1);",
         "model.cpp",
         "writing",
-        TWICE,
+        NONE,
     ),
     Mutant(
         "no waiting for the SSD",
@@ -125,7 +130,7 @@ MUTANTS = [
         "",
         "model.cpp",
         "writing",
-        "a step has to wait for the one before",
+        ("a step has to wait for the one before",),
     ),
     Mutant(
         "the SSD is not awaited in the store",
@@ -144,7 +149,7 @@ MUTANTS = [
         '? static_cast<uint64_t>(integer("general.alignment")) : 32',
         "? uint64_t{32} : 32",
         "gguf.cpp",
-        says="does not begin where the one before it ends",
+        says=("does not begin where the one before it ends",),
     ),
     Mutant(
         "too many threads",
@@ -286,7 +291,7 @@ MUTANTS = [
         "while (!flights.empty())",
         "batch.cpp",
         "many",
-        "the scores are no numbers",
+        NONE,
     ),
     Mutant(
         "no waiting for a sweep",
@@ -294,7 +299,7 @@ MUTANTS = [
         "",
         "store.cpp",
         "many",
-        "the scores are no numbers",
+        NONE,
     ),
     Mutant(
         "more experts than there are spare slots",
@@ -302,7 +307,7 @@ MUTANTS = [
         "",
         "batch.cpp",
         "many",
-        "the engine hangs",
+        ("the engine hangs",),
     ),
     Mutant(
         "a long text loses its end",
@@ -332,7 +337,7 @@ MUTANTS = [
         "NEVER : NEVER",
         "kernels.metal",
         "many",
-        TWICE,
+        NONE,
     ),
     Mutant(
         "read ahead for nothing",
@@ -413,18 +418,20 @@ def engine(version: Version, *arguments: str | Path) -> str:
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     patience = None if version == Version() else 60  # a broken one may never end
-    try:
-        done = subprocess.run(
-            [version.program, *arguments],
-            capture_output=True,
-            text=True,
-            env=environment,
-            timeout=patience,
-        )
-    except subprocess.TimeoutExpired as late:
-        if b"waiting until another program" in (late.stderr or b""):
-            raise RuntimeError("another program uses the GPU, so this says nothing") from None
-        raise EngineError("the engine hangs") from None
+    while True:
+        try:
+            done = subprocess.run(
+                [version.program, *arguments],
+                capture_output=True,
+                text=True,
+                env=environment,
+                timeout=patience,
+            )
+            break
+        except subprocess.TimeoutExpired as late:
+            # If it had to wait for another program, that says nothing. Then it gets another try.
+            if b"waiting until another program" not in (late.stderr or b""):
+                raise EngineError("the engine hangs") from None
     if done.returncode != 0:
         raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
     return done.stdout
@@ -650,7 +657,7 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = check_writing(version, case, folder)
         except EngineError as error:
             print("   ", str(error).strip()[:300], flush=True)
-            return bool(mutant.says) and mutant.says in str(error)  # else, who knows why
+            return any(part in str(error) for part in mutant.says)  # else, who knows why
         if not good:
             return True
     return False

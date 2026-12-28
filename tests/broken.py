@@ -411,7 +411,8 @@ def lfm_ways() -> Iterator[Way]:
     yield Way("no words", model.matrix("token_embd.weight", shape=(WIDTH, 0)))
     empty = model.setting("tokenizer.ggml.tokens", [])
     yield Way("an empty table of words", empty, command="tokens")
-    yield Way("a number that is none", model.matrix("blk.1.attn_norm.weight", mean=math.nan))
+    for name in ("blk.1.attn_norm.weight", "token_embd_norm.weight"):  # one that experts see, too
+        yield Way(f"{name} has a number that is none", model.matrix(name, mean=math.nan))
 
 
 def minicpm_ways() -> Iterator[Way]:
@@ -492,15 +493,16 @@ class Answer:
 
 
 def ask(command: list[str | Path]) -> Answer:
-    """Runs the engine. If it takes too long, it may have waited for another program's model."""
-    for _ in range(2):
+    """Runs the engine. The time that it waits for another program's model does not count."""
+    while True:
         try:
             done = subprocess.run(command, capture_output=True, text=True, timeout=SECONDS)
             return Answer(done.returncode, done.stdout, done.stderr)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as late:
+            if b"waiting until another program" not in (late.stderr or b""):
+                return Answer(None, "", "")
             with LOCK.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)  # until the others have finished
-    return Answer(None, "", "")
 
 
 def run(way: Way, folder: Path) -> Answer:
