@@ -66,7 +66,8 @@ size_t row_bytes(Format format, int64_t weights) {
     case Format::kQ4K: block = 256, bytes = 144; break;
     case Format::kQ6K: block = 256, bytes = 210; break;
     default:
-      throw std::runtime_error("unknown format " + std::to_string(static_cast<uint32_t>(format)));
+      throw std::runtime_error("unknown format " + std::to_string(static_cast<uint32_t>(format)) +
+                               "; only files in Q4_K_M work");
   }
   if (weights < 0 || weights % block != 0) throw std::runtime_error("a row ends within a block");
   if (weights >> 40 != 0) throw std::runtime_error("a row is too long");

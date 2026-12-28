@@ -1,6 +1,6 @@
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py39"  # that of the command line tools
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "PLC0415"]

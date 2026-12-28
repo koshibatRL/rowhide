@@ -5,7 +5,8 @@ using namespace metal;
 // before the last thread of this one is done, which costs about 1 to 2 us. So a stage does as much
 // as it can while the values lie in registers: the residual sum and a part of the next norm, too.
 //
-// Three habits come from measurements on an M2 Pro, see docs/report.md:
+// Three habits come from measurements on an M2 Pro, see
+// https://github.com/koshibatRL/dram-per-token/blob/main/docs/report.md:
 //   - A thread waits about 0.5 us for a load, whether it is one or many, so the loads come first.
 //   - A thread takes 32 weights of each row at a time. With 64, the registers overflow.
 //   - Integers below 1024 are used as halves without a conversion, see small_halves.

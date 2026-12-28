@@ -11,6 +11,8 @@ program llama-server of llama.cpp b13728. Leave the computer alone while this ru
 charger.
 """
 
+from __future__ import annotations
+
 import fcntl
 import json
 import random

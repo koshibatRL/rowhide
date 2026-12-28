@@ -19,6 +19,8 @@ These changes are missing on purpose, because the model is as good as before:
   - square matrices with width and rows swapped
 """
 
+from __future__ import annotations
+
 import fcntl
 import json
 import math
@@ -34,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
+from typing import Union
 
 ENGINE = Path(__file__).resolve().parent.parent / "build" / "rowhide"
 LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
@@ -49,7 +52,7 @@ IN_BLOCK = {F32: 1, F16: 1, Q4_K: 256, Q6_K: 256}
 ALIGN = 32
 MARKS = ["<s>", "</s>", "<|im_start|>", "<|im_end|>"]  # the first tokens; the others are letters
 
-type Value = bool | int | float | str | list[int] | list[str]
+Value = Union[bool, int, float, str, list[int], list[str]]
 
 
 @dataclass(frozen=True)
@@ -73,23 +76,23 @@ class Model:
         [found] = [matrix for matrix in self.matrices if matrix.name == name]
         return found
 
-    def setting(self, name: str, value: Value) -> "Model":
+    def setting(self, name: str, value: Value) -> Model:
         """With another value for a setting that is there."""
         key = name if name in self.settings else f"{self.kind}.{name}"
         assert key in self.settings and self.settings[key] != value
         return replace(self, settings={**self.settings, key: value})
 
-    def matrix(self, old: str, **changes: object) -> "Model":
+    def matrix(self, old: str, **changes: object) -> Model:
         """With other facts about one matrix."""
         new = replace(self.find(old), **changes)  # type: ignore[arg-type]
         assert new != self.find(old)
         return replace(self, matrices=tuple(new if m.name == old else m for m in self.matrices))
 
-    def without(self, name: str) -> "Model":
+    def without(self, name: str) -> Model:
         gone = self.find(name)
         return replace(self, matrices=tuple(m for m in self.matrices if m is not gone))
 
-    def plus(self, matrix: Matrix) -> "Model":
+    def plus(self, matrix: Matrix) -> Model:
         return replace(self, matrices=(*self.matrices, matrix))
 
 
@@ -575,7 +578,8 @@ def main() -> int:
             return 1
         with ThreadPoolExecutor(AT_ONCE) as pool:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
-    bad = [(way.name, what) for way, what in zip(ways, faults, strict=True) if what]
+    assert len(faults) == len(ways)
+    bad = [(way.name, what) for way, what in zip(ways, faults) if what]
     for name, what in bad:
         print(f"{name}: {what}")
     if bad:

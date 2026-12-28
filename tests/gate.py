@@ -14,6 +14,8 @@ result, see tests/reference.cpp. Then the engine goes on writing. It passes if
 With --mutants, it breaks the engine in many small ways instead, and each of them has to fail.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -22,9 +24,10 @@ import subprocess
 import sys
 import tempfile
 from array import array
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src"
@@ -111,6 +114,13 @@ class Version:
     kernels: Path | None = None
 
 
+def together(*lists: Sequence[Any]) -> Iterator[Any]:
+    """zip() that notices if something is missing; its own way to do so needs Python 3.10"""
+    if len({len(each) for each in lists}) != 1:
+        raise ValueError("lists of different lengths")
+    return zip(*lists)
+
+
 def make(folder: Path, *targets: str) -> None:
     """Brings programs up to date with their sources."""
     jobs = f"-j{os.cpu_count() or 1}"
@@ -175,7 +185,7 @@ def run(
     write_lines(places, wanted or [list(range(len(text))) for text in texts])
     engine(version, "--share", str(share), "scores", model, tokens, scores, trace, places)
     with scores.open("rb") as a, trace.open("rb") as b:
-        return list(zip(pieces(a, wanted or texts), pieces(b, texts), strict=True))
+        return list(together(pieces(a, wanted or texts), pieces(b, texts)))
 
 
 def write_lines(path: Path, lines: list[list[int]]) -> None:
@@ -200,7 +210,7 @@ def check(
 ) -> bool:
     """Lets the reference check the engine. Stops at the first token that is wrong."""
     good = True
-    for path, text in zip(TEXTS, texts, strict=True):  # a broken engine fails at a short one
+    for path, text in together(TEXTS, texts):  # a broken engine fails at a short one
         wanted = positions(len(text), everything)
         [ours] = run(version, model, [text], folder, [wanted])
         files = [folder / name for name in ("text", "ours", "did")]
@@ -239,11 +249,11 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
     write_lines(files[0], texts)
     out = engine(version, "write", model, files[0], str(WRITTEN), *files[1:])
     written = [json.loads(line)["tokens"] for line in out.splitlines()]
-    longer = [text + more for text, more in zip(texts, written, strict=True)]
+    longer = [text + more for text, more in together(texts, written)]
     ends = [path.read_bytes() for path in files[1:]]
     first = run(version, model, longer, folder)
     best = 0
-    for text, more, (raw, _) in zip(texts, written, first, strict=True):
+    for text, more, (raw, _) in together(texts, written, first):
         scores = array("f", raw)
         words = len(scores) // (len(text) + len(more))
         for i, token in enumerate(more, len(text) - 1):
@@ -251,10 +261,8 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
             best += row[token] == max(row)
     total = WRITTEN * len(texts)
     parts = [
-        b"".join(
-            each[-(len(each) // len(text)) :] for each, text in zip(all_of, longer, strict=True)
-        )
-        for all_of in zip(*first, strict=True)
+        b"".join(each[-(len(each) // len(text)) :] for each, text in together(all_of, longer))
+        for all_of in together(*first)
     ]
     good = best == total and parts == ends
     print(f"    writes the best token {best} of {total} times,", end=" ")
