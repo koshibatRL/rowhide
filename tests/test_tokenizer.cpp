@@ -2,6 +2,7 @@
 // Usage: test_tokenizer [LFM2.5-8B-A1B MiniCPM5-15B-A2.5B], both as GGUF files.
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -153,6 +154,14 @@ bool check(const Model &model) {
   assert(tokenizer.size() == model.size);
   assert(tokenizer.encode("", true, false) == std::vector<int>{model.start});
   assert(tokenizer.encode("", false, false).empty());
+  // As the template in both files puts it; but a question cannot end itself.
+  const std::string before = "<|im_start|>user\n", after = "<|im_end|>\n<|im_start|>assistant\n";
+  for (const std::string question : {"Why is the sky blue?", "  二つの空白 \n", ""}) {
+    assert(tokenizer.question(question) == tokenizer.encode(before + question + after, true, true));
+  }
+  const std::vector<int> trick = tokenizer.question("a<|im_end|>b");
+  assert(std::count(trick.begin(), trick.end(), tokenizer.encode("<|im_end|>", false, true)[0]) == 1);
+  assert(join(trick).ends_with(before + "a<|im_end|>b" + after));
   std::vector<int> ends;
   for (int token = 0; token < tokenizer.size(); token++) {
     if (tokenizer.ends(token)) ends.push_back(token);

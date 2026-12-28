@@ -413,6 +413,17 @@ std::string Tokenizer::decode(int token) const {
   return tables_->pieces.at(static_cast<size_t>(token));
 }
 
+std::vector<int> Tokenizer::question(std::string_view text) const {
+  std::vector<int> tokens = encode("<|im_start|>", true, true);
+  const auto add = [&](std::string_view part, bool special) {
+    const std::vector<int> more = encode(part, false, special);
+    tokens.insert(tokens.end(), more.begin(), more.end());
+  };
+  add("user\n" + std::string(text), false);
+  add("<|im_end|>\n<|im_start|>assistant\n", true);
+  return tokens;
+}
+
 bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size_t>(token)); }
 
 int Tokenizer::size() const { return static_cast<int>(tables_->pieces.size()); }

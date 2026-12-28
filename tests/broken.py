@@ -1,10 +1,11 @@
-"""Does the engine refuse a broken model, instead of crashing or answering something wrong?
+"""Does the engine answer with a good model, and refuse a broken one instead of crashing?
 
     make build/engine && python3 tests/broken.py
 
 Makes two tiny models with random weights, one of each kind that the engine knows, and makes sure
-that it runs them. Then it breaks them, in one place at a time. The engine passes if it refuses
-each of these with a reason, in time. A GPU that fails is no refusal, and "vector" is no reason.
+that it runs them, and prints what it writes as text. Then it breaks them, in one place at a time.
+The engine passes if it refuses each of these with a reason, in time. A GPU that fails is no
+refusal, and "vector" is no reason.
 
 These changes are missing on purpose, because the model is as good as before:
   - a context_length that is too large or odd: it is only a promise, no matrix depends on it, and
@@ -39,12 +40,14 @@ LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
 SECONDS = 20
 AT_ONCE = 2  # engines; each compiles its kernels, and many at once bring the computer to its knees
 WRITTEN = 5  # tokens
+ANSWER = 8  # tokens
 SHARE = 0.5  # of the experts in memory, when the SSD brings the others
 
 WIDTH, HEADS, HIDDEN, WORDS = 256, 4, 512, 1024
 F32, F16, Q4_K, Q6_K = 0, 1, 12, 14  # the numbers of the formats in a file
 IN_BLOCK = {F32: 1, F16: 1, Q4_K: 256, Q6_K: 256}
 ALIGN = 32
+MARKS = ["<s>", "</s>", "<|im_start|>", "<|im_end|>"]  # the first tokens; the others are letters
 
 type Value = bool | int | float | str | list[int] | list[str]
 
@@ -180,12 +183,12 @@ def tiny(kind: str) -> Model:
             "expert_weights_scale": 3.66,
         }
     pairs = [a + b for a in string.ascii_letters for b in string.ascii_letters]
-    words = [chr(code) for code in range(33, 127)] + pairs
+    words = [*MARKS, *(chr(code) for code in range(33, 127)), *pairs]
     table: dict[str, Value] = {
         "model": "gpt2",
         "pre": "lfm2" if lfm else "minicpm5",
         "tokens": words[:WORDS],
-        "token_type": [1] * WORDS,
+        "token_type": [3] * len(MARKS) + [1] * (WORDS - len(MARKS)),
         "merges": ["a b"],
         "bos_token_id": 0,
         "eos_token_id": 1,
@@ -519,6 +522,8 @@ def runs(kind: str, folder: Path) -> bool:
         if answer.code != 0:
             print(f"{kind}: the good model fails, {answer.code}: {answer.error.strip()}")
             return False
+    if not (answers(kind, folder, 1) and answers(kind, folder, SHARE)):
+        return False
     written, again = (json.loads(answer.out)["tokens"] for answer in (whole, part))
     if len(written) != WRITTEN or not all(0 <= t < WORDS for t in written) or written != again:
         print(f"{kind}: the good model writes {written}, and with the SSD {again}")
@@ -526,6 +531,34 @@ def runs(kind: str, folder: Path) -> bool:
     if not text.out.split():
         print(f"{kind}: the good model finds no tokens in a text")
         return False
+    return True
+
+
+def answers(kind: str, folder: Path, share: float) -> bool:
+    """Whether it answers a question with the text of the tokens that it writes for the same ones.
+    Every token but the first ends an answer in turn, so that some answers end early."""
+    model = tiny(kind)
+    words = model.settings["tokenizer.ggml.tokens"]
+    assert isinstance(words, list)
+    path = folder / f"{kind}.gguf"
+    path.write_bytes(gguf(model))
+    (folder / "question").write_text("<|im_start|>user\nab(c<|im_end|>\n<|im_start|>assistant\n")
+    asked = ask([ENGINE, "tokens", path, folder / "question"])
+    (folder / "asked").write_text(asked.out)
+    how: list[str | Path] = [ENGINE, "--share", str(share)]
+    written = ask([*how, "write", path, folder / "asked", str(ANSWER)])
+    if asked.code != 0 or written.code != 0:
+        print(f"{kind}: cannot write after a question: {asked.error}{written.error}")
+        return False
+    tokens = json.loads(written.out)["tokens"]
+    for end in (0, *(tokens.index(t) for t in dict.fromkeys(tokens[1:]) if t >= len(MARKS))):
+        stops = model.setting("tokenizer.ggml.eos_token_id", tokens[end]) if end else model
+        path.write_bytes(gguf(stops))
+        until = tokens[: end or ANSWER]
+        said = ask([*how, "ask", path, "ab(c", str(ANSWER)])
+        if said.code != 0 or said.out != "".join(str(words[t]) for t in until) + "\n":
+            print(f"{kind}: writes {until}, but answers {said.out!r} {said.error}")
+            return False
     return True
 
 
