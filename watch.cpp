@@ -24,8 +24,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace engine {
 namespace {
@@ -44,11 +46,20 @@ struct Sources {
   mach_timebase_info_data_t clock{};
   host_t host = mach_host_self();
   std::vector<io_service_t> disks;  // the internal ones
+  io_service_t gpu = IO_OBJECT_NULL;
   id process = nullptr;  // the NSProcessInfo
   SEL low_power = sel_registerName("isLowPowerModeEnabled");
 };
 
 bool is_text(CFTypeRef value, CFStringRef text) { return value != nullptr && CFEqual(value, text); }
+
+// False if these facts do not tell the number.
+bool get_number(CFTypeRef facts, CFStringRef key, int64_t *number) {
+  if (facts == nullptr || CFGetTypeID(facts) != CFDictionaryGetTypeID()) return false;
+  const void *value = CFDictionaryGetValue(static_cast<CFDictionaryRef>(facts), key);
+  return value != nullptr && CFGetTypeID(value) == CFNumberGetTypeID() &&
+         CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, number);
+}
 
 // The slot for SD cards counts as internal too, but no model is read from there.
 bool is_internal(io_service_t disk) {
@@ -85,6 +96,7 @@ Sources find_sources() {
     }
     IOObjectRelease(drivers);
   }
+  all.gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
   const Class about = objc_getClass("NSProcessInfo");
   if (about != nullptr && class_respondsToSelector(about, all.low_power)) {
     all.process = reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(
@@ -126,14 +138,8 @@ void ask_disks(Note *note) {
     const CFTypeRef statistics = IORegistryEntryCreateCFProperty(
         disk, CFSTR(kIOBlockStorageDriverStatisticsKey), kCFAllocatorDefault, 0);
     const auto add = [&](CFStringRef key, uint64_t *sum) {
-      const void *number = nullptr;
-      if (statistics != nullptr && CFGetTypeID(statistics) == CFDictionaryGetTypeID()) {
-        number = CFDictionaryGetValue(static_cast<CFDictionaryRef>(statistics), key);
-      }
       int64_t bytes = 0;
-      const bool told = number != nullptr && CFGetTypeID(number) == CFNumberGetTypeID() &&
-                        CFNumberGetValue(static_cast<CFNumberRef>(number), kCFNumberSInt64Type,
-                                         &bytes);
+      const bool told = get_number(statistics, key, &bytes);
       *sum = told && *sum != kUnknown ? *sum + static_cast<uint64_t>(bytes) : kUnknown;
     };
     add(CFSTR(kIOBlockStorageDriverStatisticsBytesReadKey), &note->disk_read);
@@ -236,6 +242,116 @@ bool low_power() {
          reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(all.process, all.low_power);
 }
 
+// The GPU time of each program. The system tells it for each queue of commands, and forgets it with
+// the queue. So the sum would shrink whenever a program ends, and this adds up what the queues
+// gained from note to note instead.
+class GpuTimes {
+ public:
+  void ask(Note *note) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::map<uint64_t, Program> now;
+    note->gpu_s = note->own_gpu_s = kUnknownTime;
+    note->gpu_ended = kUnknown;
+    if (!look(&now)) return;
+    for (const auto &[id, program] : now) {
+      const int64_t more = gained(programs_[id].queues, program.queues);
+      all_ += more;
+      if (program.process == getpid()) own_ += more;
+    }
+    for (const auto &[id, program] : programs_) {
+      ended_ += !now.contains(id) && program.process != getpid();
+    }
+    programs_ = std::move(now);
+    note->gpu_s = static_cast<double>(all_) / 1e9;
+    note->own_gpu_s = static_cast<double>(own_) / 1e9;
+    note->gpu_ended = ended_;
+  }
+
+ private:
+  struct Program {
+    pid_t process = 0;
+    std::vector<int64_t> queues;  // nanoseconds, the largest first
+  };
+
+  // A queue has no name. So each is taken for the one that had the most, but not more than it has
+  // now; those that are left are gone.
+  static int64_t gained(const std::vector<int64_t> &before, const std::vector<int64_t> &after) {
+    int64_t sum = 0;
+    auto old = before.begin();
+    for (const int64_t time : after) {
+      old = std::find_if(old, before.end(), [&](int64_t had) { return had <= time; });
+      sum += time - (old == before.end() ? 0 : *old++);
+    }
+    return sum;
+  }
+
+  static bool ask_queues(io_service_t window, std::vector<int64_t> *queues) {
+    const CFTypeRef usage =
+        IORegistryEntryCreateCFProperty(window, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+    if (usage == nullptr) return false;
+    bool told = CFGetTypeID(usage) == CFArrayGetTypeID();
+    if (told) {
+      const auto list = static_cast<CFArrayRef>(usage);
+      for (CFIndex i = 0; i < CFArrayGetCount(list) && told; i++) {
+        told = get_number(CFArrayGetValueAtIndex(list, i), CFSTR("accumulatedGPUTime"),
+                          &queues->emplace_back());
+      }
+    }
+    CFRelease(usage);
+    std::sort(queues->rbegin(), queues->rend());
+    return told;
+  }
+
+  static bool ask_process(io_service_t window, pid_t *process) {
+    const CFTypeRef creator = IORegistryEntryCreateCFProperty(
+        window, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);  // "pid 610, WindowServer"
+    if (creator == nullptr) return false;
+    char name[200];
+    const bool told = CFGetTypeID(creator) == CFStringGetTypeID() &&
+                      CFStringGetCString(static_cast<CFStringRef>(creator), name, sizeof(name),
+                                         kCFStringEncodingUTF8) &&
+                      std::sscanf(name, "pid %d,", process) == 1;
+    CFRelease(creator);
+    return told;
+  }
+
+  // Every program that uses the GPU has a window to it. One that is just ending tells nothing, but
+  // if none does, the times are unknown.
+  bool look(std::map<uint64_t, Program> *all) const {
+    io_iterator_t windows = IO_OBJECT_NULL;
+    if (IORegistryEntryGetChildIterator(sources().gpu, kIOServicePlane, &windows) !=
+        KERN_SUCCESS) {
+      return false;
+    }
+    while (const io_service_t window = IOIteratorNext(windows)) {
+      uint64_t id = 0;
+      Program program;
+      if (IORegistryEntryGetRegistryEntryID(window, &id) == KERN_SUCCESS &&
+          ask_queues(window, &program.queues)) {
+        const auto known = programs_.find(id);
+        if (known != programs_.end()) program.process = known->second.process;
+        if (known != programs_.end() || ask_process(window, &program.process)) {
+          all->emplace(id, std::move(program));
+        }
+      }
+      IOObjectRelease(window);
+    }
+    const bool complete = IOIteratorIsValid(windows);
+    IOObjectRelease(windows);
+    return complete && !all->empty();
+  }
+
+  std::mutex mutex_;
+  std::map<uint64_t, Program> programs_;  // by a number that the system uses only once
+  int64_t all_ = 0, own_ = 0;
+  uint64_t ended_ = 0;
+};
+
+void ask_gpu(Note *note) {
+  static GpuTimes times;
+  times.ask(note);
+}
+
 // The first look is slow, so it happens before main() and not within a measurement.
 [[maybe_unused]] const Note kFirst = take_note();
 
@@ -330,11 +446,13 @@ Note ask_all() {
 // for up to a quarter of a second. Such a note would be wrong, but right after it there is time.
 Note take_note() {
   Note note{};
-  for (int i = 0; i < 5; i++) {
+  bool at_once = false;
+  for (int i = 0; i < 5 && !at_once; i++) {
     note = ask_all();
-    if (to_ns(mach_absolute_time()) - note.ns < kAtOnce) return note;
+    at_once = to_ns(mach_absolute_time()) - note.ns < kAtOnce;
   }
-  note.cpu_s = kUnknownTime;
+  if (!at_once) note.cpu_s = kUnknownTime;
+  ask_gpu(&note);  // takes longer than all the rest, and need not be at once with it
   return note;
 }
 
@@ -350,6 +468,17 @@ std::vector<std::string> problems(const Note &before, const Note &after, const L
       found.push_back(text("other programs kept %.2f cores busy", cores));
     } else if (cores < -limits.other_cores) {
       found.push_back(text("this program used %.2f cores more than all together", -cores));
+    }
+
+    const double gpu = growth(before.gpu_s, after.gpu_s, seconds) -
+                       growth(before.own_gpu_s, after.own_gpu_s, seconds);
+    const double ended = growth(before.gpu_ended, after.gpu_ended, 1);
+    if (std::isnan(gpu) || std::isnan(ended)) {
+      found.push_back("the GPU time is unknown");
+    } else if (gpu > limits.other_gpu) {
+      found.push_back(text("other programs used the GPU %.0f%% of the time", 100 * gpu));
+    } else if (ended > 0) {
+      found.push_back(text("the GPU time of other programs that ended (%.0f) is unknown", ended));
     }
 
     // the note does not tell how much of the writing was done by this program
@@ -420,7 +549,9 @@ std::string as_json(const Note &note) {
          ", \"heat\": " + (note.heat < 0 ? "null" : std::to_string(note.heat)) +
          ", \"on_battery\": " + yes(note.on_battery) +
          ", \"display_asleep\": " + yes(note.display_asleep) +
-         ", \"low_power\": " + yes(note.low_power) + "}";
+         ", \"low_power\": " + yes(note.low_power) + ", \"gpu_s\": " + time(note.gpu_s) +
+         ", \"own_gpu_s\": " + time(note.own_gpu_s) +
+         ", \"gpu_ended\": " + count(note.gpu_ended) + "}";
 }
 
 }  // namespace engine

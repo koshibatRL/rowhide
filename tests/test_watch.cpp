@@ -1,13 +1,16 @@
-// Disturbs the computer and looks whether the notes tell: programs that work and read, and a file
-// in and out of the page cache. Heat, battery, display and swapping come from made-up notes.
+// Disturbs the computer and looks whether the notes tell: programs that work, read and use the GPU,
+// and a file in and out of the page cache. Heat, battery, display and swapping come from made-up
+// notes.
 // Others may work at the same time, so the checks compare with what this program did itself, as
-// getrusage(), wait4() and read() tell it, and take the rest of the note as it is.
+// getrusage(), wait4(), read() and Metal tell it, and take the rest of the note as it is.
 #include "watch.h"
 
 #include <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -19,10 +22,13 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+extern "C" id MTLCreateSystemDefaultDevice();
 
 namespace {
 
@@ -275,6 +281,208 @@ void test_disk() {
   if (!right) std::puts("disk: others read all the time, so only the exact checks count");
 }
 
+// Sends a message to an object of Objective-C, which this file is not written in.
+template <typename Result = id, typename... Arguments>
+Result send(id object, const char *name, Arguments... arguments) {
+  return reinterpret_cast<Result (*)(id, SEL, Arguments...)>(objc_msgSend)(
+      object, sel_registerName(name), arguments...);
+}
+id make(const char *name) {
+  return send(send(reinterpret_cast<id>(objc_getClass(name)), "alloc"), "init");
+}
+
+// Keeps the GPU busy with numbers that nobody needs, from two queues in turn.
+class GpuWork {
+ public:
+  GpuWork() {
+    const id pool = make("NSAutoreleasePool");
+    const id text = send(reinterpret_cast<id>(objc_getClass("NSString")), "stringWithUTF8String:",
+                         "kernel void spin(device uint *out [[buffer(0)]],\n"
+                         "                 uint i [[thread_position_in_grid]]) {\n"
+                         "  uint x = i;\n"
+                         "  for (uint k = 0; k < 20000; k++) x = x * 1664525u + (x >> 7) + 1u;\n"
+                         "  out[i & 1023] = x;\n"
+                         "}\n");
+    const id name = send(reinterpret_cast<id>(objc_getClass("NSString")), "stringWithUTF8String:",
+                         "spin");
+    const id library = send(device_, "newLibraryWithSource:options:error:", text, id{}, id{});
+    const id function = send(library, "newFunctionWithName:", name);
+    kernel_ = send(device_, "newComputePipelineStateWithFunction:error:", function, id{});
+    out_ = send(device_, "newBufferWithLength:options:", 4096UL, 0UL);
+    check(kernel_ != nullptr && out_ != nullptr, "no kernel for the GPU");
+    send<void>(function, "release");
+    send<void>(library, "release");
+    send<void>(pool, "drain");
+    for (id &queue : queues_) queue = send(device_, "newCommandQueue");
+    check(queues_[0] != nullptr && queues_[1] != nullptr, "no queue for the GPU");
+  }
+
+  // Replaces one of the queues. The system forgets what the old one did.
+  void renew() {
+    send<void>(queues_[0], "release");
+    queues_[0] = send(device_, "newCommandQueue");
+    check(queues_[0] != nullptr, "no queue for the GPU");
+  }
+
+  // Returns the time that the GPU took, which is this or a little more.
+  double run(double seconds) {
+    struct Size { unsigned long x, y, z; };
+    double took = 0;
+    for (int i = 0; took < seconds; i++) {
+      const id pool = make("NSAutoreleasePool");
+      const id commands = send(queues_[i % 2], "commandBuffer");
+      const id encoder = send(commands, "computeCommandEncoder");
+      send<void>(encoder, "setComputePipelineState:", kernel_);
+      send<void>(encoder, "setBuffer:offset:atIndex:", out_, 0UL, 0UL);
+      send<void>(encoder, "dispatchThreads:threadsPerThreadgroup:", Size{1 << 17, 1, 1},
+                 Size{64, 1, 1});
+      send<void>(encoder, "endEncoding");
+      send<void>(commands, "commit");
+      send<void>(commands, "waitUntilCompleted");
+      const double one = send<double>(commands, "GPUEndTime") -
+                         send<double>(commands, "GPUStartTime");
+      check(one > 0, "the GPU did nothing");
+      took += one;
+      send<void>(pool, "drain");
+    }
+    return took;
+  }
+
+ private:
+  id device_ = MTLCreateSystemDefaultDevice(), kernel_ = nullptr, out_ = nullptr;
+  id queues_[2] = {};
+};
+
+// This program once more, as another process that uses the GPU when it is told to.
+class Other {
+ public:
+  explicit Other(const std::string &program)
+      : pipe_(popen(("'" + program + "' gpu").c_str(), "r+"), pclose) {
+    check(pipe_ != nullptr, "cannot start the other process");
+    run(0);  // until it is ready
+  }
+  double run(double seconds) { return ask(seconds); }
+  void renew() { ask(-1); }
+
+  // What the other process does.
+  static int serve() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    GpuWork work;
+    double seconds = 0;
+    while (std::scanf("%lf", &seconds) == 1) {
+      if (seconds < 0) work.renew();
+      std::printf("%f\n", work.run(seconds));
+    }
+    return 0;
+  }
+
+ private:
+  double ask(double seconds) {
+    std::fprintf(pipe_.get(), "%f\n", seconds);
+    std::fflush(pipe_.get());
+    double took = -1;
+    check(std::fscanf(pipe_.get(), "%lf", &took) == 1 && took >= seconds, "the other process");
+    return took;
+  }
+
+  std::unique_ptr<FILE, int (*)(FILE *)> pipe_;
+};
+
+double gpu_of_all(const Interval &interval) {
+  return interval.after.gpu_s - interval.before.gpu_s;
+}
+double gpu_of_this(const Interval &interval) {
+  return interval.after.own_gpu_s - interval.before.own_gpu_s;
+}
+double gpu_of_others(const Interval &interval) {
+  return gpu_of_all(interval) - gpu_of_this(interval);
+}
+
+bool blames_gpu(const Interval &interval, double seconds) {
+  Limits limits;
+  limits.other_gpu = seconds / interval.seconds();
+  return says(problems(interval.before, interval.after, limits), "used the GPU");
+}
+
+void test_gpu(const std::string &program) {
+  constexpr double kWork = 0.3, kLess = 0.1;
+  const auto pause = [] { usleep(300'000); };
+  GpuWork work;
+  Other old(program);
+  old.run(kWork);  // before the notes, so that it must not count
+  Interval quiet = during(pause);
+  int wrong = 0;
+  bool right = false;
+  for (int round = 0; round < 3 && !right; round++) {
+    double theirs = 0, mine = 0, anew = 0, last = 0, first = 0;
+    const Interval other = during([&] { theirs = old.run(kWork); });
+    const Interval own = during([&] { mine = work.run(kWork); });
+    // a queue that is gone must not hide what the others do, here and there
+    const Interval renewed = during([&] {
+      old.renew(), work.renew();
+      anew = old.run(kLess);
+      last = work.run(kLess);
+    });
+    std::unique_ptr<Other> fresh;
+    const Interval started = during([&] {
+      fresh = std::make_unique<Other>(program);
+      first = fresh->run(kLess);
+    });
+    const Interval ended = during([&] {
+      fresh.reset();
+      usleep(100'000);  // the system cleans up a little later
+    });
+    const Interval later = during(pause);
+    std::printf("GPU ms of others: %.0f in a quiet time, %.0f while another program used %.0f, "
+                "%.0f while this one used %.0f, %.0f with new queues for %.0f, %.0f while one "
+                "started and used %.0f, %.0f while it ended, %.0f in a quiet time\n",
+                1e3 * gpu_of_others(quiet), 1e3 * gpu_of_others(other), 1e3 * theirs,
+                1e3 * gpu_of_others(own), 1e3 * mine, 1e3 * gpu_of_others(renewed), 1e3 * anew,
+                1e3 * gpu_of_others(started), 1e3 * first, 1e3 * gpu_of_others(ended),
+                1e3 * gpu_of_others(later));
+
+    // these hold no matter what the others do
+    for (const Interval &one : {quiet, other, own, renewed, started, ended, later}) {
+      const double rest = gpu_of_others(one);
+      check(rest > -1e-6, "the GPU time shrinks");
+      check(!blames_gpu(one, rest + 0.01),
+            "others are blamed for the work of this process on the GPU");
+      check(rest < 0.01 || blames_gpu(one, rest - 0.01), "less than the others used is found");
+    }
+    for (const Interval &one : {quiet, other, started, ended, later}) {
+      check(gpu_of_this(one) == 0, "this process did not use the GPU");
+    }
+    check(gpu_of_this(own) > 0 && gpu_of_this(own) < 1.1 * mine && gpu_of_this(renewed) > 0 &&
+              gpu_of_this(renewed) < 1.1 * last,
+          "the GPU time of this process is wrong");
+    check(ended.after.gpu_ended > ended.before.gpu_ended &&
+              says(problems(ended.before, ended.after, Limits{}), "GPU"),
+          "the end of a program is not found");
+
+    // and these when the others leave the GPU alone: beside them, the times would be shared out
+    const Interval *const all[] = {&quiet, &other, &own, &renewed, &started, &later};
+    if (gpu_of_others(quiet) < 0.01 && gpu_of_others(later) < 0.01 &&
+        std::all_of(std::begin(all), std::end(all), [](const Interval *one) {
+          return one->after.gpu_ended == one->before.gpu_ended;
+        })) {
+      const auto is = [](double time, double wanted) {
+        return time > 0.95 * wanted && time < 1.05 * wanted + 0.02;
+      };
+      right = is(gpu_of_others(other), theirs) && blames_gpu(other, 0.95 * theirs) &&
+              says(problems(other.before, other.after, Limits{}), "used the GPU") &&
+              is(gpu_of_this(own), mine) && is(gpu_of_all(own), mine) &&
+              !says(problems(own.before, own.after, Limits{}), "GPU") &&
+              is(gpu_of_others(renewed), anew) && is(gpu_of_this(renewed), last) &&
+              is(gpu_of_others(started), first) && gpu_of_others(ended) < 0.01 &&
+              ended.after.gpu_ended == ended.before.gpu_ended + 1;
+      wrong += !right;
+    }
+    quiet = later;
+  }
+  check(right || wrong < 2, "the GPU time of others and of this process are not told apart");
+  if (!right) std::puts("GPU: others used it all the time, so only the exact checks count");
+}
+
 bool throws(const std::function<void()> &what) {
   try {
     what();
@@ -342,7 +550,7 @@ void test_cache() {
 void expect(const std::function<void(Note &, Note &)> &change, const Texts &wanted,
             const Limits &limits = {}) {
   Note before{5'000'000'000, 100, 10, 1000, 8'000'000'000, 9'000'000'000, 7'000'000'000,
-              4'000'000'000, 0, false, false, false};
+              4'000'000'000, 0, false, false, false, 200, 20, 3};
   Note after = before;
   after.ns += 10'000'000'000;
   change(before, after);
@@ -368,6 +576,17 @@ void test_problems() {
          {"this program used 0.36 cores more than all together"});
   expect([](N, N b) { b.cpu_s += 19; }, {}, {2, 0, 0});
   expect([](N, N b) { b.cpu_s += 21; }, {"other programs kept 2.10 cores busy"}, {2, 0, 0});
+
+  const std::string gpu = "other programs used the GPU ";
+  expect([](N, N b) { b.gpu_s += 0.49; }, {});
+  expect([](N, N b) { b.gpu_s += 0.61; }, {gpu + "6% of the time"});
+  expect([](N, N b) { b.gpu_s += 9.49, b.own_gpu_s += 9; }, {});
+  expect([](N, N b) { b.gpu_s += 9.61, b.own_gpu_s += 9; }, {gpu + "6% of the time"});
+  expect([](N, N b) { b.gpu_s += 2.9; }, {}, {0.35, 50'000'000, 200, 0.3});
+  expect([](N, N b) { b.gpu_s += 3.1; }, {gpu + "31% of the time"}, {0.35, 50'000'000, 200, 0.3});
+  expect([](N, N b) { b.gpu_ended += 2; },
+         {"the GPU time of other programs that ended (2) is unknown"});
+  expect([](N, N b) { b.gpu_s += 0.61, b.gpu_ended += 2; }, {gpu + "6% of the time"});
 
   const auto disk = [](int read, int written) {
     return "other programs read " + std::to_string(read) + " MB/s, and all together wrote " +
@@ -418,6 +637,16 @@ void test_problems() {
     expect([&](N a, N b) { a.*bytes = b.*bytes = kUnknown; }, unknown);
     expect([&](N, N b) { b.*bytes -= 1; }, unknown);
   }
+  const Texts no_gpu{"the GPU time is unknown"};
+  for (double Note::*time : {&Note::gpu_s, &Note::own_gpu_s}) {
+    expect([&](N a, N) { a.*time = kNoTime; }, no_gpu);
+    expect([&](N, N b) { b.*time = kNoTime; }, no_gpu);
+    expect([&](N a, N b) { a.*time = b.*time = kNoTime; }, no_gpu);
+    expect([&](N, N b) { b.*time -= 1; }, no_gpu);
+  }
+  expect([](N a, N) { a.gpu_ended = kUnknown; }, no_gpu);
+  expect([](N, N b) { b.gpu_ended = kUnknown; }, no_gpu);
+  expect([](N, N b) { b.gpu_ended -= 1; }, no_gpu);
   expect([](N a, N) { a.heat = -1; }, no_heat);
   expect([](N a, N b) { a.heat = 2, b.heat = -1; }, no_heat);
 
@@ -433,16 +662,19 @@ void test_problems() {
 }
 
 void test_json() {
-  check(engine::as_json({1, 2.5, 0.25, 3, 4, 5, 6, 7, 0, true, false, true}) ==
+  check(engine::as_json({1, 2.5, 0.25, 3, 4, 5, 6, 7, 0, true, false, true, 8.5, 0.5, 9}) ==
             "{\"ns\": 1, \"cpu_s\": 2.500000, \"own_cpu_s\": 0.250000, \"swapped\": 3, "
             "\"disk_read\": 4, \"disk_written\": 5, \"own_disk_read\": 6, \"free_bytes\": 7, "
-            "\"heat\": 0, \"on_battery\": true, \"display_asleep\": false, \"low_power\": true}",
+            "\"heat\": 0, \"on_battery\": true, \"display_asleep\": false, \"low_power\": true, "
+            "\"gpu_s\": 8.500000, \"own_gpu_s\": 0.500000, \"gpu_ended\": 9}",
         "a note as JSON");
-  check(engine::as_json({1, kNoTime, 0, kUnknown, 4, 5, 6, 7, -1, false, true, false}) ==
+  check(engine::as_json({1, kNoTime, 0, kUnknown, 4, 5, 6, 7, -1, false, true, false, kNoTime, 0,
+                         kUnknown}) ==
             "{\"ns\": 1, \"cpu_s\": null, \"own_cpu_s\": 0.000000, \"swapped\": null, "
             "\"disk_read\": 4, \"disk_written\": 5, \"own_disk_read\": 6, \"free_bytes\": 7, "
             "\"heat\": null, \"on_battery\": false, \"display_asleep\": true, "
-            "\"low_power\": false}",
+            "\"low_power\": false, \"gpu_s\": null, \"own_gpu_s\": 0.000000, "
+            "\"gpu_ended\": null}",
         "an unknown value as JSON");
 }
 
@@ -479,17 +711,21 @@ void test_cost() {
 
 // CoreGraphics is too slow for a note, but must agree with it.
 void test_display() {
-  bool same = false;
+  bool same = false, asleep = false;
   for (int i = 0; i < 10 && !same; i++) {
     if (i > 0) usleep(300'000);  // it may fall asleep or wake up right now
-    same = engine::take_note().display_asleep == (CGDisplayIsAsleep(CGMainDisplayID()) != 0);
+    asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0;
+    same = engine::take_note().display_asleep == asleep;
   }
-  check(same, "the display");
+  check(same, asleep ? "the display is asleep, but the note says that it is on"
+                     : "the display is on, but the note says that it is asleep");
+  if (asleep) std::puts("display: asleep, as the note says; skipped whether it says so when on");
 }
 
 }  // namespace
 
-int main() {
+int main(int count, char **arguments) {
+  if (count > 1) return Other::serve();
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // or the other processes would print it once more
   test_cost();
   test_problems();
@@ -497,6 +733,7 @@ int main() {
   test_cores();
   test_disk();
   test_cache();
+  test_gpu(arguments[0]);
   test_display();
   std::puts(as_json(engine::take_note()).c_str());
   for (const std::string &path : files) std::remove(path.c_str());
