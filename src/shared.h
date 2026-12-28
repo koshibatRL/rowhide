@@ -68,7 +68,7 @@ struct Draw {
 #define AS_GLU 9     // two matrices, and SiLU(first)*second as the result
 #define AS_LISTED 10 // the tokens of a tile are named in a list
 #define AS_WHAT 11   // what to turn: 0 queries, 1 keys; 2 only keeps values
-#define TILE 64      // tokens and rows
+#define TILE 64      // tokens
 
 // Up to 64 tokens that need the same matrices. The places are in units, as in Chosen.
 struct Tile {

@@ -5,7 +5,8 @@
 Both write 128 tokens after each of the questions next to this file, always the most likely one, and
 do not stop at the end of an answer. They take turns, in a random order, and all of it runs twice.
 With --read, it is the time until the first token of an answer that counts: both read the first
-TOKENS tokens of each file in long/ at once.
+TOKENS tokens of each file in long/, all at once. For llama.cpp that is not the default, but it was
+the fastest way in trials.
 With a share below 1, only that share of the experts fits into memory, and llama.cpp gets the same
 number of bytes for its cache of experts (--moe-cache-mib). Neither of them may use the copies of
 the file that macOS keeps in memory, because then the SSD would not matter. LLAMA_SERVER is the
@@ -71,8 +72,10 @@ def call(path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 @contextmanager
-def server(program: str, model: str, cache: int, context: int) -> Iterator[None]:
-    how = [program, "-m", model, "--port", str(PORT), "-c", str(context), "-np", "1", "-ngl", "99"]
+def server(program: str, model: str, cache: int, longest: int) -> Iterator[None]:
+    size, at_once = str(max(1024, longest + 64)), str(max(512, longest))
+    how = [program, "-m", model, "--port", str(PORT), "-np", "1", "-ngl", "99"]
+    how += ["-c", size, "-b", at_once, "-ub", at_once]
     if cache:
         how += ["-cmoe", "--no-repack", "--no-warmup", "--moe-cache-mib", str(cache)]
     environment = {"LLAMA_MOE_CACHE_DIRECT_IO": "1", "PATH": "/usr/bin:/bin"}
@@ -98,7 +101,7 @@ def llama(
     program: str, model: str, cache: int, texts: list[list[int]], count: int
 ) -> list[dict[str, Any]]:
     rows = []
-    with server(program, model, cache, max(1024, max(map(len, texts)) + 64)):
+    with server(program, model, cache, max(map(len, texts))):
         for text in texts:
             kept = float(say(ROWHIDE, "drop", model)) if cache else 1
             how = {"prompt": text, "n_predict": count, "temperature": 0, "ignore_eos": True}

@@ -113,7 +113,7 @@ def numbers(name: str, shape: tuple[int, ...], how: int, mean: float, spread: fl
     size = 1 / math.sqrt(max(shape[0], 1))
     blocks = []
     for _ in range(count // 256):
-        step = size * rng.uniform(0.7, 1.3)
+        step = size * spread * rng.uniform(0.7, 1.3)
         if how == Q4_K:
             scales = struct.pack("<ee", step / 166, step / 166 * 7.5)
             blocks.append(scales + rng.randbytes(12 + 128))
@@ -165,6 +165,7 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
     """A small model of one of the two kinds, with all the parts of a real one."""
     lfm = kind == "lfm2moe"
     layers, used, head = (4, 4, 64) if lfm else (3, 16, 128)
+    heads = width // head if lfm else HEADS
     heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
     settings: dict[str, Value] = {
         "block_count": layers,
@@ -172,7 +173,7 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
         "embedding_length": width,
         "feed_forward_length": HIDDEN,
         "expert_feed_forward_length": HIDDEN,
-        "attention.head_count": HEADS,
+        "attention.head_count": heads,
         "attention.head_count_kv": heads_kv if lfm else heads_kv[0],
         "attention.layer_norm_rms_epsilon": 1e-5 if lfm else 1e-6,
         "rope.freq_base": 5e6,
@@ -223,15 +224,15 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
         norm(layer + "attn_norm")
         norm(layer + "ffn_norm")
         if kv:
-            add(layer + "attn_q", Q4_K, width, HEADS * head)
+            add(layer + "attn_q", Q4_K, width, heads * head)
             add(layer + "attn_k", Q4_K, width, kv * head)
             add(layer + "attn_v", mixed, width, kv * head)
-            add(layer + "attn_output", Q4_K, HEADS * head, width)
+            add(layer + "attn_output", Q4_K, heads * head, width)
             if lfm:
                 norm(layer + "attn_q_norm", head)
                 norm(layer + "attn_k_norm", head)
             else:
-                add(layer + "attn_gate", Q4_K, width, HEADS * head)
+                add(layer + "attn_gate", Q4_K, width, heads * head)
         else:
             matrices.append(Matrix(layer + "shortconv.conv.weight", (3, width), F32, 0, 0.7))
             add(layer + "shortconv.in_proj", Q4_K, width, 3 * width)

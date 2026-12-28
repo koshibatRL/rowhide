@@ -430,6 +430,7 @@ void test_stop() {
     assert(refuses([&] { store.take(0, Names{1}, places); }));
     assert(refuses([&] { store.expect(0); }) && refuses([&] { store.leave(1, 0); }));
     for (int each = 0; each < until; each++) {
+      assert(refuses([&] { store.leave(0, each); }));
       while (!store.there(0, each, place)) {
       }
       store.leave(0, each);
@@ -458,8 +459,99 @@ void test_stop() {
   cut(false);
   whole();
   assert(refuses([&] { store.begin(0, 1, std::span(uses).first(3)); }));
+  {  // the same with a slot for each, so that none needs a spare one
+    const Store::Setup all{kExperts, kExperts, 16, 4};
+    const Arena large(all);
+    Store other(reader, layers, all, large.begin());
+    for (const bool now : {true, false}) {
+      cut(now);
+      other.begin(kLayers - 1, 1, last);
+      const auto get = [&] {
+        while (!other.there(kLayers - 1, kFirstCut, place)) {
+        }
+      };
+      if (now) {
+        assert(refuses(get));
+      } else {
+        get();
+        assert(large.holds(place, kLayers - 1, kFirstCut));
+      }
+      other.stop();
+    }
+  }
   Store without(reader, layers, {kExperts, 3}, arena.begin());
   assert(refuses([&] { without.begin(0, 1, uses); }));
+}
+
+// What a store reads ahead may turn out to be of no use. If it has not arrived when the sweep is
+// over, or never will, it must not count as there.
+void test_ahead() {
+  std::mt19937_64 random(5);
+  const struct { int slots, spares; } cases[] = {{kExperts, 2}, {3, 4}, {6, 12}};
+  for (const auto &[slots, spares] : cases) {
+    for (int i = 0; i < 300; i++) {
+      const Store::Setup setup{kExperts, slots, 16, spares};
+      const Arena arena(setup);
+      Reader reader(path, {1, kBlock});  // slow
+      Store store(reader, layers, setup, arena.begin());
+      Store::Place place;
+      const auto go = [&](int layer, const std::vector<Names> &uses, int next) {
+        store.begin(layer, 1, uses);
+        if (next >= 0) store.expect(next);
+        for (int each = 0; each < kExperts; each++) {
+          if (uses[static_cast<size_t>(each)].empty()) continue;
+          while (!store.there(layer, each, place)) {
+          }
+          assert(arena.holds(place, layer, each));
+          store.leave(layer, each);
+        }
+      };
+      std::vector<Names> uses(kExperts);
+      uses[random() % kFirstCut] = {0};
+      if (i % 2 == 0) cut(true);
+      go(0, uses, kLayers - 1);
+      go(kLayers - 1, uses, -1);
+      std::vector<Store::Place> places(1);
+      for (int more = 0; more < 9; more++) {
+        // at first those that the shorter file still has, as others may fail at the same time
+        if (more == 3 && is_cut) cut(false);
+        const Names named = {static_cast<int>(random() % (is_cut ? kFirstCut : kExperts))};
+        store.take(kLayers - 1, named, places);
+        assert(store.wait(kLayers - 1, 0));
+        assert(arena.holds(places[0], kLayers - 1, named[0]));
+      }
+      arena.check_guards();
+    }
+  }
+}
+
+// The same while there is a slot for each expert. If the next one got a slot that the SSD still
+// fills with another, the one that arrives last would stay.
+void test_slots_in_use() {
+  const Store::Setup setup{kExperts, kExperts, 16, 2};
+  for (int i = 0; i < 300; i++) {
+    const Arena arena(setup);
+    Reader reader(path, {12, kBlock});  // so many that all reads begin at once
+    Store store(reader, layers, setup, arena.begin());
+    const int layer = kLayers - 1;
+    const auto go = [&](int first) {
+      std::vector<Names> uses(kExperts);
+      for (int each = first; each < kExperts; each++) uses[static_cast<size_t>(each)] = {0};
+      store.begin(layer, 1, uses);
+      for (int each = first; each < kExperts; each++) {
+        Store::Place place;
+        while (!store.there(layer, each, place)) {
+        }
+        store.leave(layer, each);
+      }
+    };
+    go(2);
+    store.expect(layer);     // reads 0 and 1,
+    go(kExperts - 1);        // which nobody needs,
+    std::vector<Store::Place> places(1);
+    store.take(layer, Names{1}, places);  // but then 1 may get the slot of 0
+    assert(store.wait(layer, 0) && arena.holds(places[0], layer, 1));
+  }
 }
 
 // Takes these steps, then a new expert. Then all of stay must still be there, but not gone.
@@ -583,6 +675,8 @@ int main() {
   test_examples();
   test_sweeps();
   test_stop();
+  test_ahead();
+  test_slots_in_use();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();

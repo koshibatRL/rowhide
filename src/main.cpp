@@ -5,10 +5,11 @@
 //   rowhide serve MODEL                       the same for other programs, see server.h
 // The others are for tests:
 //   rowhide tokens MODEL TEXT                 prints the tokens of a file with a text
-//   rowhide scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens one at a time, writes
-//                                            the scores of all words after each of them as floats,
-//                                            and what else is needed to check them (Model::trace).
-//                                            Positions: a file like TOKENS, for fewer scores
+//   rowhide scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens, writes the scores of
+//                                            all words after each of them as floats, and what else
+//                                            is needed to check them (Model::trace). Positions: a
+//                                            file like TOKENS, for fewer scores. Then it reads all
+//                                            tokens up to the next position at once
 //   rowhide write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
 //                                            them and the time, and writes the same as above, but
 //                                            only for the last token

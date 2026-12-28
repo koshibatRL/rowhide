@@ -200,7 +200,7 @@ void Batch::route(int layer) {
   push(pick, true);
 }
 
-void Batch::count_uses(int layer) {
+void Batch::count_uses() {
   const Shape &s = in.shape;
   const auto *names = reinterpret_cast<const int *>(room.data + ids.offset);
   const auto *weights = reinterpret_cast<const Chosen *>(room.data + chosen.offset);
@@ -209,15 +209,16 @@ void Batch::count_uses(int layer) {
   for (int t = 0; t < n; t++) {
     for (int c = 0; c < s.used; c++) {
       const int at = t * MOST_CHOSEN + c;
-      uses[static_cast<size_t>(names[at])].push_back({t, weights[at].weight});
-      named[static_cast<size_t>(names[at])].push_back(t);
+      const auto expert = static_cast<size_t>(names[at]);
+      std::vector<int> &by = named.at(expert);
+      if (!by.empty() && by.back() == t) {  // the lists would become too long for their memory
+        throw std::runtime_error("the scores of the experts are no numbers; is the model broken?");
+      }
+      by.push_back(t);
+      uses[expert].push_back({t, weights[at].weight});
     }
     if (s.shared_expert) uses.back().push_back({t, 1});
   }
-  // what a step of a single token would leave behind
-  std::memcpy(in.work.data + in.ids[static_cast<size_t>(layer - s.dense_layers)].offset,
-              names + static_cast<ptrdiff_t>(n - 1) * MOST_CHOSEN,
-              static_cast<size_t>(s.used) * sizeof(int));
 }
 
 // For tests: what the layer did for each token, in the same form as Model::trace.
@@ -342,7 +343,7 @@ void Batch::feed(int layer) {
   }
   route(layer);
   wait(submit());
-  count_uses(layer);
+  count_uses();
   if (notes) note(layer);
   const auto l = static_cast<size_t>(layer - s.dense_layers);
   const Matrices m{in.file.tensor(name + "ffn_gate_exps.weight").format,
@@ -420,13 +421,13 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   embed.set_numbers(Many{s.width, s.words, static_cast<int>(row_bytes(embeddings.format, s.width))});
   embed.groups_x = groups(s.width / 4, kSimd), embed.groups_y = static_cast<uint32_t>(n);
   push(embed, true);
-  if (!in.weights.store) return all_layers();
+  Store *const store = in.weights.store.get();
   try {
     all_layers();
-    wait(in.last);  // until the store is ready for other steps
+    if (store) wait(in.last);  // until it is ready for other steps
   } catch (...) {
-    steps.clear(), flights.clear();
-    in.weights.store->stop();
+    steps.clear(), flights.clear(), inputs.clear();
+    if (store) store->stop();
     throw;
   }
 }
