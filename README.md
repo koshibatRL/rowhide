@@ -2,13 +2,15 @@
 
 Rowhide runs large language models on a MacBook, and the model doesn't have to fit into memory.
 
-MiniCPM5-15B-A2.5B is a 9.1 GB file. On my M2 Pro with 16 GB, Rowhide can keep half of the model's experts in memory, read the others from the SSD when a token needs them, and still write TBD tokens per second. llama.cpp writes TBD with the same amount of memory.
+MiniCPM5-15B-A2.5B is a 9.1 GB file. On my M2 Pro with 16 GB, Rowhide can keep half of the model's experts in memory, read the others from the SSD when a token needs them, and still write 22 tokens per second. llama.cpp writes 11 if it may keep as many experts.
 
-| Experts in memory | Memory in all | llama.cpp | Rowhide |
+| Experts in memory | Memory of Rowhide | llama.cpp | Rowhide |
 |---|---|---|---|
-| all | TBD | TBD | TBD tokens/s |
-| half | TBD | TBD | TBD |
-| a quarter | TBD | TBD | TBD |
+| all | 9.2 GB | 68 tokens/s | 105 tokens/s |
+| half | 5.1 GB | 11 | 22 |
+| a quarter | 3.0 GB | 7 | 11 |
+
+That's the speed of writing an answer, one token after the other, without speculative decoding.
 
 This works for mixture-of-experts models. They consist mostly of experts, and each token uses only a few of them, in MiniCPM5 16 of 160 per layer.
 
@@ -50,7 +52,7 @@ One thing surprised me. While the GPU waits for the SSD, it has nothing to do, a
 
 With all experts in memory, there is no SSD to wait for. There the gain comes from merging small steps on the GPU, which I worked out in [dram-per-token](https://github.com/koshibatRL/dram-per-token), my measurements of how this MacBook uses its memory.
 
-What I want to build next is in the name: hide the reads of the rows behind the calculation. If something can guess early which experts the next layers need, the SSD can fetch them while the GPU is still busy. By my estimate, that would bring the time per token with half of the experts from 42 to 28 ms, if the guesses are good. Others have done this between a GPU and its host memory, for example [SP-MoE](https://arxiv.org/abs/2510.10302).
+What I want to build next is in the name: hide the reads of the rows behind the calculation. If something can guess early which experts the next layers need, the SSD can fetch them while the GPU is still busy. By my estimate, that would save about a third of the time per token with half of the experts, if the guesses are good. Others have done this between a GPU and its host memory, for example [SP-MoE](https://arxiv.org/abs/2510.10302).
 
 ## Can I trust the answers?
 
@@ -58,6 +60,6 @@ The numbers are checked against a slow second program that calculates the same m
 
 `make check` runs the short tests. `make gate` compares the real models and takes about four minutes.
 
-The measurements in the table come from `bench/speed.py`: 12 questions, 128 tokens each, both programs in turn.
+The measurements in the table come from `bench/speed.py`: 12 questions, 128 tokens each, both programs in turn. The llama.cpp is b13728 from December 27, 2026, with its cache for experts set to the same size and reading directly from the SSD.
 
 The [design notes](docs/design.md) are in Japanese. MIT license. The tokenizer follows the one in llama.cpp (MIT, The ggml authors).
