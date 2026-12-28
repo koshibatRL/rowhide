@@ -422,6 +422,9 @@ std::vector<int> Tokenizer::conversation(std::span<const Message> messages) cons
     tokens.insert(tokens.end(), more.begin(), more.end());
   };
   for (const Message &each : messages) {
+    // One of the models leaves out a first message of the system that says nothing.
+    const bool first = &each == messages.data();
+    if (first && each.role == "system" && each.text.empty() && !tables_->keeps_thoughts) continue;
     add(each.role + "\n" + (each.role == "assistant" ? tables_->earlier(each.text) : each.text), false);
     add("<|im_end|>\n<|im_start|>", true);
   }
@@ -429,18 +432,32 @@ std::vector<int> Tokenizer::conversation(std::span<const Message> messages) cons
   return tokens;
 }
 
+namespace {
+// All that counts as a space in Python, which the template of a model trims from both ends
+constexpr std::string_view kSpaces[] = {
+    "\t", "\n", "\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x1f", " ", "\u0085", "\u00a0", "\u1680",
+    "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008",
+    "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"};
+
+std::string_view trimmed(std::string_view text, std::span<const std::string_view> what) {
+  for (size_t before = text.size() + 1; before != text.size();) {
+    before = text.size();
+    for (const std::string_view each : what) {
+      if (text.starts_with(each)) text.remove_prefix(each.size());
+      if (text.ends_with(each)) text.remove_suffix(each.size());
+    }
+  }
+  return text;
+}
+}  // namespace
+
 // An answer as a part of the conversation that follows
 std::string Tokenizer::Tables::earlier(std::string_view answer) const {
   constexpr std::string_view kBegin = "<think>", kEnd = "</think>";
-  const auto trimmed = [](std::string_view text, const char *what) {
-    text.remove_prefix(std::min(text.find_first_not_of(what), text.size()));
-    text.remove_suffix(text.size() - std::min(text.find_last_not_of(what) + 1, text.size()));
-    return std::string(text);
-  };
   const size_t end = answer.rfind(kEnd);
   const bool thought = end != std::string_view::npos;
   const std::string_view rest = thought ? answer.substr(end + kEnd.size()) : answer;
-  if (!keeps_thoughts) return thought ? trimmed(rest, " \t\n\r") : std::string(answer);
+  if (!keeps_thoughts) return std::string(thought ? trimmed(rest, kSpaces) : answer);
   if (!thought && answer.find(kBegin) != std::string_view::npos) return std::string(answer);
   std::string_view thoughts = thought ? answer.substr(0, answer.find(kEnd)) : std::string_view();
   if (thoughts.rfind(kBegin) != std::string_view::npos) {
@@ -448,7 +465,8 @@ std::string Tokenizer::Tables::earlier(std::string_view answer) const {
   }
   std::string said(rest);
   said.erase(0, std::min(said.find_first_not_of('\n'), said.size()));
-  return "<think>\n" + trimmed(thoughts, "\n") + "\n</think>\n\n" + said;
+  constexpr std::string_view kLine[] = {"\n"};
+  return "<think>\n" + std::string(trimmed(thoughts, kLine)) + "\n</think>\n\n" + said;
 }
 
 bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size_t>(token)); }

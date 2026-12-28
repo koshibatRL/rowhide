@@ -211,6 +211,30 @@ const Conversation kConversations[] = {
    "<|im_start|>assistant\n<think>\n\n</think>\n\n two lines before<|im_end|>\n"
    "<|im_start|>user\nx<|im_end|>\n"
    "<|im_start|>assistant\n"},
+  {{{"system", ""}, {"user", "Hi"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>system\n<|im_end|>\n"
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"system", " \n"}, {"system", ""}, {"user", "Hi"}},
+   "<|im_start|>system\n \n<|im_end|>\n"
+   "<|im_start|>system\n<|im_end|>\n"
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>system\n \n<|im_end|>\n"
+   "<|im_start|>system\n<|im_end|>\n"
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", "Hi"}, {"assistant", "<think>x</think>\u3000\u00a0b\u3000"}, {"user", "x"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\nb<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\nx\n</think>\n\n\u3000\u00a0b\u3000<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n"},
 };
 
 struct Model {

@@ -562,7 +562,7 @@ kernel void draw_of_part(constant Draw &args [[buffer(0)]], device const float *
       if (i + k >= args.words) continue;
       const float below = scores[i + k] - top;
       // -log(1 - u) for a random u from 0 to 1. The small ones decide, so they have to be exact.
-      const float u = ((float)bits[k] + 0.5f)*0x1p-32f;
+      const float u = min(((float)bits[k] + 0.5f)*0x1p-32f, 0x1.fffffep-1f);  // rounds, but not to 1
       const float rare = u < 0.002f ? u*(1 + u*(0.5f + u/3)) : -log(1 - u);
       const float score = below < -args.margin ? NEVER : below/args.temperature - log(rare);
       at = score > best ? i + k : at;

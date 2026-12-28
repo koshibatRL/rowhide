@@ -13,9 +13,12 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -28,8 +31,9 @@
 namespace rowhide {
 namespace {
 
-constexpr size_t kMostHead = 64 << 10, kMostBody = 16 << 20;  // bytes
-constexpr int kMostClients = 64, kSeconds = 30;  // that a client may take for the next bytes
+constexpr size_t kMostHead = 64 << 10, kMostBody = 4 << 20;  // bytes
+constexpr int kMostClients = 64, kSeconds = 30;  // that a client may take for its request, and later
+                                                  // for each piece of the answer
 
 // What is wrong with a request, for the one who sent it
 struct Refusal {
@@ -57,9 +61,8 @@ class Client {
     const timeval moment{1, 0};
     setsockopt(file_, SOL_SOCKET, SO_RCVTIMEO, &moment, sizeof(moment));
     char unread[16 << 10];
-    size_t all = 0;
-    for (ssize_t got = 1; got > 0 && all < kMostBody; all += static_cast<size_t>(std::max<ssize_t>(got, 0))) {
-      got = recv(file_, unread, sizeof(unread), 0);
+    const time_t until = std::time(nullptr) + 2;
+    while (std::time(nullptr) < until && recv(file_, unread, sizeof(unread), 0) > 0) {
     }
     close(file_);
   }
@@ -77,8 +80,9 @@ class Client {
   }
 
   void reply(int code, const std::string &body) {
-    const char *const meaning = code == 200 ? "OK" : code == 503 ? "Service Unavailable"
-                                : code >= 500 ? "Internal Server Error" : "Bad Request";
+    const char *const meaning = code == 200 ? "OK" : code == 400 ? "Bad Request"
+                                : code == 403 ? "Forbidden" : code == 404 ? "Not Found"
+                                : code == 500 ? "Internal Server Error" : "Refused";
     send("HTTP/1.1 " + std::to_string(code) + " " + meaning +
          "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
          std::to_string(body.size()) + "\r\n\r\n" + body);
@@ -93,10 +97,11 @@ class Client {
     return open_ && (got > 0 || (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)));
   }
 
-  // Adds what comes next to the text; false: nothing more.
+  // Adds what comes next to the text; false: nothing more, or it takes too long.
   bool receive(std::string &to) {
     char piece[16 << 10];
     ssize_t got = 0;
+    if (std::time(nullptr) - started_ > kSeconds) return false;
     do {
       got = recv(file_, piece, sizeof(piece), 0);
     } while (got < 0 && errno == EINTR);
@@ -107,6 +112,7 @@ class Client {
  private:
   int file_;
   bool open_ = true;
+  time_t started_ = std::time(nullptr);
 };
 
 struct Request {
@@ -203,7 +209,12 @@ std::string content_of(const Json &json) {
   return all;
 }
 
-Wish wish_of(const std::string &body, const Sampling &usual) {
+bool says_nothing(const Json &json) {
+  return json.kind != Json::Kind::kNumber && !json.truth && json.list.empty() && json.object.empty() &&
+         json.text.empty();
+}
+
+Wish wish_of(const std::string &body, const Serving &serving) {
   Json all;
   try {
     all = Json::parse(body);
@@ -221,19 +232,22 @@ Wish wish_of(const std::string &body, const Sampling &usual) {
   };
 
   // Better to say no than to give an answer that does not follow the request
-  for (const auto &[name, neutral] : std::vector<std::pair<const char *, double>>{
-           {"n", 1}, {"top_p", 1}, {"top_k", 0}, {"presence_penalty", 0}, {"frequency_penalty", 0},
-           {"repeat_penalty", 1}, {"repetition_penalty", 1}}) {
-    const Json *const found = find(name);
-    if (found && number_of(*found, name) != neutral) {
-      refuse(std::string(name) + " is not supported yet, except for " +
-             std::to_string(static_cast<int>(neutral)));
-    }
-  }
-  for (const char *name : {"tools", "functions", "logit_bias", "logprobs", "grammar", "json_schema"}) {
-    const Json *const found = find(name);
-    if (found && (found->truth || !found->list.empty() || !found->object.empty() || !found->text.empty())) {
-      refuse(std::string(name) + " is not supported yet");
+  const std::map<std::string, double> neutral = {
+      {"n", 1}, {"top_p", 1}, {"typical_p", 1}, {"top_k", 0}, {"top_logprobs", 0},
+      {"presence_penalty", 0}, {"frequency_penalty", 0}, {"repeat_penalty", 1},
+      {"repetition_penalty", 1}, {"dry_multiplier", 0}, {"xtc_probability", 0}, {"mirostat", 0}};
+  const std::set<std::string> known = {
+      "messages", "stream", "stream_options", "temperature", "min_p", "seed", "stop", "max_tokens",
+      "max_completion_tokens", "response_format",
+      // these change nothing in an answer
+      "model", "user", "metadata", "store", "service_tier", "safety_identifier", "prompt_cache_key",
+      "prompt_cache_retention", "parallel_tool_calls", "cache_prompt", "repeat_last_n"};
+  for (const auto &[name, value] : all.object) {
+    if (known.contains(name) || says_nothing(value)) continue;
+    const auto found = neutral.find(name);
+    if (found == neutral.end()) refuse(name + " is not supported yet");
+    if (number_of(value, name) != found->second) {
+      refuse(name + " is not supported yet, except for " + std::to_string(static_cast<int>(found->second)));
     }
   }
   if (const Json *format = find("response_format")) {
@@ -247,6 +261,11 @@ Wish wish_of(const std::string &body, const Sampling &usual) {
   for (const Json &each : messages->list) {
     const Json *const role = each.find("role"), *const content = each.find("content");
     if (!role || !content) refuse("each message needs a role and a content");
+    for (const auto &[key, value] : each.object) {
+      if (key != "role" && key != "content" && key != "name" && !says_nothing(value)) {
+        refuse(key + " in a message is not supported yet");
+      }
+    }
     std::string name = text_of(*role, "role");
     if (name == "developer") name = "system";
     if (name != "system" && name != "user" && name != "assistant") {
@@ -256,19 +275,20 @@ Wish wish_of(const std::string &body, const Sampling &usual) {
   }
   if (wish.messages.back().role == "assistant") refuse("the last message has to be from the user");
 
-  wish.sampling = usual;
+  wish.sampling = serving.sampling;
   if (const Json *json = find("temperature")) wish.sampling.temperature = number_of(*json, "temperature");
   if (const Json *json = find("min_p")) wish.sampling.min_p = number_of(*json, "min_p");
   const auto whole = [&](const Json &json, const char *name, double least) {
     const double value = number_of(json, name);
     if (value != std::floor(value) || value < least || value > 9007199254740992.0) {
-      refuse(std::string(name) + " has to be a whole number from " + std::to_string(static_cast<int>(least)));
+      refuse(std::string(name) + " has to be a whole number from " +
+             std::to_string(static_cast<int>(least)) + " to 9007199254740992");
     }
     return value;
   };
   if (const Json *json = find("seed")) {
     wish.sampling.seed = static_cast<uint64_t>(whole(*json, "seed", 0));
-  } else {
+  } else if (!serving.seeded) {
     arc4random_buf(&wish.sampling.seed, sizeof(wish.sampling.seed));
   }
   for (const char *name : {"max_tokens", "max_completion_tokens"}) {
@@ -352,7 +372,7 @@ class Server {
                               ", \"object\": \"model\", \"created\": " + std::to_string(started_) +
                               ", \"owned_by\": \"rowhide\"}]}");
       } else if (path == "/v1/chat/completions" && post) {
-        chat(client, wish_of(request->body, serving_.sampling));
+        chat(client, wish_of(request->body, serving_));
       } else {
         throw Refusal{404, "there is only POST /v1/chat/completions, GET /v1/models and GET /health"};
       }
@@ -413,10 +433,19 @@ class Server {
                             return there && !pieces.stopped();
                           });
     } catch (const std::exception &failure) {
-      model_.forget();
-      if (!wish.stream) throw;
       std::fprintf(stderr, "%s\n", failure.what());
-      client.send("data: " + error(failure.what(), "server_error") + "\n\n");
+      const std::string message = error(failure.what(), "server_error");
+      if (wish.stream) {
+        client.send("data: " + message + "\n\n");
+      } else {
+        client.reply(500, message);
+      }
+      try {
+        model_.forget();
+      } catch (const std::exception &) {  // The GPU itself has failed, and nothing would work again.
+        std::fprintf(stderr, "the server ends\n");
+        std::_Exit(1);
+      }
       return;
     }
     out(pieces.rest());
@@ -458,14 +487,22 @@ void serve(Model &model, const Tokenizer &tokenizer, const Serving &serving) {
   const auto fail = [](const std::string &what) {
     throw std::runtime_error(what + ": " + std::strerror(errno));
   };
-  const int door = socket(AF_INET, SOCK_STREAM, 0);
-  if (door < 0) fail("no socket");
-  const int yes = 1;
-  setsockopt(door, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_port = htons(static_cast<uint16_t>(serving.port));
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  // If another program has this port for all addresses, macOS would let us take its local requests.
+  const int other = socket(AF_INET, SOCK_STREAM, 0);
+  const bool taken = connect(other, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+  close(other);
+  if (serving.port > 0 && taken) {
+    throw std::runtime_error("another program uses port " + std::to_string(serving.port) +
+                             " already; --port takes another one");
+  }
+  const int door = socket(AF_INET, SOCK_STREAM, 0);
+  if (door < 0) fail("no socket");
+  const int yes = 1;
+  setsockopt(door, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
   if (bind(door, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
       listen(door, kMostClients) != 0) {
     fail("cannot use port " + std::to_string(serving.port));
@@ -485,7 +522,11 @@ void serve(Model &model, const Tokenizer &tokenizer, const Serving &serving) {
       continue;
     }
     if (++clients > kMostClients) {
-      Client(file).reply(503, "{\"error\": {\"message\": \"too many requests at once\"}}");
+      // Nobody else can come in until this is done, so it must not wait for the client.
+      constexpr std::string_view kFull = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                                         "Content-Length: 0\r\n\r\n";
+      ::send(file, kFull.data(), kFull.size(), MSG_DONTWAIT);
+      close(file);
       clients--;
       continue;
     }

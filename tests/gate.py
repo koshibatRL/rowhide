@@ -66,14 +66,18 @@ class Mutant:
     # the engine writes ahead or needs the SSD) and "again" (it goes back, or draws a token) are the
     # parts of this one, and the others are programs with arguments.
     test: str = "reading"
-    says: str = ""  # a part of the message, if the engine notices it by itself
+    says: tuple[str, ...] = ()  # parts of messages, one of which comes if the engine notices it
 
 
 OWN = ("reading", "many", "writing", "again")  # tests, see Mutant
 
-# What the engine says if it gets numbers that are none, at the end or when it chooses experts
-NONE, TWICE = "the scores are no numbers", "a step names an expert twice"
-NO_SCORES = "the scores of the experts are no numbers"
+# What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
+# one token or for many
+NONE = (
+    "the scores are no numbers",
+    "a step names an expert twice",
+    "the scores of the experts are no numbers",
+)
 
 MUTANTS = [
     Mutant("no eps", "/width + eps)", "/width)"),
@@ -94,7 +98,7 @@ MUTANTS = [
     Mutant("an old key", "j0 + r == args.at ? new_k : kk[r]", "kk[r]"),
     Mutant("the next token is seen", "s[r] = j0 + r <= args.at ? s[r] : float2(NEVER);", ""),
     Mutant("halves for the query", "qq[i] = tq[32*i + lane]", "qq[i] = F(H(tq[32*i + lane]))"),
-    Mutant("the state stays", "state[j] = float2(s[1], now);", ""),
+    Mutant("the state stays", "kept[kept_at(args.at, n) + j] = now;", "", "kernels.metal"),
     Mutant("the state is mixed up", "s[0]*t[0] + s[1]*t[1]", "s[1]*t[0] + s[0]*t[1]"),
     Mutant("a gate that is always open", "if (gated) t *= 1/(1 + exp(-gate));", ""),
     Mutant("no fence", "[encoder waitForFence:in.fence];", "", "gpu.mm", "writing"),
@@ -105,13 +109,18 @@ MUTANTS = [
         "static_cast<double>(at) * step * 1.0000003",
         "model.cpp",
     ),
-    Mutant("the position is late", "numbers.at = length;", "numbers.at = length / 2;", "model.cpp"),
+    Mutant(
+        "the position is late",
+        "&length, sizeof(length));",
+        "std::array{length / 2}.data(), sizeof(length));",
+        "model.cpp",
+    ),
     Mutant(
         "a text keeps the old state",
-        "if (!each.per_token) std::memset",
-        "if (false) std::memset",
-        "model.cpp",
-        "writing",
+        "stays(int position) { return (position",
+        "stays(int position) { return position >= 0 && (position",
+        "shared.h",
+        "again",
     ),
     Mutant(
         "the old places of experts",
@@ -119,7 +128,7 @@ MUTANTS = [
         "chosen[i].down = unit(1);",
         "model.cpp",
         "writing",
-        TWICE,
+        NONE,
     ),
     Mutant(
         "no waiting for the SSD",
@@ -128,7 +137,7 @@ MUTANTS = [
         "",
         "model.cpp",
         "writing",
-        "a step has to wait for the one before",
+        ("a step has to wait for the one before",),
     ),
     Mutant(
         "the SSD is not awaited in the store",
@@ -147,7 +156,7 @@ MUTANTS = [
         '? static_cast<uint64_t>(integer("general.alignment")) : 32',
         "? uint64_t{32} : 32",
         "gguf.cpp",
-        says="does not begin where the one before it ends",
+        says=("does not begin where the one before it ends",),
     ),
     Mutant(
         "too many threads",
@@ -240,8 +249,8 @@ MUTANTS = [
     ),
     Mutant(
         "the wrong inputs stay",
-        "in.at(args[1] - 2, j)",
-        "in.at(args[1] - 1, j)",
+        "in.at(args[2] + at.y, at.x)",
+        "in.at(args[2], at.x)",
         "batch.metal",
         "many",
     ),
@@ -301,16 +310,23 @@ MUTANTS = [
     ),
     Mutant(
         "one too far back",
-        "in.reached - (length - 2) > each.rows)",
-        "in.reached - (length - 2) > each.rows + 1)",
+        "needed < in.inputs_from && !stays",
+        "needed < in.inputs_from - 1 && !stays",
         "model.cpp",
         "again",
     ),
     Mutant(
         "dropped tokens do not count",
-        "reached = std::max(reached, length);",
-        "",
+        "inputs_from = std::max(inputs_from, length - KEPT_INPUTS);",
+        "inputs_from = length - KEPT_INPUTS;",
         "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "dropped tokens do not count for many",
+        "in.inputs_from = std::max(in.inputs_from, in.length - KEPT_INPUTS);",
+        "in.inputs_from = in.length - KEPT_INPUTS;",
+        "batch.cpp",
         "again",
     ),
     Mutant(
@@ -344,8 +360,8 @@ MUTANTS = [
     ),
     Mutant(
         "an error harms the next text",
-        "if (rows > 0 || !inside_->doubtful) continue;",
-        "if (rows > 0 || inside_->doubtful) continue;",
+        "each.inputs || !inside_->doubtful",
+        "each.inputs || inside_->doubtful",
         "model.cpp",
         "server broken_token",
     ),
@@ -414,14 +430,14 @@ MUTANTS = [
     ),
     Mutant(
         "a mark from another text",
-        "marks_.back().length > same)",
-        "marks_.back().length > same + 1000)",
+        "marks_.back().length > after)",
+        "marks_.back().length > after + 1000)",
         "talk.cpp",
         "server conversation",
     ),
     Mutant(
         "text that is not the same",
-        "model_.written(same) == tokens[static_cast<size_t>(same)]",
+        "model_.written(same) == known[static_cast<size_t>(same)]",
         "true",
         "talk.cpp",
         "server conversation",
@@ -467,7 +483,7 @@ MUTANTS = [
         "",
         "batch.cpp",
         "many",
-        "the engine hangs",
+        ("the engine hangs",),
     ),
     Mutant(
         "a long text loses its end",
@@ -477,9 +493,9 @@ MUTANTS = [
         "many",
     ),
     Mutant(
-        "a single token at the end of a chunk",
-        "in.at(args[1] - 2, j)",
-        "in.at(max(args[1] - 2, 0), j)",
+        "the token before a chunk",
+        "if (token < 0) return kept",
+        "if (token < -1) return kept",
         "batch.metal",
         "many",
     ),
@@ -497,7 +513,7 @@ MUTANTS = [
         "NEVER : NEVER",
         "kernels.metal",
         "many",
-        NO_SCORES,
+        NONE,
     ),
     Mutant(
         "read ahead for nothing",
@@ -519,6 +535,84 @@ MUTANTS = [
         "slot.expert >= 0) slot.pending.failed = false;",
         "store.cpp",
         "build/test_store",
+    ),
+    Mutant(
+        "three tokens too many",
+        "std::min(wish.most, room)",
+        "std::min(wish.most + 3, room)",
+        "server.cpp",
+        "server answers",
+    ),
+    Mutant(
+        "it always says stop",
+        ': "\\"length\\"";',
+        ': "\\"stop\\"";',
+        "server.cpp",
+        "server answers",
+    ),
+    Mutant(
+        "half a character",
+        "take(whole_characters(std::string_view(waiting_).substr(0, sure)))",
+        "take(sure)",
+        "server.cpp",
+        "server ends",
+    ),
+    Mutant("the end stays behind", "out(pieces.rest());", "", "server.cpp", "server stop"),
+    Mutant(
+        "only the last stop counts",
+        "end = std::min(end, waiting_.find(stop));",
+        "end = waiting_.find(stop);",
+        "server.cpp",
+        "server stop",
+    ),
+    Mutant(
+        "min-p does nothing",
+        'wish.sampling.min_p = number_of(*json, "min_p");',
+        'number_of(*json, "min_p");',
+        "server.cpp",
+        "server choice",
+    ),
+    Mutant(
+        "the system is a user",
+        "wish.messages.push_back({name, ",
+        'wish.messages.push_back({name == "system" ? "user" : name, ',
+        "server.cpp",
+        "server choice",
+    ),
+    Mutant(
+        "an error without a word",
+        'client.send("data: " + message + "\\n\\n");',
+        "",
+        "server.cpp",
+        "server broken_token",
+    ),
+    Mutant(
+        "the seed of the program does nothing",
+        "} else if (!serving.seeded) {",
+        "} else {",
+        "server.cpp",
+        "server start",
+    ),
+    Mutant(
+        "wishes that it does not know",
+        'if (found == neutral.end()) refuse(name + " is not supported yet");',
+        "if (found == neutral.end()) continue;",
+        "server.cpp",
+        "server refusals",
+    ),
+    Mutant(
+        "the port of another program",
+        "serving.port > 0 && taken",
+        "serving.port < 0 && taken",
+        "server.cpp",
+        "server start",
+    ),
+    Mutant(
+        "a text needs no memory",
+        "static_cast<double>(rowhide::memory_for_text(file, context))",
+        "0 * static_cast<double>(rowhide::memory_for_text(file, context))",
+        "main.cpp",
+        "broken wrong_shares",
     ),
 ]
 
@@ -578,18 +672,20 @@ def engine(version: Version, *arguments: str | Path) -> str:
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     patience = None if version == Version() else 60  # a broken one may never end
-    try:
-        done = subprocess.run(
-            [version.program, *arguments],
-            capture_output=True,
-            text=True,
-            env=environment,
-            timeout=patience,
-        )
-    except subprocess.TimeoutExpired as late:
-        if b"waiting until another program" in (late.stderr or b""):
-            raise RuntimeError("another program uses the GPU, so this says nothing") from None
-        raise EngineError("the engine hangs") from None
+    while True:
+        try:
+            done = subprocess.run(
+                [version.program, *arguments],
+                capture_output=True,
+                text=True,
+                env=environment,
+                timeout=patience,
+            )
+            break
+        except subprocess.TimeoutExpired as late:
+            # If it had to wait for another program, that says nothing. Then it gets another try.
+            if b"waiting until another program" not in (late.stderr or b""):
+                raise EngineError("the engine hangs") from None
     if done.returncode != 0:
         raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
     return done.stdout
@@ -781,13 +877,13 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
 def check_back(version: Version, case: Case, folder: Path) -> bool:
     """Goes back in the texts and reads the ends again."""
     tokens = folder / "tokens"
-    write_lines(tokens, list(case.texts.values()))
-    said = [
-        engine(version, *how, "--share", str(share), "again", case.model, tokens).split()
-        for how in ([], ["--single"])
-        for share in (1, SHARE)
-    ]
-    good = said == [["same"] * len(case.texts)] * 4
+    good = True
+    # one by one takes long, and everything there is comes in the first blocks
+    for how, longest in (([], None), (["--single"], 600)):
+        write_lines(tokens, [text[:longest] for text in case.texts.values()])
+        for share in (1, SHARE):
+            said = engine(version, *how, "--share", str(share), "again", case.model, tokens)
+            good = good and said.split() == ["same"] * len(case.texts)
     print("    goes back and reads the end again:", end=" ")
     print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
     return good
@@ -905,7 +1001,7 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = check_writing(version, case, folder)
         except EngineError as error:
             print("   ", str(error).strip()[:300], flush=True)
-            return bool(mutant.says) and mutant.says in str(error)  # else, who knows why
+            return any(part in str(error) for part in mutant.says)  # else, who knows why
         if not good:
             return True
     return False

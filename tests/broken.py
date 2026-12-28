@@ -411,7 +411,8 @@ def lfm_ways() -> Iterator[Way]:
     yield Way("no words", model.matrix("token_embd.weight", shape=(WIDTH, 0)))
     empty = model.setting("tokenizer.ggml.tokens", [])
     yield Way("an empty table of words", empty, command="tokens")
-    yield Way("a number that is none", model.matrix("blk.1.attn_norm.weight", mean=math.nan))
+    for name in ("blk.1.attn_norm.weight", "token_embd_norm.weight"):  # one that experts see, too
+        yield Way(f"{name} has a number that is none", model.matrix(name, mean=math.nan))
 
 
 def minicpm_ways() -> Iterator[Way]:
@@ -633,6 +634,37 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         yield "tokens, with a closed output", "ends as if all were well"
 
 
+def wrong_shares(folder: Path) -> Iterator[tuple[str, str]]:
+    """Which share of the experts stays in the memory if nobody says it. A longer text needs memory,
+    too: that was forgotten once, and macOS would have ended the program."""
+    model = tiny("minicpm5_moe")
+    path = folder / "shares.gguf"
+    path.write_bytes(gguf(model))
+    sizes = {
+        m.name: len(numbers(m.name, m.shape, m.format, m.mean, m.spread)) for m in model.matrices
+    }
+    experts = sum(size for name, size in sizes.items() if "_exps." in name)
+    others = sum(sizes.values()) - experts
+
+    def share(memory: float, context: int) -> float:
+        how: list[str | Path] = [ENGINE, "--context", str(context), "share", path, str(int(memory))]
+        return float(ask(how).out or "nan")
+
+    # keys and values of 128 numbers with 2 bytes in 3 layers, the turns, and the token itself
+    a_token = 3 * 2 * 128 * 2 + 128 * 4 + 4
+    for context in (100, 8000):
+        needed = 1e9 + others + context * a_token
+        for room, least, most in (
+            (needed + 1.0 * experts + 9e6, 1, 1),  # 7 MB are for the vectors of the layers
+            (needed + 0.5 * experts + 7.4e6, 0.47, 0.53),
+            (needed, 0.1, 0.1),
+            (0, 0.1, 0.1),
+        ):
+            found = share(room, context)
+            if not least <= found <= most:
+                yield f"{room:.0f} bytes and {context} tokens", f"keep {found} of the experts"
+
+
 def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
     """The file becomes shorter after the engine has looked at its head: while it waits for its turn
     to load the matrices, or while it reads many tokens at once or writes one after the other, and
@@ -696,7 +728,7 @@ def main() -> int:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
         others = [
             each
-            for find in (wrong_commands, lost_ends)
+            for find in (wrong_commands, wrong_shares, lost_ends)
             if some in find.__name__
             for each in find(folder)
         ]

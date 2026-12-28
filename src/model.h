@@ -42,6 +42,10 @@ struct Sampling {
   double min_p = 0;        // only tokens that are at least this share as likely as the best one
   uint64_t seed = 0;       // the same seed and text give the same tokens
 };
+void check(const Sampling &sampling);  // throws std::runtime_error for numbers that make no sense
+
+// Bytes that a model needs for its text, besides the weights
+size_t memory_for_text(const Gguf &file, int context);
 
 class Model {
  public:
@@ -84,7 +88,7 @@ class Model {
   // The same, with a token that it chooses after all that it has read or written so far.
   // Both return at once if all experts are in memory. If not, they need the CPU to bring them.
   void write();
-  void choose_by(const Sampling &sampling);  // throws for numbers that make no sense
+  void choose_by(const Sampling &sampling);  // see check()
 
   // Until the GPU has finished all that was asked for, except for the last few tokens.
   void wait(int except = 0);

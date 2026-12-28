@@ -4,6 +4,7 @@
 //   rowhide chat MODEL                        the same for each line of the input, in one text
 //   rowhide serve MODEL                       the same for other programs, see server.h
 // The others are for tests:
+//   rowhide share MODEL BYTES                 prints which share of the experts fits into the memory
 //   rowhide tokens MODEL TEXT                 prints the tokens of a file with a text
 //   rowhide scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens, writes the scores of
 //                                            all words after each of them as floats, and what else
@@ -218,6 +219,21 @@ bool again(Model &model, const std::vector<int> &tokens, bool single) {
       return false;
     }
     if (found != wanted || read(static_cast<size_t>(from)) != wanted) return false;
+    // Back twice: the tokens after the first place are gone, and so is what they have overwritten.
+    if (!model.back_to(from)) return false;
+    const auto end_of_text = all.subspan(static_cast<size_t>(from));
+    const auto some = end_of_text.first(std::min<size_t>(2, end_of_text.size()));
+    if (single) {
+      model.read(some[0]);
+    } else {
+      model.read(some);
+    }
+    if (const int before = std::max(0, from - 8); model.back_to(before)) {
+      from = before;
+    } else if (!model.back_to(from)) {
+      return false;
+    }
+    if (read(static_cast<size_t>(from)) != wanted) return false;
     // A mark also works after more tokens than a convolution keeps, but nothing before it does.
     const auto on = [&] {
       model.read(tokens[0]), model.read(tokens[1]), model.wait();
@@ -303,36 +319,50 @@ void wait_for_turn() {
   if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
 }
 
-// The share of the experts for which there is enough memory now. macOS stops a program without a word
-// when the memory runs out, or, before that, compresses some of it, which makes everything slow.
-double share_that_fits(const Gguf &file, const Gpu &gpu) {
-  double experts = 0, others = 1e9;  // for the text, and for what other programs may still need
-  for (const rowhide::Tensor &each : file.tensors()) {
-    const bool expert = each.name.find("_exps.") != std::string::npos;
-    (expert ? experts : others) += static_cast<double>(each.bytes);
+// Bytes that all experts need together, and everything else that belongs to the model and its text.
+struct Needs {
+  double experts = 0, others = 0;
+
+  Needs(const Gguf &file, int context)
+      : others(static_cast<double>(rowhide::memory_for_text(file, context))) {
+    for (const rowhide::Tensor &each : file.tensors()) {
+      const bool expert = each.name.find("_exps.") != std::string::npos;
+      (expert ? experts : others) += static_cast<double>(each.bytes);
+    }
   }
-  const auto there = static_cast<double>(rowhide::take_note().free_bytes);
-  const double room = std::min(there, static_cast<double>(gpu.most_memory())) - others;
-  if (there <= 0 || experts <= 0 || room >= experts) return 1;
-  // with less than a tenth, a token might not have all of its experts at once
-  const double share = std::max(0.1, std::floor(100 * room / experts) / 100);
-  std::fprintf(stderr, "%.1f GB of memory are free now, so %.0f%% of the experts stay there and the "
-                       "others on the SSD (--share changes that)\n", there / 1e9, 100 * share);
-  return share;
+};
+
+// The share of the experts that fits into so much memory. With less than a tenth, a token might not
+// have all of its experts at once.
+constexpr double kLeastShare = 0.1;
+double share_that_fits(const Needs &needs, double room) {
+  constexpr double kSpare = 1e9;  // for reading many tokens at once, and for other programs
+  const double share = needs.experts > 0 ? (room - needs.others - kSpare) / needs.experts : 1;
+  return std::clamp(std::floor(100 * share) / 100, kLeastShare, 1.0);
 }
 
-// The same as a warning, for a share that somebody has chosen
-void warn_of_memory(const Gguf &file, double share) {
-  double needed = 0;
-  for (const rowhide::Tensor &each : file.tensors()) {
-    const bool expert = each.name.find("_exps.") != std::string::npos;
-    needed += static_cast<double>(each.bytes) * (expert ? share : 1);
-  }
+// For a share that somebody has chosen, or if not even the smallest one fits. macOS stops a program
+// without a word when the memory runs out, or, before that, compresses some of it, which makes
+// everything slow.
+void warn_of_memory(const Needs &needs, double share) {
+  const double needed = needs.others + share * needs.experts;
   const auto there = static_cast<double>(rowhide::take_note().free_bytes);
   if (there <= 0 || needed < there) return;
   std::fprintf(stderr, "only %.1f GB of memory are free now, and this needs %.1f GB; if macOS stops "
-                       "it, close other programs or try a smaller --share\n",
+                       "it, close other programs or try a smaller --share or --context\n",
                there / 1e9, needed / 1e9);
+}
+
+double choose_share(const Needs &needs, const Gpu &gpu) {
+  const auto there = static_cast<double>(rowhide::take_note().free_bytes);
+  if (there <= 0) return 1;  // nobody knows
+  const double share = share_that_fits(needs, std::min(there, static_cast<double>(gpu.most_memory())));
+  if (share < 1) {
+    std::fprintf(stderr, "%.1f GB of memory are free now, so %.0f%% of the experts stay there and the "
+                         "others on the SSD (--share changes that)\n", there / 1e9, 100 * share);
+  }
+  warn_of_memory(needs, share);
+  return share;
 }
 
 // Of tokens, on the command line
@@ -348,16 +378,21 @@ int count_in(const std::string &text) {
 }
 
 // What comes before the command. Takes it out of argc and argv.
+double number(const char *text) {
+  char *end = nullptr;
+  const double value = std::strtod(text, &end);
+  return end == text || *end != 0 ? std::nan("") : value;
+}
+
 struct Options {
   double share = 0;  // 0: as much as fits
   int context = 8192;
   int port = 8080;
-  bool single = false;
+  bool single = false, seeded = false;
   uint64_t keep = 0;  // bytes on the SSD for texts
   rowhide::Sampling sampling;
 
   Options(int &argc, char **&argv) {
-    bool seeded = false;
     for (; argc > 1 && std::strncmp(argv[1], "--", 2) == 0; argc--, argv++) {
       const std::string name = argv[1];
       if (name == "--single") {
@@ -399,13 +434,7 @@ struct Options {
       argc--, argv++;
     }
     if (!seeded) sampling.seed = std::random_device()();
-  }
-
- private:
-  static double number(const char *text) {
-    char *end = nullptr;
-    const double value = std::strtod(text, &end);
-    return end == text || *end != 0 ? std::nan("") : value;
+    rowhide::check(sampling);
   }
 };
 
@@ -419,7 +448,7 @@ int run(int argc, char **argv) {
   };
   if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
   if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve") && has({3})) &&
-      !(what == "tokens" && has({4})) && !(what == "scores" && has({6, 7})) &&
+      !((what == "tokens" || what == "share") && has({4})) && !(what == "scores" && has({6, 7})) &&
       !(what == "again" && has({4})) && !(what == "shelf" && has({5})) && !(what == "write" && has({5, 7})) &&
       !(what == "compare" && argc >= 5) && !(what == "drop" && has({3}))) {
     std::fprintf(stderr, "usage: rowhide [OPTIONS] ask MODEL \"QUESTION\" [COUNT]\n"
@@ -441,6 +470,7 @@ int run(int argc, char **argv) {
                          "                   with them after a new start without reading them again\n"
                          "  --port N         for serve (8080)\n\n"
                          "For the tests, see src/main.cpp:\n"
+                         "       rowhide [--context N] share MODEL BYTES\n"
                          "       rowhide tokens MODEL TEXT\n"
                          "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
                          "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
@@ -455,6 +485,10 @@ int run(int argc, char **argv) {
     return 0;
   }
   const Gguf file(argv[2]);
+  if (what == "share") {
+    std::printf("%.2f\n", share_that_fits(Needs(file, options.context), number(argv[3])));
+    return 0;
+  }
   if (what == "tokens") {
     std::ifstream in(argv[3], std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -475,10 +509,11 @@ int run(int argc, char **argv) {
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
     wait_for_turn();
-    if (options.share > 0) warn_of_memory(file, share);
-    const rowhide::Weights weights(gpu, file, options.share > 0 ? share : share_that_fits(file, gpu));
-    const int size = static_cast<int>(question.size()) + count + 1;
-    Model model(weights, what == "ask" ? size : options.context);
+    const int size = what == "ask" ? static_cast<int>(question.size()) + count + 1 : options.context;
+    const Needs needs(file, size);
+    if (options.share > 0) warn_of_memory(needs, share);
+    const rowhide::Weights weights(gpu, file, options.share > 0 ? share : choose_share(needs, gpu));
+    Model model(weights, size);
     model.choose_by(options.sampling);
     std::optional<Shelf> room;
     if (options.keep > 0) {
@@ -495,7 +530,7 @@ int run(int argc, char **argv) {
       chat(model, tokenizer, shelf);
     } else {
       const std::string path = argv[2], name = path.substr(path.rfind('/') + 1);
-      rowhide::serve(model, tokenizer, {options.port, name, options.sampling, shelf});
+      rowhide::serve(model, tokenizer, {options.port, name, options.sampling, options.seeded, shelf});
     }
     return 0;
   }
@@ -506,7 +541,7 @@ int run(int argc, char **argv) {
   Gpu gpu;
   const double start = now_ms();
   wait_for_turn();
-  warn_of_memory(file, share);
+  warn_of_memory(Needs(file, static_cast<int>(longest) + count + 1), share);
   const rowhide::Weights weights(gpu, file, share);
   const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",

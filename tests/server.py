@@ -1,6 +1,7 @@
 """Does the server answer like the API of OpenAI, and like `rowhide chat`?
 
-    make && python3 tests/server.py [answers|choice|stop|refusals|connections|conversation|shelf]
+    make && python3 tests/server.py [answers|choice|stop|refusals|connections|conversation|
+                                     broken_token|ends|start|shelf]
 
 It serves tiny models with random weights, so the answers are nonsense, but always the same.
 """
@@ -19,11 +20,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from broken import ENGINE, Q4_K, Model, gguf, numbers, tiny
+from broken import ENGINE, MARKS, Q4_K, Model, gguf, numbers, tiny
 
 CONTEXT = 1500
 BLOCK = 256  # tokens, see src/shared.h
@@ -113,6 +115,18 @@ def with_broken_token(model: Model) -> bytes:
     return file.replace(old, new)
 
 
+def written(model: Model, place: Path, question: str, count: int) -> list[int]:
+    """The tokens of the answer, without the server"""
+    path, text, asked = (place / name for name in ("written.gguf", "text", "asked"))
+    path.write_bytes(gguf(model))
+    text.write_text(f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n")
+    how = {"capture_output": True, "text": True, "check": True}
+    asked.write_text(subprocess.run([ENGINE, "tokens", path, text], **how).stdout)  # type: ignore
+    done = subprocess.run([ENGINE, "write", path, asked, str(count)], **how)  # type: ignore
+    tokens: list[int] = json.loads(done.stdout)["tokens"]
+    return tokens
+
+
 def test_answers(port: int) -> None:
     question = [user("Why is the sky blue?")]
     code, whole = ask(port, question)
@@ -139,8 +153,19 @@ def test_answers(port: int) -> None:
         }
     ]
     assert said(ask(port, parted)) == text
+    for most in (1, 7):
+        code, whole = ask(port, question, max_tokens=most)
+        assert whole["usage"]["completion_tokens"] == most
+        assert whole["choices"][0]["finish_reason"] == "length"
+        assert text.startswith(said((code, whole))) and said((code, whole))
     # the usual settings of other programs
     usual: dict[str, Any] = {
+        "model": "gpt-5",
+        "logprobs": False,
+        "logit_bias": {},
+        "frequency_penalty": 0.0,
+        "store": True,
+        "metadata": {"a": "b"},
         "n": 1,
         "top_p": 1,
         "presence_penalty": 0,
@@ -180,20 +205,36 @@ def test_choice(port: int) -> None:
     assert said(ask(port, question, **hot)) == text
     assert said(ask(port, question, temperature=1.5, seed=8)) != text
     assert said(ask(port, question, temperature=1.5)) != said(ask(port, question, temperature=1.5))
-    assert said(ask(port, question)) == said(ask(port, question, temperature=0, seed=8))
+    best = said(ask(port, question))
+    assert said(ask(port, question, temperature=0, seed=8)) == best
+    assert said(ask(port, question, temperature=1.5, seed=7, min_p=1)) == best
+    assert said(ask(port, question, temperature=1e-40, seed=7)) == best
+    # who says it matters
+    rule = "Be brief."
+    by_system = said(ask(port, [{"role": "system", "content": rule}, *question]))
+    assert by_system != said(ask(port, [user(rule), *question]))
+    assert by_system == said(ask(port, [{"role": "developer", "content": rule}, *question]))
 
 
 def test_stop(port: int) -> None:
     question = [user("Why is the sky blue?")]
     text = said(ask(port, question))
     stop = text[10:13]
-    for more in ({"stop": stop}, {"stop": ["not in there", stop]}):
+    for more in ({"stop": stop}, {"stop": ["not in there", stop]}, {"stop": [stop, "not there"]}):
         code, whole = ask(port, question, **more)
         assert said((code, whole)) == text[: text.index(stop)]
         assert whole["choices"][0]["finish_reason"] == "stop"
         parts = stream(port, question, **more)
         pieces = [part["choices"][0]["delta"].get("content", "") for part in parts]
         assert "".join(pieces) == text[: text.index(stop)]
+    # what looks like the beginning of a stop, at the end
+    never = text[-3:] + "\n"
+    assert said(ask(port, question, stop=never)) == text
+    pieces = [
+        part["choices"][0]["delta"].get("content", "")
+        for part in stream(port, question, stop=never)
+    ]
+    assert "".join(pieces) == text
 
 
 def test_refusals(port: int) -> None:
@@ -220,6 +261,16 @@ def test_refusals(port: int) -> None:
         ({"logprobs": True}, "logprobs"),
         ({"tools": [{"type": "function"}]}, "tools"),
         ({"response_format": {"type": "json_object"}}, "response_format"),
+        ({"typical_p": 0.5}, "typical_p"),
+        ({"mirostat": 2}, "mirostat"),
+        ({"logprobs": 5}, "logprobs"),
+        ({"ignore_eos": True}, "ignore_eos"),
+        ({"reasoning_effort": "high"}, "reasoning_effort"),
+        ({"stop_token_ids": [3]}, "stop_token_ids"),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, "chat_template_kwargs"),
+        ({"some_new_thing": 0.5}, "some_new_thing"),
+        ({"messages": [{**good[0], "tool_calls": [{"id": "1"}]}]}, "tool_calls"),
+        ({"messages": good, "metadata": [0] * 150_000}, "too many"),
     ):
         code, body = ask(port, good, **more)
         assert code == 400 and reason in body["error"]["message"], (more, code, body)
@@ -264,6 +315,29 @@ def test_connections(port: int) -> None:
     for thread in threads:
         thread.join()
     assert found == alone
+    # more clients than it takes, one of whom never stops sending
+    idle = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(64)]
+    time.sleep(0.2)
+    done = threading.Event()
+
+    def drip() -> None:
+        with suppress(OSError), socket.create_connection(("127.0.0.1", port)) as slow:
+            while not done.wait(0.2):
+                slow.sendall(b"x")
+
+    dripping = threading.Thread(target=drip)
+    dripping.start()
+    time.sleep(0.4)
+    for each in idle:
+        each.close()
+    start = time.monotonic()
+    while True:
+        with suppress(OSError, http.client.HTTPException, ValueError):
+            if send(port, "GET", "/health")[0] == 200:
+                break
+        assert time.monotonic() - start < 3, "nobody can come in"
+    done.set()
+    dripping.join()
     # somebody who leaves does not keep the others waiting
     long = {"max_tokens": 1400, "temperature": 5, "seed": 3}
     start = time.monotonic()
@@ -290,6 +364,75 @@ def test_broken_token(port: int) -> None:
     code, body = ask(port, [user("Why is ~ the sky blue? " * 40)])
     assert code == 500 and "no numbers" in body["error"]["message"], (code, body)
     assert said(ask(port, good)) == text
+    path, head = "/v1/chat/completions", {"Content-Type": "application/json"}
+    request = json.dumps({"messages": [user("Why is ~ the sky blue?")], "stream": True})
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    connection.request("POST", path, request, head)
+    parts = connection.getresponse().read().decode().split("\n\n")
+    connection.close()
+    assert "no numbers" in parts[-2] and "error" in json.loads(parts[-2].removeprefix("data: ")), (
+        parts
+    )
+    assert not any("HTTP/1.1" in part or "[DONE]" in part for part in parts), parts
+    assert said(ask(port, good)) == text
+
+
+def test_ends(model: Model) -> None:
+    """An answer that the model itself ends, and that has a character in three tokens"""
+    question, count = "Why is the sky blue?", 30
+    with tempfile.TemporaryDirectory() as name:
+        place = Path(name)
+        tokens = written(model, place, question, count)
+        once = [
+            i
+            for i, token in enumerate(tokens)
+            if tokens.count(token) == 1
+            and token >= len(MARKS) + 94  # no byte alone, as in questions
+        ]
+        first = next(i for i in once if i > 1 and i + 1 in once and i + 2 in once)
+        end = next(i for i in once if i > first + 4)
+        words = model.settings["tokenizer.ggml.tokens"]
+        assert isinstance(words, list)
+        new = [str(word) for word in words]
+        # the bytes E3 81 82, in the letters that a vocabulary has for them
+        for i, letter in enumerate(("\u00e3", "\u0123", "\u0124")):
+            new[tokens[first + i]] = letter
+        other = model.setting("tokenizer.ggml.tokens", new)
+        other = other.setting("tokenizer.ggml.eos_token_id", tokens[end])
+        path = place / "ends.gguf"
+        path.write_bytes(gguf(other))
+        before = "".join(str(words[t]) for t in tokens[:first])
+        text = before + "\u3042" + "".join(str(words[t]) for t in tokens[first + 3 : end])
+        with server(path) as port:
+            code, whole = ask(port, [user(question)], max_tokens=count)
+            assert said((code, whole)) == text, (said((code, whole)), text)
+            assert whole["choices"][0]["finish_reason"] == "stop"
+            parts = stream(port, [user(question)], max_tokens=count)
+            pieces = [part["choices"][0]["delta"].get("content", "") for part in parts]
+            assert "\u3042" in pieces and "".join(pieces) == text, pieces
+            assert parts[-1]["choices"][0]["finish_reason"] == "stop"
+            # in the middle of the character
+            assert said(ask(port, [user(question)], max_tokens=first + 2)).startswith(before)
+
+
+def test_start(path: Path) -> None:
+    """The options of the program, and a port that another program has"""
+    hot = ("--temperature", "1.5", "--seed", "7")
+    with server(path, *hot) as port:
+        texts = {said(ask(port, [user("Why?")])) for _ in range(2)}
+        assert texts == {said(ask(port, [user("Why?")], seed=7, temperature=1.5))}
+        assert said(ask(port, [user("Why?")], seed=8)) not in texts
+    with server(path, *hot[:2]) as port:
+        assert len({said(ask(port, [user("Why?")])) for _ in range(2)}) == 2
+    for host in ("0.0.0.0", "127.0.0.1"):
+        with socket.create_server((host, 0)) as other:
+            port = other.getsockname()[1]
+            how: list[str | Path] = [ENGINE, "--port", str(port), "--context", "100", "serve", path]
+            try:
+                done = subprocess.run(how, capture_output=True, text=True, timeout=10)
+            except subprocess.TimeoutExpired as late:
+                raise AssertionError("it takes the port of another program") from late
+            assert done.returncode == 1 and "another program uses port" in done.stderr, done
 
 
 def test_shelf(model: Path) -> None:
@@ -371,13 +514,21 @@ def main() -> int:
                         print(f"server: WRONG, {test.__name__} with {name}", flush=True)
                         raise
                     count += 1
-        for name, _, _ in files[:2] if "shelf".endswith(only) else []:
-            try:
-                test_shelf(Path(place) / f"{name}.gguf")
-            except AssertionError:
-                print(f"server: WRONG, test_shelf with {name}", flush=True)
-                raise
-            count += 1
+        for model in (lfm, minicpm):
+            path = Path(place) / f"{model.kind}.gguf"
+            for own, start in (
+                (test_ends, partial(test_ends, model)),
+                (test_start, partial(test_start, path)),
+                (test_shelf, partial(test_shelf, path)),
+            ):
+                if not own.__name__.endswith(only):
+                    continue
+                try:
+                    start()
+                except AssertionError:
+                    print(f"server: WRONG, {own.__name__} with {model.kind}", flush=True)
+                    raise
+                count += 1
     print(f"server: ok, {count} tests")
     return 0
 

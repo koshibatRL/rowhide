@@ -491,26 +491,36 @@ Place Weights::at(const Tensor &tensor) const {
   return {memory.id, found->second};
 }
 
-Model::Model(const Weights &weights, int context, int library, const Model *other)
-    : inside_(std::make_unique<Inside>(weights, context, library)) {
-  Inside &in = *inside_;
-  const Shape &s = in.shape;
+namespace {
+size_t work_for(const Shape &s, int context) {
   auto caches = static_cast<size_t>(s.head_width) * sizeof(float);  // and the table of the turns
   for (const int heads : s.heads_kv) {
     const size_t inputs = static_cast<size_t>(s.width) * sizeof(float) * 2 / BLOCK;
     caches += heads > 0 ? static_cast<size_t>(heads * s.head_width) * 4 : inputs;
   }
+  constexpr size_t kLayer = 1 << 20;  // more than the vectors of a layer need
+  return caches * static_cast<size_t>(context) + static_cast<size_t>(s.layers + 4) * kLayer;
+}
+size_t tokens_for(int context) { return static_cast<size_t>(context + 1) * sizeof(int32_t); }
+}  // namespace
+
+size_t memory_for_text(const Gguf &file, int context) {
+  return work_for(shape_of(file), context) + tokens_for(context);
+}
+
+Model::Model(const Weights &weights, int context, int library, const Model *other)
+    : inside_(std::make_unique<Inside>(weights, context, library)) {
+  Inside &in = *inside_;
+  const Shape &s = in.shape;
   if (context > s.longest) {
     throw std::runtime_error("the model was made for " + std::to_string(s.longest) + " tokens");
   }
-  constexpr size_t kLayer = 1 << 20;  // more than the vectors of a layer need
   if (other) {
     if (other->context() != context) throw std::runtime_error("models of different sizes");
     in.work = other->inside_->work, in.tokens = other->inside_->tokens;
   } else {
-    in.work = in.gpu.allocate(caches * static_cast<size_t>(context) +
-                              static_cast<size_t>(s.layers + 4) * kLayer);
-    in.tokens = in.gpu.allocate(static_cast<size_t>(context + 1) * sizeof(int32_t));
+    in.work = in.gpu.allocate(work_for(s, context));
+    in.tokens = in.gpu.allocate(tokens_for(context));
   }
   in.make_plan();
 }
@@ -615,14 +625,19 @@ const float *Model::scores() const {
   return reinterpret_cast<const float *>(inside_->work.data + inside_->scores.offset);
 }
 
-void Model::choose_by(const Sampling &sampling) {
+void check(const Sampling &sampling) {
   if (!(sampling.temperature >= 0 && sampling.temperature <= 100)) {
     throw std::runtime_error("the temperature has to be from 0 to 100");
   }
   if (!(sampling.min_p >= 0 && sampling.min_p <= 1)) {
     throw std::runtime_error("min-p has to be from 0 to 1");
   }
+}
+void Model::choose_by(const Sampling &sampling) {
+  check(sampling);
   inside_->sampling = sampling;
+  // With so little the GPU would divide by zero, and only the best token has a chance anyway.
+  if (sampling.temperature < 1e-30) inside_->sampling.temperature = 0;
 }
 
 int Model::written(int at) const {

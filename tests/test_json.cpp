@@ -51,6 +51,11 @@ void test_refusals() {
   }
   assert(refused(std::string(100000, '[')));  // and the stack is large enough
   assert(!refused(std::string(50, '[') + std::string(50, ']')));
+  std::string many = "[0";
+  for (int i = 0; i < 90'000; i++) many += ",0";
+  assert(!refused(many + "]"));
+  for (int i = 0; i < 90'000; i++) many += ",0";
+  assert(refused(many + "]"));
 }
 
 void test_characters() {

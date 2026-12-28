@@ -10,6 +10,7 @@ namespace rowhide {
 namespace {
 
 constexpr int kDeepest = 64;
+constexpr int kMostValues = 100'000;  // each needs about 200 bytes, and maybe only 2 in the text
 
 // The bytes of the character at the start of the text; 0: it is not valid, -1: its end is missing.
 int length_of_character(std::string_view text) {
@@ -69,6 +70,7 @@ class Parser {
 
   Json value(int depth) {
     if (depth > kDeepest) fail();
+    if (++values_ > kMostValues) throw std::runtime_error("this JSON has too many values");
     skip();
     Json to;
     if (take("null")) return to;
@@ -172,6 +174,7 @@ class Parser {
   }
 
   std::string_view rest_;
+  int values_ = 0;
 };
 
 }  // namespace

@@ -14,11 +14,12 @@ struct Serving {
   int port = 8080;
   std::string name;   // of the model
   Sampling sampling;  // unless a request has its own
+  bool seeded = false;  // whether the seed counts, too. If not, each request gets another one
   Shelf *shelf = nullptr;  // for texts, if they are to stay after the program has ended
 };
 
 // Only programs on this computer can connect. Returns never; throws std::runtime_error if the port
-// is not free, or if the model or the GPU has failed.
+// is not free, and ends the program if the GPU has failed.
 [[noreturn]] void serve(Model &model, const Tokenizer &tokenizer, const Serving &serving);
 
 }  // namespace rowhide
