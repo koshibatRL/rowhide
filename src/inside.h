@@ -75,6 +75,7 @@ struct Model::Inside {
   int length = 0;
   int reached = 0;  // the largest length of this text, also if tokens were dropped later
   bool scored = false;  // whether the scores belong to the last token
+  bool doubtful = false;  // since the last finish(), something may have become no number
   uint64_t last = 0;
   std::set<std::string> asked;
 

@@ -403,7 +403,7 @@ void Model::Inside::send(bool choose) {
     bring(static_cast<int>(m), meetings[m]);
   }
   submit(plan.size());
-  length++, scored = true;
+  length++, scored = doubtful = true;
   reached = std::max(reached, length);
 }
 Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
@@ -527,8 +527,14 @@ void Model::forget() {
   for (const Kept &each : inside_->kept) {
     const size_t rows = static_cast<size_t>(each.rows);  // the text begins after inputs of zero
     if (rows > 0) std::memset(inside_->work.data + each.places[0].offset, 0, rows * each.bytes);
+    // Attention gives rows after the last token the weight zero, but zero times NaN is NaN.
+    if (rows > 0 || !inside_->doubtful) continue;
+    for (int i = 0; i < each.count; i++) {
+      std::memset(inside_->work.data + each.places[i].offset, 0,
+                  static_cast<size_t>(inside_->context) * each.bytes);
+    }
   }
-  inside_->length = inside_->reached = 0, inside_->scored = false;
+  inside_->length = inside_->reached = 0, inside_->scored = inside_->doubtful = false;
 }
 
 bool Model::back_to(int length) {
@@ -623,6 +629,7 @@ void Model::finish() {
   if (length() > 0 && !std::all_of(scores(), scores() + words(), [](float x) { return std::isfinite(x); })) {
     throw std::runtime_error("the scores are no numbers; is the model broken?");
   }
+  inside_->doubtful = false;
 }
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }

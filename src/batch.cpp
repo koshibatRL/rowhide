@@ -405,6 +405,7 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
     if (token < 0 || token >= s.words) throw std::runtime_error("no such token");
   }
   first = 0;
+  in.doubtful = true;
   if (in.last > 0) in.gpu.wait(in.last);
   if (notes) notes->resize(notes->size() + tokens.size());
   auto *text = reinterpret_cast<int32_t *>(in.tokens.data) + in.length;

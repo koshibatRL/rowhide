@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from broken import ENGINE, gguf, tiny
+from broken import ENGINE, Q4_K, Model, gguf, numbers, tiny
 
 CONTEXT = 1500
 Answer = tuple[int, dict[str, Any]]
@@ -91,6 +93,21 @@ def said(answer: Answer) -> str:
 
 def user(text: str) -> dict[str, Any]:
     return {"role": "user", "content": text}
+
+
+def with_broken_token(model: Model) -> bytes:
+    """The file of a model where the numbers of the token "~" are infinite."""
+    table = model.find("token_embd.weight")
+    assert table.format == Q4_K and model.find("output.weight")  # else it would break all scores
+    old = numbers(table.name, table.shape, table.format, table.mean, table.spread)
+    tokens = model.settings["tokenizer.ggml.tokens"]
+    assert isinstance(tokens, list)
+    row = len(old) // len(tokens)
+    at = [str(each) for each in tokens].index("~") * row
+    new = old[:at] + struct.pack("<e", math.inf) + old[at + 2 :]
+    file = gguf(model)
+    assert file.count(old) == 1
+    return file.replace(old, new)
 
 
 def test_answers(port: int) -> None:
@@ -263,6 +280,15 @@ def test_connections(port: int) -> None:
     assert send(port, "GET", "/v1/models?x=1")[1]["data"][0]["id"].endswith(".gguf")
 
 
+def test_broken_token(port: int) -> None:
+    """A text that the model cannot calculate must not harm the ones after it."""
+    good = [user("Why is the sky blue?")]
+    text = said(ask(port, good))
+    code, body = ask(port, [user("Why is ~ the sky blue? " * 40)])
+    assert code == 500 and "no numbers" in body["error"]["message"], (code, body)
+    assert said(ask(port, good)) == text
+
+
 TESTS = (
     test_answers,
     test_choice,
@@ -274,19 +300,30 @@ TESTS = (
 
 
 def main() -> int:
-    wanted = [test for test in TESTS if test.__name__.endswith(sys.argv[1] if sys.argv[1:] else "")]
+    only = sys.argv[1] if sys.argv[1:] else ""
+    lfm, minicpm = tiny("lfm2moe"), tiny("minicpm5_moe")
+    files = [
+        ("lfm2moe", gguf(lfm), TESTS),
+        ("minicpm5_moe", gguf(minicpm), TESTS),
+        ("broken_token", with_broken_token(minicpm), (test_broken_token,)),
+    ]
+    count = 0
     with tempfile.TemporaryDirectory() as place:
-        for kind in ("lfm2moe", "minicpm5_moe"):
-            path = Path(place) / f"{kind}.gguf"
-            path.write_bytes(gguf(tiny(kind)))
+        for name, data, tests in files:
+            wanted = [test for test in tests if test.__name__.endswith(only)]
+            if not wanted:
+                continue
+            path = Path(place) / f"{name}.gguf"
+            path.write_bytes(data)
             with server(path) as port:
                 for test in wanted:
                     try:
                         test(port)
                     except AssertionError:
-                        print(f"server: WRONG, {test.__name__} with {kind}", flush=True)
+                        print(f"server: WRONG, {test.__name__} with {name}", flush=True)
                         raise
-    print(f"server: ok, {len(wanted)} tests with 2 models")
+                    count += 1
+    print(f"server: ok, {count} tests")
     return 0
 
 
