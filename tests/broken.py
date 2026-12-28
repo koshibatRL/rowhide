@@ -511,7 +511,7 @@ def run(way: Way, folder: Path) -> Answer:
         file.flush()
         path = Path(file.name)
         if way.command == "tokens":
-            answer = ask([ENGINE, "tokens", path, folder / "text"], stderr=subprocess.DEVNULL)
+            answer = ask([ENGINE, "tokens", path, folder / "text"])
         elif way.command == "ask":
             answer = ask([ENGINE, "ask", path, "ab(c", str(WRITTEN)])
         else:
