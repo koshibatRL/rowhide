@@ -16,6 +16,7 @@ constexpr int kWritten = 72, kCounted = 60;  // tokens in a round; the first one
 constexpr int kAhead = 2;  // tokens that the GPU gets before it has finished the last one
 constexpr int kDraws = 4000;
 constexpr double kEnough = 0.7;  // share of the rounds that have to be good
+constexpr size_t kLeast = 8;     // rounds; with fewer, the interval is too narrow
 
 double now_ms() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; }
 
@@ -53,14 +54,14 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
   const auto add = [&](const std::string &name, const std::string &source) {
     const int library = source.empty() ? 0 : weights.gpu.add_library(source);
     names.push_back(name);
-    models.push_back(std::make_unique<Model>(weights, context, library));
+    models.push_back(std::make_unique<Model>(weights, context, library,
+                                             models.empty() ? nullptr : models[0].get()));
   };
   for (const Contender &each : contenders) add(each.name, each.source);
   add(contenders[0].name + ", again", contenders[0].source);
 
   std::vector<std::vector<double>> ms(models.size());
   std::vector<bool> same(models.size(), true);
-  std::vector<int> expected;
   std::vector<std::string> spoiled;
   std::vector<size_t> order(models.size());
   std::iota(order.begin(), order.end(), 0);
@@ -68,6 +69,7 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
   for (int round = -1; round < rounds; round++) {  // the first one does not count
     std::shuffle(order.begin(), order.end(), shuffle);
     std::vector<double> took(models.size());
+    std::vector<std::vector<int>> wrote(models.size());
     const Note before = take_note();
     for (const size_t i : order) {
       Model &model = *models[i];
@@ -81,13 +83,12 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
       }
       model.wait();
       took[i] = (now_ms() - start) / kCounted;
-      std::vector<int> tokens;
+      model.finish();
       for (int t = 0; t < kWritten; t++) {
-        tokens.push_back(model.written(static_cast<int>(text.size()) + t));
+        wrote[i].push_back(model.written(static_cast<int>(text.size()) + t));
       }
-      if (expected.empty()) expected = tokens;
-      same[i] = same[i] && tokens == expected;
     }
+    for (size_t i = 0; i < models.size(); i++) same[i] = same[i] && wrote[i] == wrote[0];
     if (round < 0) continue;
     const std::vector<std::string> wrong = problems(before, take_note(), Limits{});
     if (!wrong.empty()) {
@@ -98,13 +99,16 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
   }
 
   const size_t good = ms[0].size();
-  const bool enough = static_cast<double>(good) >= kEnough * rounds && good > 0;
+  const bool enough = static_cast<double>(good) >= kEnough * rounds && good >= kLeast;
+  const bool alike = std::all_of(same.begin(), same.end(), [](bool each) { return each; });
+  bool level = false;  // the first one is as fast as itself
   std::printf("{\"rounds\": %d, \"good\": %zu, \"enough\": %s", rounds, good,
               enough ? "true" : "false");
   for (size_t i = 0; i < models.size() && good > 0; i++) {
     std::vector<double> ratios(good);
     for (size_t r = 0; r < good; r++) ratios[r] = ms[i][r] / ms[0][r];
     const Range range = judged(ratios);
+    if (i + 1 == models.size()) level = range.low <= 1 && range.high >= 1;
     std::printf(",\n \"%s\": {\"ms\": %.4f, \"ratio\": %.4f, \"low\": %.4f, \"high\": %.4f, "
                 "\"same_tokens\": %s}",
                 names[i].c_str(), median(ms[i]), range.value, range.low, range.high,
@@ -114,8 +118,9 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
   for (size_t i = 0; i < spoiled.size(); i++) {
     std::printf("%s\"%s\"", i ? ", " : "", spoiled[i].c_str());
   }
-  std::printf("]}\n");
-  return enough;
+  const bool valid = enough && alike && level;
+  std::printf("],\n \"valid\": %s}\n", valid ? "true" : "false");
+  return valid;
 }
 
 }  // namespace engine

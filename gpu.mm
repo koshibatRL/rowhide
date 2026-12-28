@@ -30,18 +30,31 @@ struct Gpu::Inside {
   // Metal does not watch our memory, so it may start a command buffer before the last one has
   // finished. The fence stops it.
   id<MTLFence> fence;
+  id<MTLSharedEvent> done;  // the number of the last steps that the GPU has finished
   id<MTLResidencySet> resident;
   std::vector<id<MTLBuffer>> memories;
   std::vector<id<MTLComputePipelineState>> kernels;
   std::map<std::string, Kernel> known;
   std::deque<id<MTLCommandBuffer>> sent;
   uint64_t count = 0;
+  uint64_t checked = 0;  // so many have not failed
 
   // Null for those that are forgotten; the GPU has finished these.
   id<MTLCommandBuffer> find(uint64_t number) const {
     if (number == 0 || number > count) throw std::runtime_error("the GPU never got this number");
     if (count - number >= sent.size()) return nil;
     return sent[sent.size() - 1 - (count - number)];
+  }
+
+  // Throws if one up to this number has failed. The GPU tells it a little after the end of the
+  // steps, so those that have not told it yet are checked the next time, unless we wait for it.
+  void check(uint64_t number, bool wait) {
+    for (; checked < number; checked++) {
+      id<MTLCommandBuffer> commands = find(checked + 1);
+      if (wait) [commands waitUntilCompleted];
+      if (commands.status == MTLCommandBufferStatusError) fail("the GPU failed", commands.error);
+      if (commands.status != MTLCommandBufferStatusCompleted) return;
+    }
   }
 };
 
@@ -52,6 +65,7 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
     if (in.device == nil) throw std::runtime_error("no GPU");
     in.queue = [in.device newCommandQueue];
     in.fence = [in.device newFence];
+    in.done = [in.device newSharedEvent];
     std::string source = kKernels;
     if (const char *path = std::getenv("ENGINE_KERNELS")) {  // for tests that break something
       std::ifstream file(path);
@@ -168,10 +182,11 @@ uint64_t Gpu::submit(std::span<const Step> steps) {
     }
     [encoder updateFence:in.fence];
     [encoder endEncoding];
+    [commands encodeSignalEvent:in.done value:in.count + 1];
     [commands commit];
     in.sent.push_back(commands);
     if (in.sent.size() > kKept) {
-      [in.sent.front() waitUntilCompleted];
+      in.check(in.count + 1 - kKept, true);
       in.sent.pop_front();
     }
   }
@@ -181,15 +196,19 @@ uint64_t Gpu::submit(std::span<const Step> steps) {
 void Gpu::wait(uint64_t number) {
   id<MTLCommandBuffer> commands = inside_->find(number);
   if (commands == nil) return;
-  while (commands.status < MTLCommandBufferStatusCompleted) {
+  while (inside_->done.signaledValue < number) {  // changes earlier than the status
+    if (commands.status == MTLCommandBufferStatusError) break;
     __asm__ volatile("wfe");  // rest until the next event, about a microsecond
   }
-  if (commands.status == MTLCommandBufferStatusError) fail("the GPU failed", commands.error);
+  inside_->check(number, false);
 }
+
+void Gpu::finish() { inside_->check(inside_->count, true); }
 
 double Gpu::seconds(uint64_t number) const {
   id<MTLCommandBuffer> commands = inside_->find(number);
   if (commands == nil) throw std::runtime_error("the time of this token is forgotten");
+  [commands waitUntilCompleted];
   return commands.GPUEndTime - commands.GPUStartTime;
 }
 

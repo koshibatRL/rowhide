@@ -36,6 +36,7 @@ constexpr double kUnknownTime = std::numeric_limits<double>::quiet_NaN();
 constexpr int kUnknownHeat = -1;
 
 constexpr int64_t kUnsurePages = 50;  // so many decompressions may be missing in a note
+constexpr uint64_t kAtOnce = 1'000'000;  // ns within which clock and counters must be read
 constexpr const char *kDisplay = "com.apple.iokit.hid.displayStatus";  // 1: on, 0: asleep
 
 // Where the values come from. To find these takes longer than to ask them.
@@ -302,9 +303,7 @@ class Mapping {
   size_t size_ = 0;
 };
 
-}  // namespace
-
-Note take_note() {
+Note ask_all() {
   Note note{};
   note.ns = to_ns(mach_absolute_time());
   note.cpu_s = cpu_time();
@@ -322,6 +321,20 @@ Note take_note() {
   note.on_battery = on_battery();
   note.display_asleep = display_asleep();
   note.low_power = low_power();
+  return note;
+}
+
+}  // namespace
+
+// When all cores are busy, the system may stop this program between the clock and the counters,
+// for up to a quarter of a second. Such a note would be wrong, but right after it there is time.
+Note take_note() {
+  Note note{};
+  for (int i = 0; i < 5; i++) {
+    note = ask_all();
+    if (to_ns(mach_absolute_time()) - note.ns < kAtOnce) return note;
+  }
+  note.cpu_s = kUnknownTime;
   return note;
 }
 

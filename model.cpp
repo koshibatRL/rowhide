@@ -1,6 +1,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <set>
 #include <stdexcept>
@@ -13,13 +14,13 @@ namespace engine {
 namespace {
 
 constexpr int kSimd = 32;  // threads in a simdgroup
-constexpr size_t kPage = 16384;
 
 // What the settings of a file say about its model.
 struct Shape {
   int layers, width, heads, head_width, words;
+  double base;  // of the rotation
   int experts = 0, used = 0, dense_layers = 0;
-  float eps, base, weight_scale = 1;
+  float eps, weight_scale = 1;
   std::vector<int> heads_kv;  // of each layer; 0: a short convolution
   bool shared_expert = false;
 };
@@ -35,11 +36,12 @@ Shape shape_of(const Gguf &file) {
   s.layers = number("block_count");
   s.width = number("embedding_length");
   s.heads = number("attention.head_count");
+  if (s.heads < 1) throw std::runtime_error("a model without heads");
   s.head_width = file.has(key("attention.key_length")) ? number("attention.key_length")
                                                        : s.width / s.heads;
   s.words = static_cast<int>(file.tensor("token_embd.weight").shape[1]);
   s.eps = static_cast<float>(file.real(key("attention.layer_norm_rms_epsilon")));
-  s.base = static_cast<float>(file.real(key("rope.freq_base")));
+  s.base = file.real(key("rope.freq_base"));
   s.experts = number("expert_count");
   s.used = number("expert_used_count");
   s.dense_layers = number("leading_dense_block_count");
@@ -53,7 +55,8 @@ Shape shape_of(const Gguf &file) {
   }
   if (s.heads_kv.size() == 1) s.heads_kv.resize(static_cast<size_t>(s.layers), s.heads_kv[0]);
   if (static_cast<int>(s.heads_kv.size()) != s.layers || s.experts > MOST_EXPERTS ||
-      s.used + s.shared_expert > MOST_CHOSEN) {
+      s.used < 1 || s.used > s.experts || s.used + s.shared_expert > MOST_CHOSEN ||
+      s.dense_layers < 0 || s.dense_layers > s.layers || s.width < 1 || s.words < 1) {
     throw std::runtime_error("the model has an unusual shape");
   }
   return s;
@@ -74,6 +77,20 @@ uint32_t groups(int64_t rows, int per_group) {
 
 }  // namespace
 
+// Between two steps of the plan, the CPU has to bring the experts that the GPU has just chosen.
+struct Meeting {
+  size_t after;  // so many steps
+  Place chosen, ids;
+};
+
+// What a layer remembers of a token: rows of the cache for keys and values, or a state that changes.
+struct Kept {
+  Place places[2];
+  int count;
+  bool per_token;
+  size_t bytes;  // of each
+};
+
 struct Model::Inside {
   Gpu &gpu;
   const Gguf &file;
@@ -86,9 +103,10 @@ struct Model::Inside {
   Memory tokens;         // the text, and one more place
   std::vector<Step> plan;  // from a token to the scores of all words
   std::vector<Step> choice;  // from there to the next token
+  std::vector<Meeting> meetings;  // one for each layer with experts, if not all are in memory
   std::vector<size_t> with_place;  // steps of the plan that need the position
-  Place scores;
-  std::vector<std::pair<Place, size_t>> states;  // what forget() has to clear
+  Place scores, turns;
+  std::vector<Kept> kept;  // for each layer
   std::vector<Place> ids;  // of the chosen experts, for the layers after the dense ones
   int length = 0;
   uint64_t last = 0;
@@ -103,12 +121,23 @@ struct Model::Inside {
     if (found) asked.insert(name);
     return found;
   }
-  const Tensor &tensor(const std::string &name) {
-    if (const Tensor *found = find(name)) return *found;
-    throw std::runtime_error(file.path() + ": no tensor " + name);
+  // The sizes have to be those that the settings of the file promise, because the kernels rely on
+  // them. A size of 0 may be any.
+  const Tensor &tensor(const std::string &name, int width, int rows, int count = 1) {
+    const Tensor *found = find(name);
+    if (found == nullptr) throw std::runtime_error(file.path() + ": no tensor " + name);
+    const auto &sizes = found->shape;
+    if ((width != 0 && sizes[0] != width) || (rows != 0 && sizes[1] != rows) ||
+        sizes[2] != count || sizes[3] != 1) {
+      throw std::runtime_error(file.path() + ": " + name + " has an unusual size");
+    }
+    return *found;
   }
-  Place at(const Tensor &w) const { return {weights.memory.id, w.offset - weights.start}; }
-  Place at(const std::string &name) { return at(tensor(name)); }
+  Place at(const std::string &name, int width, int rows = 1) {
+    const Tensor &found = tensor(name, width, rows);
+    if (found.format != Format::kF32) throw std::runtime_error(name + ": not in 32 bits");
+    return weights.at(found);
+  }
 
   Place piece(size_t bytes) {
     const Place place{work.id, used};
@@ -140,7 +169,7 @@ struct Model::Inside {
     Step step = make(std::string("product") + suffix(w.format),
                      {{AS_NSG, nsg}, {AS_NORM, norm}, {AS_ADD, r != nullptr},
                       {AS_READY, r != nullptr}, {AS_WIDTH, width}},
-                     {at(w), x, r ? *r : x, g ? *g : x, to});
+                     {weights.at(w), x, r ? *r : x, g ? *g : x, to});
     step.set_numbers(Product{width, rows, static_cast<int>(row_bytes(w.format, width)), shape.eps});
     step.groups_x = groups(rows, nsg * (f32 ? 1 : 8));
     step.threads = static_cast<uint32_t>(nsg * kSimd);
@@ -156,26 +185,28 @@ struct Model::Inside {
     const int width = shape.head_width;
     if (width != 64 && width != 128) throw std::runtime_error("heads of an unusual width");
     if (shape.heads % (2 * heads_kv) != 0) throw std::runtime_error("an odd number of queries");
-    const Tensor *gate = find(layer + "attn_gate.weight");
-    const Tensor *q_norm = find(layer + "attn_q_norm.weight");
+    const int all = shape.heads * width, all_kv = heads_kv * width;
+    const bool gate = find(layer + "attn_gate.weight"), q_norm = find(layer + "attn_q_norm.weight");
     if (gate && q_norm) throw std::runtime_error("a gate and a norm in one attention");
-    const Place q = vector(shape.heads * width), k = vector(heads_kv * width);
-    const Place v = vector(heads_kv * width), out = vector(shape.heads * width);
-    const Place gates = gate ? vector(shape.heads * width) : q;
-    push(product(tensor(layer + "attn_q.weight"), x, true, nullptr, nullptr, q), true);
-    push(product(tensor(layer + "attn_k.weight"), x, true, nullptr, nullptr, k), false);
-    push(product(tensor(layer + "attn_v.weight"), x, true, nullptr, nullptr, v), false);
-    if (gate) push(product(*gate, x, true, nullptr, nullptr, gates), false);
+    const Place q = vector(all), k = vector(all_kv), v = vector(all_kv), out = vector(all);
+    const Place gates = gate ? vector(all) : q;
+    push(product(tensor(layer + "attn_q.weight", shape.width, all), x, true, nullptr, nullptr, q), true);
+    push(product(tensor(layer + "attn_k.weight", shape.width, all_kv), x, true, nullptr, nullptr, k), false);
+    push(product(tensor(layer + "attn_v.weight", shape.width, all_kv), x, true, nullptr, nullptr, v), false);
+    if (gate) {
+      push(product(tensor(layer + "attn_gate.weight", shape.width, all), x, true, nullptr, nullptr,
+                   gates), false);
+    }
 
-    const int row = heads_kv * width;
-    const size_t cache = static_cast<size_t>(row) * static_cast<size_t>(context) * 2;
+    const size_t cache = static_cast<size_t>(all_kv) * static_cast<size_t>(context) * 2;
     const Place keys = piece(cache), values = piece(cache);
+    kept.push_back({{keys, values}, 2, true, static_cast<size_t>(all_kv) * 2});
     constexpr int16_t kNsg = 16;
     Step step = make("attend_" + std::to_string(width),
-                     {{AS_NSG, kNsg}, {AS_GATE, gate != nullptr}, {AS_QK, q_norm != nullptr}},
-                     {q, k, v, keys, values, gate ? gates : q_norm ? at(*q_norm) : q,
-                      q_norm ? at(layer + "attn_k_norm.weight") : q, out});
-    step.set_numbers(Attend{shape.heads, shape.heads / heads_kv, 0, row, shape.base,
+                     {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, q_norm}},
+                     {q, k, v, keys, values, gate ? gates : q_norm ? at(layer + "attn_q_norm.weight", width) : q,
+                      q_norm ? at(layer + "attn_k_norm.weight", width) : q, out, turns});
+    step.set_numbers(Attend{shape.heads, shape.heads / heads_kv, 0, all_kv,
                             1 / std::sqrt(static_cast<float>(width)), shape.eps});
     step.groups_x = static_cast<uint32_t>(shape.heads / 2);
     step.threads = kNsg * kSimd;
@@ -183,35 +214,32 @@ struct Model::Inside {
         static_cast<uint32_t>((4 * width + kNsg * 2 * (2 + width))) * sizeof(float);
     with_place.push_back(plan.size());
     push(step, true);
-    push(product(tensor(layer + "attn_output.weight"), out, false, &r, &g, to), true);
+    push(product(tensor(layer + "attn_output.weight", all, shape.width), out, false, &r, &g, to), true);
   }
 
   void convolution(const std::string &layer, Place x, Place r, Place g, Place to) {
-    const Tensor &w = tensor(layer + "shortconv.in_proj.weight");
-    if (w.shape[1] != 3 * shape.width || tensor(layer + "shortconv.conv.weight").shape[0] != 3) {
-      throw std::runtime_error("a convolution of an unusual size");
-    }
+    const Tensor &w = tensor(layer + "shortconv.in_proj.weight", shape.width, 3 * shape.width);
     const size_t bytes = 2 * static_cast<size_t>(shape.width) * sizeof(float);
     const Place state = piece(bytes), out = vector(shape.width);
-    states.emplace_back(state, bytes);
+    kept.push_back({{state, {}}, 1, false, bytes});
     constexpr int16_t kNsg = 2;
     Step step = make(std::string("convolve") + suffix(w.format),
                      {{AS_NSG, kNsg}, {AS_NORM, true}, {AS_WIDTH, shape.width}},
-                     {at(w), x, state, at(layer + "shortconv.conv.weight"), out});
+                     {weights.at(w), x, state, at(layer + "shortconv.conv.weight", 3, shape.width), out});
     step.set_numbers(Product{shape.width, static_cast<int>(w.shape[1]),
                              static_cast<int>(row_bytes(w.format, shape.width)), shape.eps});
     step.groups_x = groups(shape.width, kNsg * 4);
     step.threads = kNsg * kSimd;
     push(step, true);
-    push(product(tensor(layer + "shortconv.out_proj.weight"), out, false, &r, &g, to), true);
+    push(product(tensor(layer + "shortconv.out_proj.weight", shape.width, shape.width), out, false,
+                 &r, &g, to), true);
   }
 
   // Where the three matrices of an expert are, in units from the start of the weights.
-  void put_places(const std::string &layer, const std::string &end, int count, uint32_t *to) {
-    const char *const names[] = {"ffn_gate", "ffn_up", "ffn_down"};
+  void put_places(const std::array<const Tensor *, 3> &matrices, int count, uint32_t *to) {
     for (size_t m = 0; m < 3; m++) {
-      const Tensor &w = tensor(layer + names[m] + end);
-      const size_t offset = w.offset - weights.start;
+      const Tensor &w = *matrices[m];
+      const size_t offset = weights.at(w).offset;
       const size_t each = w.bytes / static_cast<size_t>(count);
       if (offset % UNIT != 0 || each % UNIT != 0) throw std::runtime_error("an odd place");
       for (size_t e = 0; e < static_cast<size_t>(count); e++) {
@@ -221,41 +249,47 @@ struct Model::Inside {
   }
 
   void feed_forward(const std::string &layer, bool dense, Place x, Place r, Place g, Place to) {
-    const std::string end = dense ? ".weight" : "_exps.weight";
-    const Tensor &gate = tensor(layer + "ffn_gate" + end);
-    const Tensor &up = tensor(layer + "ffn_up" + end);
-    const Tensor &down = tensor(layer + "ffn_down" + end);
-    const int hidden = static_cast<int>(gate.shape[1]);
+    int hidden = 0;
+    const auto matrices = [&](const std::string &end, int count) {
+      const Tensor &first = tensor(layer + "ffn_gate" + end, shape.width, hidden, count);
+      hidden = static_cast<int>(first.shape[1]);
+      return std::array{&first, &tensor(layer + "ffn_up" + end, shape.width, hidden, count),
+                        &tensor(layer + "ffn_down" + end, hidden, shape.width, count)};
+    };
+    const std::array all = matrices(dense ? ".weight" : "_exps.weight", dense ? 1 : shape.experts);
+    const Tensor &gate = *all[0], &up = *all[1], &down = *all[2];
     const bool shared = !dense && shape.shared_expert;
     const int parts = dense ? 1 : shape.used + shared;
     const Place chosen = piece(MOST_CHOSEN * sizeof(Chosen));
     if (gate.format != up.format) throw std::runtime_error("two formats in one expert");
     if (dense) {
       uint32_t places[3];
-      put_places(layer, end, 1, places);
+      put_places(all, 1, places);
       const Chosen only{places[0], places[1], places[2], 1};
       std::memcpy(work.data + chosen.offset, &only, sizeof(only));
     } else {
       const auto count = static_cast<size_t>(shape.experts);
       const Place places = piece((count + 1) * 3 * sizeof(uint32_t));
       auto *table = reinterpret_cast<uint32_t *>(work.data + places.offset);
-      put_places(layer, end, shape.experts, table);
+      if (!weights.store) put_places(all, shape.experts, table);
       if (shared) {
-        for (const char *name : {"ffn_gate", "ffn_up", "ffn_down"}) {
-          if (tensor(layer + name + "_shexp.weight").format !=
-              tensor(layer + name + "_exps.weight").format) {
+        const std::array its = matrices("_shexp.weight", 1);
+        for (size_t m = 0; m < 3; m++) {
+          if (its[m]->format != all[m]->format) {
             throw std::runtime_error("the shared expert has another format");
           }
         }
-        put_places(layer, "_shexp.weight", 1, table + 3 * count);
+        put_places(its, 1, table + 3 * count);
       }
       const Place router = vector(shape.experts);
       ids.push_back(piece(MOST_CHOSEN * sizeof(int32_t)));
-      push(product(tensor(layer + "ffn_gate_inp.weight"), x, true, nullptr, nullptr, router),
-           true);
-      Step pick = make("pick", {}, {router, at(layer + "exp_probs_b.bias"), places, chosen, ids.back()});
+      push(product(tensor(layer + "ffn_gate_inp.weight", shape.width, shape.experts), x, true,
+                   nullptr, nullptr, router), true);
+      Step pick = make("pick", {}, {router, at(layer + "exp_probs_b.bias", shape.experts), places,
+                                    chosen, ids.back()});
       pick.set_numbers(Pick{shape.experts, shape.used, shared, shape.weight_scale});
       push(pick, true);
+      if (weights.store) meetings.push_back({plan.size(), chosen, ids.back()});
     }
     constexpr int16_t kNsg = 2;
     const Place half = vector(static_cast<int64_t>(hidden) * parts);
@@ -279,14 +313,32 @@ struct Model::Inside {
     push(mix, true);
   }
 
+  // The angles grow with the position, and with them the error of 32 bits. So the CPU calculates
+  // the cosines and sines with 64 bits, once for all positions.
+  void make_turns() {
+    const auto pairs = static_cast<size_t>(shape.head_width / 2);
+    const auto positions = static_cast<size_t>(context);
+    turns = vector(static_cast<int64_t>(2 * pairs * positions));
+    auto *to = reinterpret_cast<float *>(work.data + turns.offset);
+    for (size_t i = 0; i < pairs; i++) {
+      const double step = std::pow(shape.base, -static_cast<double>(i) / static_cast<double>(pairs));
+      for (size_t at = 0; at < positions; at++) {
+        const double angle = static_cast<double>(at) * step;
+        to[2 * (at * pairs + i)] = static_cast<float>(std::cos(angle));
+        to[2 * (at * pairs + i) + 1] = static_cast<float>(std::sin(angle));
+      }
+    }
+  }
+
   void make_plan() {
-    const Tensor &embeddings = tensor("token_embd.weight");
-    const Tensor *own = find("output.weight");
-    const Place last_norm =
-        at(find("output_norm.weight") ? "output_norm.weight" : "token_embd_norm.weight");
+    make_turns();
+    const Tensor &embeddings = tensor("token_embd.weight", shape.width, shape.words);
+    const bool own = find("output.weight");
+    const Place last_norm = at(
+        find("output_norm.weight") ? "output_norm.weight" : "token_embd_norm.weight", shape.width);
     Place now = ready_vector();
     Step embed = make(std::string("embed") + suffix(embeddings.format), {},
-                      {at(embeddings), Place{tokens.id, 0}, at("blk.0.attn_norm.weight"), now});
+                      {weights.at(embeddings), Place{tokens.id, 0}, at("blk.0.attn_norm.weight", shape.width), now});
     embed.set_numbers(Product{shape.width, shape.words,
                               static_cast<int>(row_bytes(embeddings.format, shape.width)), shape.eps});
     embed.groups_x = groups(shape.width / 4, kSimd);
@@ -294,20 +346,20 @@ struct Model::Inside {
     for (int l = 0; l < shape.layers; l++) {
       const std::string layer = "blk." + std::to_string(l) + ".";
       const Place between = ready_vector(), after = ready_vector();
-      const Place g = at(layer + "ffn_norm.weight");
+      const Place g = at(layer + "ffn_norm.weight", shape.width);
       const int heads_kv = shape.heads_kv[static_cast<size_t>(l)];
       if (heads_kv > 0) {
         attention(layer, heads_kv, scaled(now), now, g, between);
       } else {
         convolution(layer, scaled(now), now, g, between);
       }
-      const Place next = l + 1 < shape.layers
-                             ? at("blk." + std::to_string(l + 1) + ".attn_norm.weight") : last_norm;
+      const std::string next_norm = "blk." + std::to_string(l + 1) + ".attn_norm.weight";
+      const Place next = l + 1 < shape.layers ? at(next_norm, shape.width) : last_norm;
       feed_forward(layer, l < shape.dense_layers, scaled(between), between, next, after);
       now = after;
     }
     scores = vector(shape.words);
-    push(product(own ? *own : embeddings, scaled(now), true, nullptr, nullptr, scores), true);
+    push(product(own ? tensor("output.weight", shape.width, shape.words) : embeddings, scaled(now), true, nullptr, nullptr, scores), true);
 
     constexpr int kPart = 4096;  // PART in the kernels
     const int parts = (shape.words + kPart - 1) / kPart;
@@ -326,6 +378,22 @@ struct Model::Inside {
     }
   }
 
+  void bring(int layer, const Meeting &meeting) {
+    constexpr int kSpin = 1'000'000;  // us; the GPU is faster if this core does not sleep
+    const auto count = static_cast<size_t>(shape.used);
+    const std::span needed(reinterpret_cast<const int *>(work.data + meeting.ids.offset), count);
+    std::array<Store::Place, MOST_CHOSEN> places;
+    weights.store->take(layer, needed, std::span(places).first(count));
+    if (!weights.store->wait(layer, kSpin)) throw std::runtime_error("cannot read an expert");
+    auto *chosen = reinterpret_cast<Chosen *>(work.data + meeting.chosen.offset);
+    for (size_t i = 0; i < count; i++) {
+      const auto unit = [&](size_t m) {
+        return static_cast<uint32_t>((weights.store_start + places[i][m]) / UNIT);
+      };
+      chosen[i].gate = unit(0), chosen[i].up = unit(1), chosen[i].down = unit(2);
+    }
+  }
+
   void send(bool choose) {
     if (length >= context) throw std::runtime_error("the text is too long for the cache");
     const auto here = static_cast<size_t>(length) * sizeof(int32_t);
@@ -336,46 +404,117 @@ struct Model::Inside {
       numbers.at = length;
       plan[i].set_numbers(numbers);
     }
+    std::vector<Step> part;
     if (choose) {
       choice[1].places[1].offset = here;
-      std::vector<Step> all = choice;
-      all.insert(all.end(), plan.begin(), plan.end());
-      last = gpu.submit(all);
-    } else {
-      last = gpu.submit(plan);
+      part = choice;
     }
+    size_t from = 0;
+    const auto submit = [&](size_t to) {
+      part.insert(part.end(), plan.begin() + static_cast<std::ptrdiff_t>(from),
+                  plan.begin() + static_cast<std::ptrdiff_t>(to));
+      last = gpu.submit(part);
+      part.clear();
+      from = to;
+    };
+    for (size_t m = 0; m < meetings.size(); m++) {
+      submit(meetings[m].after);
+      gpu.wait(last);
+      bring(static_cast<int>(m), meetings[m]);
+    }
+    submit(plan.size());
     length++;
   }
 };
 
-Weights::Weights(Gpu &g, const Gguf &f) : gpu(g), file(f), start(UINT64_MAX) {
-  uint64_t end = 0;
+Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
+  // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
+  // into it directly. Neighbors in the file stay neighbors, and are read in one piece.
+  constexpr size_t kBlock = 4096, kPiece = 8 << 20;
+  const auto blocks = [](size_t bytes) { return (bytes + kBlock - 1) / kBlock * kBlock; };
+  const auto experts = [&](const std::string &name) {
+    return share < 1 && name.find("_exps.") != std::string::npos;
+  };
+  struct Run {
+    uint64_t offset;
+    size_t bytes, to;
+  };
+  std::vector<const Tensor *> tensors;
   for (const Tensor &tensor : file.tensors()) {
-    start = std::min(start, tensor.offset);
-    end = std::max(end, tensor.offset + tensor.bytes);
+    if (!experts(tensor.name)) tensors.push_back(&tensor);
   }
-  start = start / kPage * kPage;  // so that whole pages of the file fill whole pages of memory
-  memory = gpu.allocate(end - start);
-  Reader reader(file.path(), Reader::Setup{});
-  Pending pending;
-  constexpr size_t kStep = 8 << 20;
-  for (size_t done = 0; done < memory.bytes; done += kStep) {
-    reader.read({start + done, std::min(kStep, memory.bytes - done), memory.data + done}, pending,
-                false);
+  std::sort(tensors.begin(), tensors.end(),
+            [](const Tensor *a, const Tensor *b) { return a->offset < b->offset; });
+  std::vector<Run> runs;
+  size_t used_bytes = 0;
+  for (const Tensor *tensor : tensors) {
+    if (runs.empty() || tensor->offset - runs.back().offset - runs.back().bytes >= kBlock) {
+      runs.push_back({tensor->offset, 0, blocks(used_bytes) + tensor->offset % kBlock});
+    }
+    Run &run = runs.back();
+    places_[tensor->name] = run.to + (tensor->offset - run.offset);
+    run.bytes = tensor->offset - run.offset + tensor->bytes;
+    used_bytes = run.to + run.bytes;
+  }
+
+  const Shape shape = shape_of(file);
+  std::vector<Experts> layers;
+  for (int l = shape.dense_layers; share < 1 && l < shape.layers; l++) {
+    Experts &each = layers.emplace_back();
+    const char *const names[] = {"ffn_gate", "ffn_up", "ffn_down"};
+    for (size_t m = 0; m < 3; m++) {
+      const Tensor &w = file.tensor("blk." + std::to_string(l) + "." + names[m] + "_exps.weight");
+      each.offset[m] = w.offset;
+      each.bytes[m] = w.bytes / static_cast<size_t>(shape.experts);
+    }
+  }
+  const Store::Setup setup{shape.experts, std::max(shape.used, static_cast<int>(
+                                              std::lround(share * shape.experts)))};
+  store_start = blocks(used_bytes);
+  memory = gpu.allocate(store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup)));
+
+  reader = std::make_unique<Reader>(file.path(), Reader::Setup{});
+  Pending pending;  // stays until nothing is on its way any more
+  try {
+    for (const Run &run : runs) {
+      for (size_t done = 0; done < run.bytes; done += kPiece) {
+        reader->read({run.offset + done, std::min(kPiece, run.bytes - done),
+                      memory.data + run.to + done}, pending, false);
+      }
+    }
+  } catch (...) {
+    Reader::wait(pending, 0);
+    throw;
   }
   if (!Reader::wait(pending, 0)) throw std::runtime_error("cannot read " + file.path());
+  if (!layers.empty()) {
+    store = std::make_unique<Store>(*reader, layers, setup, memory.data + store_start);
+  }
 }
 
-Model::Model(const Weights &weights, int context, int library)
+Weights::~Weights() = default;
+
+Place Weights::at(const Tensor &tensor) const {
+  const auto found = places_.find(tensor.name);
+  if (found == places_.end()) throw std::runtime_error(tensor.name + " is not in the memory");
+  return {memory.id, found->second};
+}
+
+Model::Model(const Weights &weights, int context, int library, const Model *other)
     : inside_(std::make_unique<Inside>(weights, context, library)) {
   Inside &in = *inside_;
   const Shape &s = in.shape;
-  size_t caches = 0;
+  auto caches = static_cast<size_t>(s.head_width) * sizeof(float);  // and the table of the turns
   for (const int heads : s.heads_kv) caches += static_cast<size_t>(heads * s.head_width) * 4;
   constexpr size_t kLayer = 1 << 20;  // more than the vectors of a layer need
-  in.work = in.gpu.allocate(caches * static_cast<size_t>(context) +
-                         static_cast<size_t>(s.layers + 4) * kLayer);
-  in.tokens = in.gpu.allocate(static_cast<size_t>(context + 1) * sizeof(int32_t));
+  if (other) {
+    if (other->context() != context) throw std::runtime_error("models of different sizes");
+    in.work = other->inside_->work, in.tokens = other->inside_->tokens;
+  } else {
+    in.work = in.gpu.allocate(caches * static_cast<size_t>(context) +
+                              static_cast<size_t>(s.layers + 4) * kLayer);
+    in.tokens = in.gpu.allocate(static_cast<size_t>(context + 1) * sizeof(int32_t));
+  }
   in.make_plan();
 }
 
@@ -387,8 +526,8 @@ int Model::length() const { return inside_->length; }
 
 void Model::forget() {
   wait();
-  for (const auto &[place, bytes] : inside_->states) {
-    std::memset(inside_->work.data + place.offset, 0, bytes);
+  for (const Kept &each : inside_->kept) {
+    if (!each.per_token) std::memset(inside_->work.data + each.places[0].offset, 0, each.bytes);
   }
   inside_->length = 0;
 }
@@ -420,15 +559,30 @@ int Model::written(int at) const {
   return reinterpret_cast<const int32_t *>(inside_->tokens.data)[at];
 }
 
-int Model::layers() const { return inside_->shape.layers; }
-
-std::span<const int> Model::experts(int layer) const {
+std::vector<char> Model::trace() const {
   const Inside &in = *inside_;
-  if (layer < in.shape.dense_layers) return {};
-  const Place &place = in.ids.at(static_cast<size_t>(layer - in.shape.dense_layers));
-  return {reinterpret_cast<const int *>(in.work.data + place.offset),
-          static_cast<size_t>(in.shape.used)};
+  std::vector<char> out;
+  const auto add = [&](const Place &place, size_t offset, size_t bytes) {
+    const char *from = in.work.data + place.offset + offset;
+    out.insert(out.end(), from, from + bytes);
+  };
+  const auto at = static_cast<size_t>(in.length - 1);
+  for (size_t l = 0; l < in.kept.size(); l++) {
+    const auto dense = static_cast<size_t>(in.shape.dense_layers);
+    if (l >= dense) add(in.ids[l - dense], 0, static_cast<size_t>(in.shape.used) * sizeof(int));
+    const Kept &each = in.kept[l];
+    for (int i = 0; i < each.count; i++) {
+      if (each.per_token) {
+        add(each.places[i], at * each.bytes, each.bytes);
+      } else {  // pairs of an old and a new number
+        for (size_t o = 0; o < each.bytes; o += 8) add(each.places[i], o + 4, 4);
+      }
+    }
+  }
+  return out;
 }
+
+void Model::finish() { inside_->gpu.finish(); }
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }
 

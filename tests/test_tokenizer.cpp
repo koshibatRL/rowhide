@@ -164,7 +164,7 @@ bool check(const Model &model) {
 }  // namespace
 
 int main(int count, char **arguments) {
-  const std::string models = "../build/models/";  // from the folder engine/
+  const std::string models = "models/";
   const Model known[] = {
     {count == 3 ? arguments[1] : models + "LFM2.5-8B-A1B/LFM2.5-8B-A1B-Q4_K_M.gguf",
      128000, 124894, {124895, 124900}, &Example::lfm},

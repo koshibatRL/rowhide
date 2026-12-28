@@ -37,7 +37,6 @@ struct Attend {
   int heads, shared_by;  // queries, and how many of them use the same key
   int at;                // the position of this token
   int row;               // numbers in a row of the cache
-  float base;            // of the rotation
   float scale;           // 1/sqrt(numbers in a head)
   float eps;
 };

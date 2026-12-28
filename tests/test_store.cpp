@@ -1,0 +1,422 @@
+// Compares a store with a file of random bytes that the test writes itself, and what it keeps with
+// a second version of the rule that is as simple as possible.
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cfloat>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "store.h"
+
+namespace {
+
+using engine::Experts;
+using engine::Pending;
+using engine::Reader;
+using engine::Store;
+using Names = std::vector<int>;
+
+constexpr size_t kBlock = 4096;
+constexpr int kExperts = 12, kLayers = 4;
+constexpr char kGuard = 0x5a;
+
+// In each layer some matrix is larger than a block, so that two experts in one slot always overlap.
+constexpr std::array<size_t, 3> kBytes[kLayers] = {
+    {4128, 5152, 4096}, {8224, 8224, 12320}, {4096, 4096, 4096 + 32}, {32, 64, 20000}};
+
+char path[] = "/tmp/test_store.XXXXXX";
+std::vector<Experts> layers;
+std::vector<char> truth;  // what is in the file
+
+uint64_t offset_of(int layer, int expert, size_t m) {
+  const Experts &file = layers[static_cast<size_t>(layer)];
+  return file.offset[m] + static_cast<uint64_t>(expert) * file.bytes[m];
+}
+
+// Without its end, the file lacks a part of the last matrix of these experts of the last layer.
+constexpr int kFirstCut = 9;
+bool is_cut = false;
+
+void cut(bool now) {
+  is_cut = now;
+  const auto end = static_cast<off_t>(offset_of(kLayers - 1, kFirstCut, 2) + 12345);
+  if (now) {
+    assert(truncate(path, end) == 0);
+    return;
+  }
+  const int file = open(path, O_WRONLY);
+  const size_t bytes = truth.size() - static_cast<size_t>(end);
+  assert(pwrite(file, &truth[static_cast<size_t>(end)], bytes, end) ==
+         static_cast<ssize_t>(bytes));
+  close(file);
+}
+
+void make_file() {
+  uint64_t at = 7 * 32;
+  for (const auto &bytes : kBytes) {
+    Experts file{{}, bytes};
+    for (size_t m = 0; m < 3; m++) file.offset[m] = at, at += kExperts * bytes[m] + 5 * 32;
+    layers.push_back(file);
+  }
+  std::mt19937_64 random(1);
+  while (truth.size() < at) truth.push_back(static_cast<char>(random()));
+  const int file = mkstemp(path);
+  assert(file >= 0);
+  std::signal(SIGABRT, [](int) { unlink(path); });  // also if an assert fails
+  assert(write(file, truth.data(), truth.size()) == static_cast<ssize_t>(truth.size()));
+  assert(fsync(file) == 0);
+  close(file);
+}
+
+bool refuses(const std::function<void()> &what) {
+  try {
+    what();
+  } catch (const std::runtime_error &) {
+    return true;
+  }
+  return false;
+}
+
+// What the header says, with all scores computed anew in every step.
+struct Rule {
+  // Returns those that are missing.
+  Names take(const Names &named) {
+    step++;
+    for (double &each : score) each *= std::exp2(-1 / half_life);
+    for (const int each : named) score[each] += 1, last[each] = step;
+    Names missing;
+    for (const int each : named) {
+      if (in.contains(each)) continue;
+      missing.push_back(each);
+      if (in.size() == slots) in.erase(lowest());
+      in.insert(each);
+    }
+    return missing;
+  }
+  int lowest() const {
+    int best = -1;
+    for (const int each : in) {  // smaller numbers first
+      if (last[each] == step) continue;
+      if (best < 0 || score[each] < score[best] ||
+          (score[each] == score[best] && last[each] < last[best])) {
+        best = each;
+      }
+    }
+    assert(best >= 0 && score[best] >= DBL_MIN);  // otherwise a double is too small for this
+    return best;
+  }
+  size_t slots;
+  double half_life;
+  std::set<int> in = {};
+  long step = 0;
+  double score[kExperts] = {};
+  long last[kExperts] = {};
+};
+
+// Memory for a store, between guards.
+struct Arena {
+  explicit Arena(const Store::Setup &setup)
+      : bytes(Store::bytes_needed(layers, setup)), all((bytes / kBlock + 3) * kBlock),
+        room(static_cast<char *>(std::aligned_alloc(kBlock, all)), std::free) {
+    std::memset(room.get(), kGuard, all);
+  }
+  char *begin() const { return room.get() + kBlock; }
+  void check_guards() const {
+    const auto guard = [](char c) { return c == kGuard; };
+    assert(std::all_of(room.get(), begin(), guard));
+    assert(std::all_of(begin() + bytes, room.get() + all, guard));
+  }
+  bool holds(const Store::Place &place, int layer, int expert) const {
+    for (size_t m = 0; m < 3; m++) {
+      const char *const right = &truth[offset_of(layer, expert, m)];
+      if (std::memcmp(begin() + place[m], right, kBytes[layer][m]) != 0) return false;
+    }
+    return true;
+  }
+  size_t bytes, all;
+  std::unique_ptr<char, decltype(&std::free)> room;
+};
+
+// A store that is compared with the rule and the file in every step.
+class Checked {
+ public:
+  Checked(Reader &reader, const Store::Setup &setup)
+      : arena_(setup), store_(std::make_unique<Store>(reader, layers, setup, arena_.begin())),
+        rules_(kLayers, Rule{static_cast<size_t>(setup.slots), setup.half_life}) {}
+  ~Checked() {
+    store_.reset();
+    arena_.check_guards();
+  }
+
+  void take(int layer, const Names &named) {
+    std::vector<Store::Place> places(named.size());
+    store_->take(layer, named, places);
+    asked_[layer] = rule(layer).take(named);
+    taken_ += named.size(), missing_ += asked_[layer].size();
+    check_counts();
+    for (size_t i = 0; i < named.size(); i++) {
+      Store::Place &known = places_[layer][named[i]];
+      if (was_asked(layer, named[i])) known = places[i];
+      assert(known == places[i]);
+      for (size_t m = 0; m < 3; m++) {
+        assert(known[m] % 32 == 0);
+        assert(known[m] % kBlock == offset_of(layer, named[i], m) % kBlock);
+      }
+    }
+    if (!asked_[layer].empty()) check_apart();
+  }
+
+  void wait(int layer, int spin_us) {
+    const auto lost = [&](int each) {
+      return is_cut && layer == kLayers - 1 && each >= kFirstCut;
+    };
+    const bool good = std::none_of(asked_[layer].begin(), asked_[layer].end(), lost);
+    assert(store_->wait(layer, spin_us) == good);
+    assert(store_->wait(layer, spin_us) == good);  // says the same again
+    for (const int each : asked_[layer]) {
+      if (lost(each)) rule(layer).in.erase(each);
+    }
+    asked_[layer].clear();
+  }
+
+  // Everything that should be there, also in layers that are still waiting for others.
+  void check_bytes() {
+    for (int layer = 0; layer < kLayers; layer++) {
+      for (const int each : rule(layer).in) {
+        if (!was_asked(layer, each)) assert(arena_.holds(places_[layer][each], layer, each));
+      }
+    }
+    arena_.check_guards();
+  }
+
+  // None of these may change anything, which the next steps show.
+  void check_refusals(int layer, int expert) {
+    std::vector<Store::Place> places(kExperts + 1);
+    const auto wrong = [&](int where, const Names &named, size_t count) {
+      assert(refuses([&] { store_->take(where, named, std::span(places).first(count)); }));
+    };
+    const int other = (expert + 1) % kExperts;
+    wrong(-1, {expert}, 1), wrong(kLayers, {expert}, 1);
+    wrong(layer, {expert, -1}, 2), wrong(layer, {expert, kExperts}, 2);
+    wrong(layer, {expert, other}, 1);
+    Names many(rule(layer).slots + 1);
+    wrong(layer, {expert, other, expert}, 3);
+    for (size_t i = 0; i < many.size(); i++) many[i] = static_cast<int>(i);
+    wrong(layer, many, many.size());
+    assert(refuses([&] { store_->wait(-1, 0); }) && refuses([&] { store_->wait(kLayers, 0); }));
+    if (!asked_[layer].empty()) wrong(layer, {expert}, 1);
+    check_counts();
+  }
+
+ private:
+  Rule &rule(int layer) { return rules_[static_cast<size_t>(layer)]; }
+  bool was_asked(int layer, int expert) const {
+    const Names &asked = asked_[layer];
+    return std::find(asked.begin(), asked.end(), expert) != asked.end();
+  }
+  void check_counts() const {
+    assert(store_->counts().taken == taken_ && store_->counts().missing == missing_);
+  }
+  // A new expert can only be apart from all others if the right one had to go.
+  void check_apart() {
+    std::vector<std::pair<size_t, size_t>> parts;
+    for (int layer = 0; layer < kLayers; layer++) {
+      for (const int each : rule(layer).in) {
+        for (size_t m = 0; m < 3; m++) {
+          const size_t from = places_[layer][each][m];
+          parts.emplace_back(from, from + kBytes[layer][m]);
+        }
+      }
+    }
+    std::sort(parts.begin(), parts.end());
+    for (size_t i = 1; i < parts.size(); i++) assert(parts[i - 1].second <= parts[i].first);
+    assert(parts.back().second <= arena_.bytes);
+  }
+
+  Arena arena_;
+  std::unique_ptr<Store> store_;
+  std::vector<Rule> rules_;
+  Store::Place places_[kLayers][kExperts] = {};
+  Names asked_[kLayers];  // by the last take(), if nobody has waited for it
+  uint64_t taken_ = 0, missing_ = 0;
+};
+
+// Some experts are needed more often than others, and after a while it is others.
+Names random_names(std::mt19937_64 &random, size_t count, int phase) {
+  Names named;
+  while (named.size() < count) {
+    const int each = (static_cast<int>(std::min(random() % kExperts, random() % kExperts)) +
+                      phase) % kExperts;
+    if (std::find(named.begin(), named.end(), each) == named.end()) named.push_back(each);
+  }
+  return named;
+}
+
+void test_random_steps() {
+  std::mt19937_64 random(2);
+  const struct { int slots; double half_life; int steps; } cases[] = {
+      {5, 16, 6000}, {6, 1, 3000}, {7, 1e18, 3000}, {4, 3.7, 3000},
+      {8, 200, 3000}, {1, 16, 500}, {kExperts, 16, 1000}};
+  for (const auto &[slots, half_life, steps] : cases) {
+    Reader reader(path, {4, 1 << 20});
+    Checked checked(reader, {kExperts, slots, half_life});
+    bool waits[kLayers] = {};
+    for (int i = 0; i < steps; i++) {
+      // the layers take turns in any order, and up to all of them wait at the same time
+      const int layer = static_cast<int>(random() % kLayers);
+      if (random() % 16 == 0) checked.check_refusals(layer, static_cast<int>(random() % kExperts));
+      if (waits[layer]) {
+        checked.wait(layer, random() % 2 == 0 ? 0 : 50);
+      } else {
+        if (layer == kLayers - 1 && random() % 32 == 0) cut(!is_cut);
+        const size_t most = random() % 8 == 0 ? static_cast<size_t>(slots) : 3;
+        const size_t count = std::min<size_t>(random() % (most + 1), static_cast<size_t>(slots));
+        checked.take(layer, random_names(random, count, i / 1000));
+      }
+      waits[layer] = !waits[layer];
+      checked.check_bytes();
+    }
+    for (int layer = 0; layer < kLayers; layer++) checked.wait(layer, 0);
+    checked.check_bytes();
+    if (is_cut) cut(false);
+  }
+}
+
+// Takes these steps, then a new expert. Then all of stay must still be there, but not gone.
+void expect(int slots, double half_life, const std::vector<Names> &steps, int next, Names stay,
+            int gone) {
+  const Store::Setup setup{kExperts, slots, half_life};
+  const Arena arena(setup);
+  Reader reader(path, {4, 1 << 20});
+  Store store(reader, layers, setup, arena.begin());
+  std::vector<Store::Place> places(static_cast<size_t>(slots));
+  const auto missing = [&](const Names &named) {
+    const uint64_t before = store.counts().missing;
+    store.take(0, named, std::span(places).first(named.size()));
+    assert(store.wait(0, 0));
+    for (size_t i = 0; i < named.size(); i++) assert(arena.holds(places[i], 0, named[i]));
+    return store.counts().missing - before;
+  };
+  for (const Names &named : steps) missing(named);
+  assert(missing({next}) == 1 && missing(stay) == 0 && missing({gone}) == 1);
+}
+
+void test_examples() {
+  expect(3, 16, {{5}, {3}, {7}}, 1, {3, 7}, 5);       // used longest ago
+  expect(3, 16, {{5}, {5}, {3}, {7}}, 1, {5, 7}, 3);  // used less
+  expect(3, 1, {{5}, {5}, {3}, {7}}, 1, {3, 7}, 5);   // a half and a quarter are less than one
+  expect(3, 16, {{5, 3}, {7}}, 1, {5, 7}, 3);         // equal, so the smaller number
+  expect(3, 1e18, {{5}, {3}, {7}}, 1, {3, 7}, 5);     // equal, so the one used longest ago
+  expect(3, 1e-300, {{5}, {5}, {3}, {7}}, 1, {3, 7}, 5);  // only the last use counts
+  // uses that were 1 and 0.5 half-lives before that of 3: 2^-1 + 2^-0.5 is more than one
+  expect(3, 2, {{5}, {5}, {3}, {7}}, 1, {5, 7}, 3);
+  // a use 41 half-lives before still makes a difference, and steps without names count too
+  std::vector<Names> steps(42);
+  steps.front() = {3}, steps.back() = {3, 5};
+  expect(2, 1, steps, 1, {3}, 5);
+  // the same long after both scores are too small for a double
+  steps.assign(1'000'000, {7, 8});
+  steps[0] = steps[1] = {5}, steps[2] = {3};
+  expect(4, 16, steps, 1, {5, 7, 8}, 3);
+}
+
+// Almost all steps find everything in memory, so that a million of them does not take long. Those
+// needed seldom come one at a time: if two came together, and before that only one of them some
+// 850 steps ago, the scores would differ by the last bit of a double, and rounding would decide.
+void test_a_million_steps() {
+  std::mt19937_64 random(3);
+  Reader reader(path, {4, 1 << 20});
+  Checked checked(reader, {kExperts, 8, 16});
+  for (int i = 0; i < 1'000'000; i++) {
+    const auto often = static_cast<int>(random() % 5) + i / 5000;
+    Names named = {often % kExperts, (often + 1) % kExperts};
+    if (random() % 256 == 0) named = random_names(random, 1, i / 7000);
+    checked.take(2, named);
+    checked.wait(2, 0);
+    if (i % 1000 == 0) checked.check_bytes();
+  }
+  checked.check_bytes();
+}
+
+// The only thread of the reader is busy when the store asks it, and still is when take() returns.
+// Once the store is gone, all has arrived, but not what was asked for earlier without urgency.
+void test_take_and_destructor() {
+  for (int attempt = 0;; attempt++) {
+    assert(attempt < 20);
+    const Store::Setup setup{kExperts, 3};
+    const Arena arena(setup);
+    std::vector<char> room(truth.size()), late(truth.size());
+    Pending pending, later;
+    Reader reader(path, {1, kBlock});
+    std::vector<Store::Place> places(6);
+    bool busy = false;
+    {
+      Store store(reader, layers, setup, arena.begin());
+      reader.read({0, room.size(), room.data()}, pending, true);
+      reader.read({0, late.size(), late.data()}, later, false);
+      store.take(1, Names{4, 11, 0}, std::span(places).first(3));
+      store.take(3, Names{8, 2, 5}, std::span(places).last(3));
+      busy = pending.left.load(std::memory_order_acquire) == 1;
+    }
+    busy = busy && later.left.load(std::memory_order_acquire) == 1;
+    assert(arena.holds(places[0], 1, 4) && arena.holds(places[1], 1, 11));
+    assert(arena.holds(places[2], 1, 0) && arena.holds(places[3], 3, 8));
+    assert(arena.holds(places[4], 3, 2) && arena.holds(places[5], 3, 5));
+    arena.check_guards();
+    assert(Reader::wait(pending, 0) && room == truth && Reader::wait(later, 0) && late == truth);
+    if (busy) return;
+  }
+}
+
+void test_setups() {
+  Reader reader(path, {1, 1 << 20});
+  const Arena arena({kExperts, kExperts});
+  const auto wrong = [&](const std::vector<Experts> &files, const Store::Setup &setup) {
+    return refuses([&] { Store::bytes_needed(files, setup); }) &&
+           refuses([&] { const Store store(reader, files, setup, arena.begin()); });
+  };
+  assert(!wrong(layers, {kExperts, 1}) && !wrong(layers, {kExperts, kExperts}));
+  assert(wrong(layers, {kExperts, 0}) && wrong(layers, {kExperts, -1}));
+  assert(wrong(layers, {kExperts, kExperts + 1}) && wrong(layers, {0, 0}));
+  assert(wrong(layers, {-2, -3}));
+  assert(wrong(layers, {kExperts, 4, 0}) && wrong(layers, {kExperts, 4, -16}));
+  assert(wrong(layers, {kExperts, 4, std::numeric_limits<double>::quiet_NaN()}));
+  assert(wrong({{{0, 32, 64}, {32, 48, 32}}}, {kExperts, 4}));
+  assert(wrong({{{0, 40, 64}, {32, 32, 32}}}, {kExperts, 4}));
+  assert(wrong({{{0, 32, 64}, {32, 32, 0}}}, {kExperts, 4}));
+  for (char *const memory : {static_cast<char *>(nullptr), arena.begin() + 32}) {
+    assert(refuses([&] { const Store store(reader, layers, {kExperts, 4}, memory); }));
+  }
+  Store store(reader, layers, {kExperts, 4}, arena.begin());
+  assert(store.wait(0, 0));  // nobody has taken anything yet
+  store.take(0, {}, {});
+  assert(store.wait(0, 0) && store.counts().taken == 0 && store.counts().missing == 0);
+}
+
+}  // namespace
+
+int main() {
+  make_file();
+  test_setups();
+  test_examples();
+  test_random_steps();
+  test_a_million_steps();
+  test_take_and_destructor();
+  unlink(path);
+  puts("store: ok");
+}
