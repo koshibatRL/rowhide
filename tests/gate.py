@@ -166,6 +166,13 @@ MUTANTS = [
         "broken lost_ends",
     ),
     Mutant(
+        "an expert for many tokens that cannot be read",
+        "if (pending.failed.load(std::memory_order_relaxed)) throw",
+        "if (pending.failed.load(std::memory_order_relaxed) && false) throw",
+        "store.cpp",
+        "broken lost_ends",
+    ),
+    Mutant(
         "a matrix that cannot be read",
         "if (!Reader::wait(pending, 0)) throw",
         "if (!Reader::wait(pending, 0) && false) throw",
@@ -277,6 +284,7 @@ MUTANTS = [
         "while (!flights.empty())",
         "batch.cpp",
         "many",
+        "the scores are no numbers",
     ),
     Mutant(
         "no waiting for a sweep",
@@ -284,6 +292,7 @@ MUTANTS = [
         "",
         "store.cpp",
         "many",
+        "the scores are no numbers",
     ),
 ]
 

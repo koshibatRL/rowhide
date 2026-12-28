@@ -623,27 +623,33 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
 
 def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
     """The file becomes shorter after the engine has looked at its head: while it waits for its turn
-    to load the matrices, or while it writes, and needs experts from the SSD."""
+    to load the matrices, or while it reads many tokens at once or writes one after the other, and
+    needs experts from the SSD."""
     data = gguf(tiny("minicpm5_moe"))
-    path = folder / "shorter.gguf"
-    how: list[str | Path] = [
-        ENGINE,
-        "--share",
-        str(SHARE),
-        "write",
+    path, texts, ends = (folder / name for name in ("shorter.gguf", "texts", "ends"))
+    texts.write_text((" ".join(str(i % WORDS) for i in range(2000)) + "\n") * 50)
+    ends.write_text("1999\n" * 50)
+    share = ["--share", str(SHARE)]
+    write: list[str | Path] = ["--single", *share, "write", path, folder / "tokens", "5000"]
+    read: list[str | Path] = [
+        *share,
+        "scores",
         path,
-        folder / "tokens",
-        "5000",
+        texts,
+        folder / "scores",
+        folder / "trace",
+        ends,
     ]
-    for sign, reason in (
-        ("waiting until", "cannot read MODEL"),
-        ("loaded in", "cannot read an expert"),
+    for sign, reason, name, how in (
+        ("waiting until", "cannot read MODEL", "writes", write),
+        ("loaded in", "cannot read an expert", "writes", write),
+        ("loaded in", "cannot read an expert", "reads", read),
     ):
         path.write_bytes(data)
         with LOCK.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with subprocess.Popen(
-                how, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+                [ENGINE, *how], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
             ) as p:
                 assert p.stderr is not None
                 if sign == "loaded in":
@@ -656,7 +662,7 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
                 said = p.stderr.read().replace(str(path), "MODEL").strip()
         if p.returncode != 1 or reason not in said:
             yield (
-                f'the file loses its end after "{sign}"',
+                f'the file loses its end after "{sign}", while the engine {name}',
                 f"has code {p.returncode}, says {said!r}",
             )
 
