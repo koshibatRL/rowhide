@@ -21,6 +21,14 @@ struct Note {
   bool on_battery;
   bool display_asleep;
   bool low_power;            // the low power mode
+
+  // When programs use the GPU at once, the system counts each moment for one of them only, mostly
+  // for the one with the shorter command buffers. So beside a busy program, the time of another is
+  // too low. What a program did since the last note is lost when it ends, so the notes count these
+  // programs; but one that starts and ends between two notes leaves no trace.
+  double gpu_s;              // GPU time of all programs since they started, also if they have ended
+  double own_gpu_s;          // of this, by this process
+  uint64_t gpu_ended;        // other programs that could use the GPU and ended since the first note
 };
 
 Note take_note();
@@ -29,6 +37,9 @@ struct Limits {
   double other_cores = 0.35;           // cores that other programs may keep busy, on average
   uint64_t other_disk_per_s = 50e6;    // bytes per second that others may read and write
   uint64_t swapped_per_s = 200;        // pages per second
+  // Seconds of the GPU per second that others may use. With the display on and nobody at the
+  // computer, it was 0.001 in the median of 10 s, and at most 0.045, around a full minute.
+  double other_gpu = 0.05;
 };
 
 // What went wrong between two notes, each as a short text; empty if the time is good.
