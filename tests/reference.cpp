@@ -105,8 +105,10 @@ class Reference {
     kind_ = std::string(file_.text("general.architecture"));
     layers_ = number("block_count");
     heads_ = number("attention.head_count");
-    used_ = number("expert_used_count");
-    dense_ = number("leading_dense_block_count");
+    const bool experts = file_.has(kind_ + ".expert_count");
+    softmax_ = kind_ == "qwen3moe";
+    used_ = experts ? number("expert_used_count") : 0;
+    dense_ = !experts ? layers_ : softmax_ ? 0 : number("leading_dense_block_count");
     eps_ = static_cast<double>(static_cast<float>(real("attention.layer_norm_rms_epsilon")));
     base_ = real("rope.freq_base");
     scale_ = file_.has(kind_ + ".expert_weights_scale") ? real("expert_weights_scale") : 1;
@@ -138,9 +140,10 @@ class Reference {
                                                 : convolution(l, layer, before, at, verdict));
       add(x, feed_forward(l, layer, norm(x, layer + "ffn_norm.weight"), at, verdict));
     }
-    const bool own = file_.find("output.weight") != nullptr;
-    return times(file_.tensor(own ? "output.weight" : "token_embd.weight"),
-                 norm(x, own ? "output_norm.weight" : "token_embd_norm.weight"));
+    const Tensor *own = file_.find("output.weight");
+    const bool usual = file_.find("output_norm.weight") != nullptr;
+    return times(own ? *own : file_.tensor("token_embd.weight"),
+                 norm(x, usual ? "output_norm.weight" : "token_embd_norm.weight"));
   }
 
  private:
@@ -193,15 +196,19 @@ class Reference {
 
   static double sigmoid(double v) { return 1 / (1 + std::exp(-v)); }
 
-  // Turns the pairs (i, i + half the head) by an angle that depends on the position.
+  // Turns the pairs (i, i + half the head) by an angle that depends on the position. In the files of
+  // Llama, the pairs are neighbors. From 3.1 on, they also have a factor for each.
   Vector turned(const Vector &x, size_t at) const {
     const size_t half = x.size() / 2;
+    const Tensor *slower = file_.find("rope_freqs.weight");
+    const Vector by = slower ? row(*slower, 0) : Vector(half, 1.0);
     Vector out(x.size());
     for (size_t i = 0; i < half; i++) {
-      const double angle = static_cast<double>(at) *
+      const double angle = static_cast<double>(at) / by[i] *
                            std::pow(base_, -static_cast<double>(i) / static_cast<double>(half));
-      out[i] = x[i] * std::cos(angle) - x[i + half] * std::sin(angle);
-      out[i + half] = x[i] * std::sin(angle) + x[i + half] * std::cos(angle);
+      const size_t a = kind_ == "llama" ? 2 * i : i, b = kind_ == "llama" ? 2 * i + 1 : i + half;
+      out[a] = x[a] * std::cos(angle) - x[b] * std::sin(angle);
+      out[b] = x[a] * std::sin(angle) + x[b] * std::cos(angle);
     }
     return out;
   }
@@ -298,8 +305,15 @@ class Reference {
                       Verdict &verdict) const {
     if (l < dense_) return expert(layer, ".weight", 0, x);
     Vector p = times(file_.tensor(layer + "ffn_gate_inp.weight"), x);
-    const Vector bias = row(file_.tensor(layer + "exp_probs_b.bias"), 0);
-    for (double &each : p) each = sigmoid(each);
+    const Vector bias = softmax_ ? Vector(p.size()) : row(file_.tensor(layer + "exp_probs_b.bias"), 0);
+    if (softmax_) {
+      const double top = *std::max_element(p.begin(), p.end());
+      double all = 0;
+      for (double &each : p) all += each = std::exp(each - top);
+      for (double &each : p) each /= all;
+    } else {
+      for (double &each : p) each = sigmoid(each);
+    }
     const std::vector<int> ids = traced<int>(at, l, 0, used_);
     const std::vector<size_t> order(ids.begin(), ids.end());
     std::vector<bool> in(p.size());
@@ -337,6 +351,7 @@ class Reference {
   uint64_t size_ = 0;
   size_t layers_ = 0, heads_ = 0, used_ = 0, dense_ = 0;
   double eps_ = 0, base_ = 0, scale_ = 1;
+  bool softmax_ = false;  // of the scores of the experts
   std::vector<char> trace_;
   size_t per_token_ = 0;         // bytes of the trace
   std::vector<size_t> starts_;  // of the layers in them

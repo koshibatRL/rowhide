@@ -714,6 +714,9 @@ def tiny_cases(folder: Path) -> list[Case]:
         "minicpm5_moe": tiny("minicpm5_moe", experts=160),
         "no good expert": tiny("minicpm5_moe", experts=24),
         "wide": tiny("lfm2moe", width=1280),
+        "qwen3moe": tiny("qwen3moe"),
+        "qwen3": tiny("qwen3"),
+        "llama": tiny("llama"),
     }
     for name in ("q", "k"):
         kinds["wide"] = kinds["wide"].matrix(f"blk.1.attn_{name}.weight", spread=0.003)

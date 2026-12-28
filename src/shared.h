@@ -9,6 +9,7 @@
 #define AS_GATE 5   // attention: multiply the result with sigmoid(gate)
 #define AS_QK 6     // attention: queries and keys get a norm
 #define AS_CHOSEN 7 // experts in a step, the shared one included
+#define AS_NEIGHBORS 12  // attention: the positions turn the pairs (0, 1), (2, 3) .. of a head
 
 #define MOST_CHOSEN 32
 #define MOST_EXPERTS 256
@@ -48,6 +49,7 @@ struct Convolve {
 struct Pick {
   int experts, chosen;
   int shared;  // 1 if places has one more entry, for an expert that always takes part
+  int softmax;  // 1 for models that weigh the experts with it, and have no bias
   float scale;
 };
 

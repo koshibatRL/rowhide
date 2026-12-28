@@ -22,7 +22,7 @@ Batch::Batch(Model::Inside &model) : in(model) {
   const auto most = std::min(all_tokens, static_cast<size_t>(kChunk));
   const auto width = static_cast<size_t>(s.width);
   const auto heads = static_cast<size_t>(s.heads * s.head_width);
-  const auto parts = static_cast<size_t>(s.used + s.shared_expert);
+  const auto parts = static_cast<size_t>(std::max(1, s.used + s.shared_expert));  // 1: a dense layer
   const auto hidden = static_cast<size_t>(s.hidden), small = static_cast<size_t>(s.expert_hidden);
   const size_t groups = static_cast<size_t>(s.experts) + 2;
   std::vector<std::pair<Place *, size_t>> pieces = {
@@ -142,10 +142,11 @@ void Batch::attention(int layer, Place g) {
   const AttendMany numbers{s.heads, s.heads / heads_kv, in.length + first, n, heads_kv * width,
                            1 / std::sqrt(static_cast<float>(width)), s.eps};
   const auto weights = [&](const char *which) {
-    return s.gated ? x : in.weights.at(in.file.tensor(name + which));
+    return s.qk_norm ? in.weights.at(in.file.tensor(name + which)) : x;
   };
   const auto turn = [&](int what, Place from, Place cache, Place gx) {
-    Step step = make("turn_many_" + std::to_string(width), {{AS_QK, !s.gated}, {AS_WHAT, what}},
+    Step step = make("turn_many_" + std::to_string(width),
+                     {{AS_QK, s.qk_norm}, {AS_NEIGHBORS, s.neighbors}, {AS_WHAT, what}},
                      {from, cache, gx, in.turns});
     step.set_numbers(numbers);
     step.groups_x = static_cast<uint32_t>(what == 0 ? s.heads : heads_kv);
@@ -200,9 +201,9 @@ void Batch::route(int layer) {
   const std::string name = "blk." + std::to_string(layer) + ".";
   product(in.file.tensor(name + "ffn_gate_inp.weight"), x, scores, true);
   const Place table = in.tables[static_cast<size_t>(layer - s.dense_layers)];
-  Step pick = make("pick", {}, {scores, in.weights.at(in.file.tensor(name + "exp_probs_b.bias")),
-                                table, chosen, ids});
-  pick.set_numbers(Pick{s.experts, s.used, s.shared_expert, s.weight_scale});
+  const Place bias = s.softmax ? scores : in.weights.at(in.file.tensor(name + "exp_probs_b.bias"));
+  Step pick = make("pick", {}, {scores, bias, table, chosen, ids});
+  pick.set_numbers(Pick{s.experts, s.used, s.shared_expert, s.softmax, s.weight_scale});
   pick.groups_x = static_cast<uint32_t>(n);
   push(pick, true);
 }

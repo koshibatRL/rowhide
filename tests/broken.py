@@ -161,35 +161,46 @@ def gguf(model: Model) -> bytes:
     return padded(b"".join(head), align) + b"".join(data)
 
 
+KINDS = ("lfm2moe", "minicpm5_moe", "qwen3moe", "qwen3", "llama")
+
+
 def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -> Model:
-    """A small model of one of the two kinds, with all the parts of a real one."""
-    lfm = kind == "lfm2moe"
-    layers, used, head = (4, 4, 64) if lfm else (3, 16, 128)
-    heads = width // head if lfm else HEADS
+    """A small model of one of the KINDS, with all the parts of a real one."""
+    lfm, minicpm, llama = (kind == name for name in ("lfm2moe", "minicpm5_moe", "llama"))
+    has_experts = kind.endswith("moe")
+    layers, used, head = (4, 4, 64) if lfm else (3, 16 if minicpm else 8, 64 if llama else 128)
+    heads = width // head if lfm or llama else HEADS
     heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
     settings: dict[str, Value] = {
         "block_count": layers,
         "context_length": 8192,
         "embedding_length": width,
         "feed_forward_length": HIDDEN,
-        "expert_feed_forward_length": HIDDEN,
         "attention.head_count": heads,
         "attention.head_count_kv": heads_kv if lfm else heads_kv[0],
         "attention.layer_norm_rms_epsilon": 1e-5 if lfm else 1e-6,
         "rope.freq_base": 5e6,
-        "expert_count": experts,
-        "expert_used_count": used,
-        "expert_gating_func": 2,
-        "leading_dense_block_count": 1,
-        "vocab_size": WORDS,
     }
+    if has_experts:
+        settings |= {
+            "expert_feed_forward_length": HIDDEN,
+            "expert_count": experts,
+            "expert_used_count": used,
+        }
+    if lfm or minicpm:
+        settings |= {
+            "expert_gating_func": 2,
+            "leading_dense_block_count": 1,
+            "vocab_size": WORDS,
+        }
     if lfm:
         settings["shortconv.l_cache"] = 3
     else:
+        settings |= {"attention.key_length": head, "attention.value_length": head}
+    if minicpm or llama:
+        settings["rope.dimension_count"] = head
+    if minicpm:
         settings |= {
-            "attention.key_length": head,
-            "attention.value_length": head,
-            "rope.dimension_count": head,
             "expert_shared_count": 1,
             "expert_weights_norm": True,
             "expert_weights_scale": 3.66,
@@ -216,8 +227,10 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
 
     add("token_embd", Q6_K if lfm else Q4_K, width, WORDS)
     norm("token_embd_norm" if lfm else "output_norm")
-    if not lfm:
+    if minicpm or kind == "qwen3moe":  # the others use the matrix of the first step again
         add("output", Q6_K, width, WORDS)
+    if llama:
+        matrices.append(Matrix("rope_freqs.weight", (head // 2,), F32, 4, 1))
     for number, kv in enumerate(heads_kv):
         layer = f"blk.{number}."
         mixed = Q6_K if number % 2 else Q4_K
@@ -228,20 +241,21 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
             add(layer + "attn_k", Q4_K, width, kv * head)
             add(layer + "attn_v", mixed, width, kv * head)
             add(layer + "attn_output", Q4_K, heads * head, width)
-            if lfm:
+            if minicpm:
+                add(layer + "attn_gate", Q4_K, width, heads * head)
+            elif not llama:
                 norm(layer + "attn_q_norm", head)
                 norm(layer + "attn_k_norm", head)
-            else:
-                add(layer + "attn_gate", Q4_K, width, heads * head)
         else:
             matrices.append(Matrix(layer + "shortconv.conv.weight", (3, width), F32, 0, 0.7))
             add(layer + "shortconv.in_proj", Q4_K, width, 3 * width)
             add(layer + "shortconv.out_proj", Q4_K, width, width)
         parts: list[tuple[str, tuple[int, ...]]] = [("", ())]
-        if number > 0:
+        if has_experts and (number > 0 or kind == "qwen3moe"):
             router = Matrix(layer + "ffn_gate_inp.weight", (width, experts), F32, 0, 0.06)
-            matrices += [router, Matrix(layer + "exp_probs_b.bias", (experts,), F32, 0, 0.02)]
-            parts = [("_exps", (experts,))] + ([] if lfm else [("_shexp", ())])
+            bias = Matrix(layer + "exp_probs_b.bias", (experts,), F32, 0, 0.02)
+            matrices += [router, bias] if lfm or minicpm else [router]
+            parts = [("_exps", (experts,))] + ([("_shexp", ())] if minicpm else [])
         for end, copies in parts:
             add(f"{layer}ffn_gate{end}", Q4_K, width, HIDDEN, *copies)
             add(f"{layer}ffn_up{end}", Q4_K, width, HIDDEN, *copies)

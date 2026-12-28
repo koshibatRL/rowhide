@@ -23,6 +23,11 @@ constant int width [[function_constant(AS_WIDTH)]];
 constant bool gated [[function_constant(AS_GATE)]];
 constant bool qk_norm [[function_constant(AS_QK)]];
 constant int n_chosen [[function_constant(AS_CHOSEN)]];
+constant bool neighbors [[function_constant(AS_NEIGHBORS)]];
+
+// The two numbers of a head with D numbers that a position turns together
+template <int D>
+ushort2 pair_of(short n) { return neighbors ? ushort2(2*n, 2*n + 1) : ushort2(n, n + D/2); }
 
 #define UNROLL _Pragma("clang loop unroll(full)") for
 
@@ -266,8 +271,16 @@ kernel void pick(constant Pick &args [[buffer(0)]], device const float *scores [
   }
   const uint3 always = args.shared ? uint3(places[args.experts]) : 0;
   UNROLL (short i = 0; i < N; i++) {
-    p[i] = 1/(1 + exp(-p[i]));
-    left[i] = 32*i + lane < args.experts ? left[i] + p[i] : NEVER;
+    const bool there = 32*i + lane < args.experts;
+    left[i] = !there ? NEVER : args.softmax ? p[i] : left[i] + 1/(1 + exp(-p[i]));
+  }
+  if (args.softmax) {  // without the sum over all experts, as the weights are divided by theirs
+    float top = left[0];
+    UNROLL (short i = 1; i < N; i++) top = max(top, left[i]);
+    top = simd_max(top);
+    UNROLL (short i = 0; i < N; i++) p[i] = exp(p[i] - top);
+  } else {
+    UNROLL (short i = 0; i < N; i++) p[i] = 1/(1 + exp(-p[i]));
   }
   uint3 found[MOST_CHOSEN];
   float weight[MOST_CHOSEN];
@@ -413,9 +426,9 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
   device const float *g = which < NQ ? gq : gk;
   float2 y[2], w[2];
   UNROLL (short j = 0; j < D/64; j++) {
-    const short n = lane + 32*j;
-    y[j] = float2(x[n], x[n + D/2]);
-    w[j] = qk_norm ? float2(g[n], g[n + D/2]) : 1.0f;
+    const ushort2 n = pair_of<D>(lane + 32*j);
+    y[j] = float2(x[n[0]], x[n[1]]);
+    w[j] = qk_norm ? float2(g[n[0]], g[n[1]]) : 1.0f;
   }
   const F gate = gated ? ((device const F *)(gq + (head + min((int)sg, NQ - 1))*D))[lane] : F(0);
   H kk[NR], vv[NR];
@@ -435,7 +448,8 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
       const float2 t = turns[args.at*(D/2) + n];
       y[j] = float2(y[j][0]*t[0] - y[j][1]*t[1], y[j][0]*t[1] + y[j][1]*t[0]);
     }
-    if (sg < NQ + 2) shared[which*D + n] = y[j][0], shared[which*D + n + D/2] = y[j][1];
+    const ushort2 p = pair_of<D>(n);
+    if (sg < NQ + 2) shared[which*D + p[0]] = y[j][0], shared[which*D + p[1]] = y[j][1];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

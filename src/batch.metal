@@ -223,21 +223,21 @@ kernel void turn_many(constant AttendMany &args [[buffer(0)]], device float *x [
   float2 y[D/64];
   float squares = 0;
   UNROLL (short j = 0; j < D/64; j++) {
-    const short n = lane + 32*j;
-    y[j] = float2(from[n], from[n + D/2]);
+    const ushort2 n = pair_of<D>(lane + 32*j);
+    y[j] = float2(from[n[0]], from[n[1]]);
     squares += dot(y[j], y[j]);
   }
   const float scale = qk_norm && what < 2 ? 1/sqrt(simd_sum(squares)/D + args.eps) : 1.0f;
   UNROLL (short j = 0; j < D/64; j++) {
-    const short n = lane + 32*j;
+    const ushort2 n = pair_of<D>(lane + 32*j);
     if (what < 2) {
-      const float2 w = qk_norm ? float2(g[n], g[n + D/2]) : 1.0f;
-      const float2 t = turns[(long)position*(D/2) + n];
+      const float2 w = qk_norm ? float2(g[n[0]], g[n[1]]) : 1.0f;
+      const float2 t = turns[(long)position*(D/2) + lane + 32*j];
       y[j] *= scale*w*(what == 0 ? args.scale : 1.0f);
       y[j] = float2(y[j][0]*t[0] - y[j][1]*t[1], y[j][0]*t[1] + y[j][1]*t[0]);
     }
-    if (what == 0) from[n] = y[j][0], from[n + D/2] = y[j][1];
-    else kept[n] = (half)y[j][0], kept[n + D/2] = (half)y[j][1];
+    if (what == 0) from[n[0]] = y[j][0], from[n[1]] = y[j][1];
+    else kept[n[0]] = (half)y[j][0], kept[n[1]] = (half)y[j][1];
   }
 }
 template [[host_name("turn_many_64")]] kernel decltype(turn_many<64>) turn_many<64>;

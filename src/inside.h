@@ -22,10 +22,14 @@ struct Shape {
   int layers, width, heads, head_width, words;
   double base;  // of the rotation
   int experts = 0, used = 0, dense_layers = 0;
-  int hidden, expert_hidden, longest;  // the last: tokens that the model was made for
+  int hidden, expert_hidden = 0, longest;  // the last: tokens that the model was made for
   float eps, weight_scale = 1;
   std::vector<int> heads_kv;  // of each layer; 0: a short convolution
-  bool shared_expert = false, gated = false;
+  bool shared_expert = false;
+  // How its kind calculates: the results of an attention go through a gate; queries and keys get a
+  // norm; the positions turn neighboring numbers and not those half a head apart; the scores of the
+  // experts go through a softmax and not through a sigmoid.
+  bool gated = false, qk_norm = false, neighbors = false, softmax = false;
 };
 Shape shape_of(const Gguf &file);  // throws std::runtime_error for a model that we do not know
 

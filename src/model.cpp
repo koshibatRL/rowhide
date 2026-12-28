@@ -13,7 +13,19 @@ namespace rowhide {
 
 Shape shape_of(const Gguf &file) {
   const std::string name(file.text("general.architecture"));
-  if (name != "lfm2moe" && name != "minicpm5_moe") {
+  Shape s;
+  bool experts = true;
+  if (name == "lfm2moe") {
+    s.qk_norm = true;
+  } else if (name == "minicpm5_moe") {
+    s.gated = true;
+  } else if (name == "qwen3moe") {
+    s.qk_norm = s.softmax = true;
+  } else if (name == "qwen3") {
+    s.qk_norm = true, experts = false;
+  } else if (name == "llama") {
+    s.neighbors = true, experts = false;
+  } else {
     throw std::runtime_error("we do not know models of the kind " + name);
   }
   std::set<std::string> known;  // settings
@@ -34,7 +46,6 @@ Shape shape_of(const Gguf &file) {
   const auto must_be = [&](const char *what, int64_t value) {  // if the file says anything
     if (file.has(key(what)) && file.integer(key(what)) != value) fail(what);
   };
-  Shape s;
   s.layers = number("block_count");
   s.width = number("embedding_length");
   s.heads = number("attention.head_count");
@@ -45,16 +56,23 @@ Shape shape_of(const Gguf &file) {
   s.base = positive("rope.freq_base");
   s.longest = number("context_length");
   s.hidden = number("feed_forward_length");
-  s.expert_hidden = number("expert_feed_forward_length");
-  s.experts = number("expert_count");
-  s.used = number("expert_used_count");
-  s.dense_layers = number("leading_dense_block_count", 0);
-  if (number("expert_gating_func") != 2) throw std::runtime_error("the router is no sigmoid");
-  if (file.has(key("expert_weights_scale"))) {
-    s.weight_scale = static_cast<float>(positive("expert_weights_scale"));
+  s.dense_layers = s.layers;
+  if (experts) {
+    s.expert_hidden = number("expert_feed_forward_length");
+    s.experts = number("expert_count");
+    s.used = number("expert_used_count");
+    if (s.softmax) {  // these files do not have to say it
+      must_be("expert_gating_func", 1), must_be("leading_dense_block_count", 0);
+      s.dense_layers = 0;
+    } else {
+      if (number("expert_gating_func") != 2) throw std::runtime_error("the router is no sigmoid");
+      s.dense_layers = number("leading_dense_block_count", 0);
+    }
+    if (file.has(key("expert_weights_scale"))) {
+      s.weight_scale = static_cast<float>(positive("expert_weights_scale"));
+    }
+    s.shared_expert = file.has(key("expert_shared_count")) && number("expert_shared_count", 0) > 0;
   }
-  s.shared_expert = file.has(key("expert_shared_count")) && number("expert_shared_count", 0) > 0;
-  s.gated = name == "minicpm5_moe";
   for (const int64_t each : file.integers(key("attention.head_count_kv"))) {
     if (each < 0 || each > s.heads) fail("attention.head_count_kv");
     s.heads_kv.push_back(static_cast<int>(each));
@@ -68,7 +86,7 @@ Shape shape_of(const Gguf &file) {
     throw std::runtime_error(file.path() + ": the model is too wide");
   }
   if (static_cast<int>(s.heads_kv.size()) != s.layers || s.experts > MOST_EXPERTS ||
-      s.used < 1 || s.used > s.experts || s.used + s.shared_expert > MOST_CHOSEN ||
+      (experts && s.used < 1) || s.used > s.experts || s.used + s.shared_expert > MOST_CHOSEN ||
       s.dense_layers < 0 || s.dense_layers > s.layers || s.width < 1 || s.words < 1) {
     throw std::runtime_error(file.path() + ": the model has an unusual shape");
   }
@@ -130,6 +148,9 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
   const bool gate = shape.gated;
   const Place q = vector(all), k = vector(all_kv), v = vector(all_kv), out = vector(all);
   const Place gates = gate ? vector(all) : q;
+  const auto norm_or_q = [&](const char *name) {
+    return shape.qk_norm ? at(layer + name, width) : q;
+  };
   push(product(tensor(layer + "attn_q.weight", shape.width, all), x, true, nullptr, nullptr, q), true);
   push(product(tensor(layer + "attn_k.weight", shape.width, all_kv), x, true, nullptr, nullptr, k), false);
   push(product(tensor(layer + "attn_v.weight", shape.width, all_kv), x, true, nullptr, nullptr, v), false);
@@ -144,9 +165,10 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
   kept.push_back({{keys, values}, 2, false, static_cast<size_t>(all_kv) * 2});
   constexpr int16_t kNsg = 16;
   Step step = make("attend_" + std::to_string(width),
-                   {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, !gate}},
-                   {q, k, v, keys, values, gate ? gates : at(layer + "attn_q_norm.weight", width),
-                    gate ? q : at(layer + "attn_k_norm.weight", width), out, turns});
+                   {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, shape.qk_norm},
+                    {AS_NEIGHBORS, shape.neighbors}},
+                   {q, k, v, keys, values, gate ? gates : norm_or_q("attn_q_norm.weight"),
+                    norm_or_q("attn_k_norm.weight"), out, turns});
   step.set_numbers(Attend{shape.heads, shape.heads / heads_kv, 0, all_kv,
                           1 / std::sqrt(static_cast<float>(width)), shape.eps});
   step.groups_x = static_cast<uint32_t>(shape.heads / 2);
@@ -228,9 +250,9 @@ void Model::Inside::feed_forward(const std::string &layer, bool dense, Place x, 
     ids.push_back(piece(MOST_CHOSEN * sizeof(int32_t)));
     push(product(tensor(layer + "ffn_gate_inp.weight", shape.width, shape.experts), x, true,
                  nullptr, nullptr, router), true);
-    Step pick = make("pick", {}, {router, at(layer + "exp_probs_b.bias", shape.experts), places,
-                                  chosen, ids.back()});
-    pick.set_numbers(Pick{shape.experts, shape.used, shared, shape.weight_scale});
+    const Place bias = shape.softmax ? router : at(layer + "exp_probs_b.bias", shape.experts);
+    Step pick = make("pick", {}, {router, bias, places, chosen, ids.back()});
+    pick.set_numbers(Pick{shape.experts, shape.used, shared, shape.softmax, shape.weight_scale});
     push(pick, true);
     if (weights.store) meetings.push_back({plan.size(), chosen, ids.back()});
   }
@@ -263,8 +285,16 @@ void Model::Inside::make_turns() {
   const auto positions = static_cast<size_t>(context);
   turns = vector(static_cast<int64_t>(2 * pairs * positions));
   auto *to = reinterpret_cast<float *>(work.data + turns.offset);
+  // Some models turn slower than the formula says, by a factor for each pair.
+  const float *slower = nullptr;
+  if (find("rope_freqs.weight")) {
+    slower = reinterpret_cast<const float *>(
+        weights.memory.data + at("rope_freqs.weight", static_cast<int>(pairs)).offset);
+  }
   for (size_t i = 0; i < pairs; i++) {
-    const double step = std::pow(shape.base, -static_cast<double>(i) / static_cast<double>(pairs));
+    const double step = std::pow(shape.base, -static_cast<double>(i) / static_cast<double>(pairs)) /
+                        (slower ? static_cast<double>(slower[i]) : 1);
+    if (!std::isfinite(step)) throw std::runtime_error("the positions make no sense");
     for (size_t at = 0; at < positions; at++) {
       const double angle = static_cast<double>(at) * step;
       to[2 * (at * pairs + i)] = static_cast<float>(std::cos(angle));
