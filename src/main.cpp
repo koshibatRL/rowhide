@@ -1,16 +1,16 @@
-// The engine on the command line.
-//   engine ask MODEL QUESTION [COUNT]        prints the answer while it is written, at most COUNT
+// Rowhide on the command line.
+//   rowhide ask MODEL QUESTION [COUNT]        prints the answer while it is written, at most COUNT
 //                                            tokens
 // The others are for tests:
-//   engine tokens MODEL TEXT                 prints the tokens of a file with a text
-//   engine scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens one at a time, writes
+//   rowhide tokens MODEL TEXT                 prints the tokens of a file with a text
+//   rowhide scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens one at a time, writes
 //                                            the scores of all words after each of them as floats,
 //                                            and what else is needed to check them (Model::trace).
 //                                            Positions: a file like TOKENS, for fewer scores
-//   engine write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
+//   rowhide write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
 //                                            them and the time, and writes the same as above, but
 //                                            only for the last token
-//   engine compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
+//   rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
 //                                            those of the program, the others are source files; the
 //                                            text is the first one in TOKENS
 // With --share S before all that, only a share S of the experts stays in memory (0 to 1).
@@ -40,9 +40,9 @@
 
 namespace {
 
-using engine::Gguf;
-using engine::Gpu;
-using engine::Model;
+using rowhide::Gguf;
+using rowhide::Gpu;
+using rowhide::Model;
 
 constexpr int kAhead = 2;  // tokens that the GPU gets before it has finished the last one
 
@@ -106,7 +106,7 @@ void write(Model &model, const std::vector<int> &tokens, int count) {
 
 // Prints the answer to a question. The GPU is always a few tokens ahead of what is printed; what it
 // wrote after the end of the answer is dropped.
-void ask(Model &model, const engine::Tokenizer &tokenizer, const std::vector<int> &question,
+void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<int> &question,
          int count) {
   const double start = now_ms();
   for (const int token : question) model.read(token), model.wait(kAhead);
@@ -163,11 +163,11 @@ int main(int argc, char **argv) try {
   };
   if (!(what == "ask" && has({4, 5})) && !(what == "tokens" && has({4})) && !(what == "write" && has({5, 7})) &&
       !(what == "scores" && has({6, 7})) && !(what == "compare" && argc >= 5)) {
-    std::fprintf(stderr, "usage: engine [--share S] ask MODEL QUESTION [COUNT]\n"
-                         "       engine tokens MODEL TEXT\n"
-                         "       engine [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
-                         "       engine [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
-                         "       engine compare MODEL TOKENS ROUNDS [KERNELS ...]\n");
+    std::fprintf(stderr, "usage: rowhide [--share S] ask MODEL QUESTION [COUNT]\n"
+                         "       rowhide tokens MODEL TEXT\n"
+                         "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
+                         "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
+                         "       rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]\n");
     return 2;
   }
   const Gguf file(argv[2]);
@@ -175,20 +175,20 @@ int main(int argc, char **argv) try {
     std::ifstream in(argv[3], std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (text.empty()) throw std::runtime_error(std::string("nothing in ") + argv[3]);
-    for (const int token : engine::Tokenizer(file).encode(text, true, true)) {
+    for (const int token : rowhide::Tokenizer(file).encode(text, true, true)) {
       std::printf("%d ", token);
     }
     std::printf("\n");
     return 0;
   }
   if (what == "ask") {
-    const engine::Tokenizer tokenizer(file);
+    const rowhide::Tokenizer tokenizer(file);
     const std::vector<int> question = tokenizer.question(argv[3]);
     const int count = argc == 5 ? std::atoi(argv[4]) : 1024;
     if (count < 1) throw std::runtime_error("nothing to write");
     Gpu gpu;
     wait_for_turn();
-    const engine::Weights weights(gpu, file, share);
+    const rowhide::Weights weights(gpu, file, share);
     Model model(weights, static_cast<int>(question.size()) + count + 1);
     ask(model, tokenizer, question, count);
     return 0;
@@ -201,10 +201,10 @@ int main(int argc, char **argv) try {
   Gpu gpu;
   const double start = now_ms();
   wait_for_turn();
-  const engine::Weights weights(gpu, file, share);
+  const rowhide::Weights weights(gpu, file, share);
   std::fprintf(stderr, "loaded in %.2f s\n", (now_ms() - start) / 1e3);
   if (what == "compare") {
-    std::vector<engine::Contender> contenders{{"now", ""}};
+    std::vector<rowhide::Contender> contenders{{"now", ""}};
     for (int i = 5; i < argc; i++) {
       std::ifstream in(argv[i]);
       const std::string source((std::istreambuf_iterator<char>(in)),
@@ -212,7 +212,7 @@ int main(int argc, char **argv) try {
       if (source.empty()) throw std::runtime_error(std::string("no kernels in ") + argv[i]);
       contenders.push_back({argv[i], source});
     }
-    return engine::compare(weights, contenders, texts[0], std::max(1, std::atoi(argv[4]))) ? 0 : 3;
+    return rowhide::compare(weights, contenders, texts[0], std::max(1, std::atoi(argv[4]))) ? 0 : 3;
   }
   Model model(weights, static_cast<int>(longest) + count + 1);
   std::ofstream out, trace;

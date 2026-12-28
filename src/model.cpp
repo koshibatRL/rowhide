@@ -11,7 +11,7 @@
 #include "shared.h"
 #include "watch.h"
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 constexpr int kSimd = 32;  // threads in a simdgroup
@@ -624,4 +624,4 @@ void Model::finish() {
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }
 
-}  // namespace engine
+}  // namespace rowhide

@@ -25,10 +25,10 @@
 
 namespace {
 
-using engine::Experts;
-using engine::Pending;
-using engine::Reader;
-using engine::Store;
+using rowhide::Experts;
+using rowhide::Pending;
+using rowhide::Reader;
+using rowhide::Store;
 using Names = std::vector<int>;
 
 constexpr size_t kBlock = 4096;

@@ -1,6 +1,6 @@
 """Does the engine still calculate what the model says? No change goes in that does not pass this.
 
-    python gate.py [--all | --mutants [--file FILE]] [MODEL.gguf ...]
+    python3 tests/gate.py [--all | --mutants [--file FILE]] [MODEL.gguf ...]
 
 Without models, it takes those in the folder models/. The engine reads texts one token at a time.
 For some of the tokens (with --all, for each), a slow program in double precision checks the
@@ -26,9 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-HERE = Path(__file__).resolve().parent
-REFERENCE = HERE / "build" / "reference"
-TEXTS = sorted((HERE / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "src"
+REFERENCE = ROOT / "build" / "reference"
+TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
 # The largest values of a good engine so far are 3e-11, 0 and 5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
@@ -106,7 +107,7 @@ MUTANTS = [
 class Version:
     """An engine, and other kernels than its own, if any."""
 
-    program: Path = HERE / "build" / "engine"
+    program: Path = ROOT / "build" / "rowhide"
     kernels: Path | None = None
 
 
@@ -121,20 +122,20 @@ def make(folder: Path, *targets: str) -> None:
 
 
 def broken(mutant: Mutant, folder: Path) -> Version:
-    source = (HERE / mutant.file).read_text()
+    source = (SOURCE / mutant.file).read_text()
     if source.count(mutant.old) == 0:
         raise RuntimeError(f"nothing to break for: {mutant.name}")
     changed = source.replace(mutant.old, mutant.new)
     if mutant.file == "kernels.metal":
         kernels = folder / "kernels"
-        kernels.write_text((HERE / "shared.h").read_text() + changed)
+        kernels.write_text((SOURCE / "shared.h").read_text() + changed)
         return Version(kernels=kernels)
     copy = folder / "copy"  # with what is already built, so that only the changed file is new
     shutil.rmtree(copy, ignore_errors=True)
-    shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("models", ".git", "o", "known"))
-    (copy / mutant.file).write_text(changed)
-    make(copy, "build/engine")
-    return Version(copy / "build" / "engine")
+    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("models", ".git", "o", "known"))
+    (copy / "src" / mutant.file).write_text(changed)
+    make(copy, "build/rowhide")
+    return Version(copy / "build" / "rowhide")
 
 
 class EngineError(Exception):
@@ -142,9 +143,9 @@ class EngineError(Exception):
 
 
 def engine(version: Version, *arguments: str | Path) -> str:
-    environment = {name: value for name, value in os.environ.items() if name != "ENGINE_KERNELS"}
+    environment = {name: value for name, value in os.environ.items() if name != "ROWHIDE_KERNELS"}
     if version.kernels:
-        environment["ENGINE_KERNELS"] = str(version.kernels)
+        environment["ROWHIDE_KERNELS"] = str(version.kernels)
     done = subprocess.run(
         [version.program, *arguments], capture_output=True, text=True, env=environment
     )
@@ -286,10 +287,10 @@ def main() -> int:
     parser.add_argument("--all", action="store_true")
     parser.add_argument("models", nargs="*", type=Path)
     options = parser.parse_args()
-    models = options.models or sorted(HERE.glob("models/*/*-Q4_K_M.gguf"))
+    models = options.models or sorted(ROOT.glob("models/*/*-Q4_K_M.gguf"))
     if not models:
         parser.error("no models")
-    make(HERE, "build/engine", "build/reference")
+    make(ROOT, "build/rowhide", "build/reference")
     good = True
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)

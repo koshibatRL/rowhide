@@ -119,8 +119,8 @@ std::string refusal(const std::string &model, const std::string &split) {
   std::ofstream(path, std::ios::binary) << bytes;
   std::string message;
   try {
-    const engine::Gguf file(path);
-    const engine::Tokenizer tokenizer(file);
+    const rowhide::Gguf file(path);
+    const rowhide::Tokenizer tokenizer(file);
   } catch (const std::runtime_error &error) {
     message = error.what();
   }
@@ -129,7 +129,7 @@ std::string refusal(const std::string &model, const std::string &split) {
 }
 
 bool check(const Model &model) {
-  const engine::Tokenizer tokenizer{engine::Gguf(model.path)};  // must not need the file any more
+  const rowhide::Tokenizer tokenizer{rowhide::Gguf(model.path)};  // must not need the file any more
   const auto join = [&](const std::vector<int> &tokens) {
     std::string text;
     for (const int token : tokens) text += tokenizer.decode(token);

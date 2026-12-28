@@ -10,7 +10,7 @@
 #include <variant>
 #include <vector>
 
-namespace engine {
+namespace rowhide {
 
 class Gpu;
 
@@ -93,4 +93,4 @@ class Gpu {
   std::unique_ptr<Inside> inside_;
 };
 
-}  // namespace engine
+}  // namespace rowhide

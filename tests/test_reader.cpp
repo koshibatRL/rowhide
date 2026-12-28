@@ -21,9 +21,9 @@
 
 namespace {
 
-using engine::Pending;
-using engine::Piece;
-using engine::Reader;
+using rowhide::Pending;
+using rowhide::Piece;
+using rowhide::Reader;
 
 constexpr size_t kMega = 1 << 20;
 constexpr size_t kSize = 48 * kMega + 12345;  // the last block of the file is not a whole one

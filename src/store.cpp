@@ -7,7 +7,7 @@
 #include <string>
 #include <tuple>
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 // The reader needs no copy only if a matrix lies as far into a block of memory as into one of the
@@ -216,4 +216,4 @@ bool Store::wait(int number, int spin_us) {
 
 Store::Counts Store::counts() const { return work_->counts; }
 
-}  // namespace engine
+}  // namespace rowhide

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace engine {
+namespace rowhide {
 
 struct Note {
   uint64_t ns;               // mach_absolute_time() in nanoseconds
@@ -42,4 +42,4 @@ double drop_from_cache(const std::string &path);
 
 std::string as_json(const Note &note);  // one line
 
-}  // namespace engine
+}  // namespace rowhide

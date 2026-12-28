@@ -11,7 +11,7 @@
 // wrong they are.
 //
 // Arguments: the model, a file with one text (ids of tokens), the scores and the trace that the
-// engine had for it ("engine scores"), and the positions to check, for which there are scores in
+// engine had for it ("rowhide scores"), and the positions to check, for which there are scores in
 // the same order. For each it prints
 //   error   of the scores: the sum of the squared differences over the sum of the squares
 //   choice  by how much an expert that was left out was better than one that was chosen, at most
@@ -39,9 +39,9 @@
 
 namespace {
 
-using engine::Format;
-using engine::Gguf;
-using engine::Tensor;
+using rowhide::Format;
+using rowhide::Gguf;
+using rowhide::Tensor;
 using Vector = std::vector<double>;
 
 double half_at(const uint8_t *p) {
@@ -161,7 +161,7 @@ class Reference {
   Vector row(const Tensor &w, size_t r) const {
     const auto n = static_cast<size_t>(w.shape[0]);
     Vector out(n);
-    decode(w.format, data_ + w.offset + r * engine::row_bytes(w.format, w.shape[0]), n, out.data());
+    decode(w.format, data_ + w.offset + r * rowhide::row_bytes(w.format, w.shape[0]), n, out.data());
     return out;
   }
 

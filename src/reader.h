@@ -7,7 +7,7 @@
 #include <memory>
 #include <string>
 
-namespace engine {
+namespace rowhide {
 
 // Counts pieces that are still on their way. The reader takes one off for each piece it has read.
 struct Pending {
@@ -50,4 +50,4 @@ class Reader {
   std::unique_ptr<Work> work_;
 };
 
-}  // namespace engine
+}  // namespace rowhide

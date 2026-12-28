@@ -17,7 +17,7 @@
 #include <thread>
 #include <vector>
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 // F_NOCACHE alone is not enough: macOS copies a read through the page cache if the place in the
@@ -223,4 +223,4 @@ bool Reader::wait(Pending &pending, int spin_us) {
 
 uint64_t Reader::bytes_read() const { return work_->bytes_read.load(std::memory_order_relaxed); }
 
-}  // namespace engine
+}  // namespace rowhide

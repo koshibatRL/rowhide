@@ -12,7 +12,7 @@
 
 #include "reader.h"
 
-namespace engine {
+namespace rowhide {
 
 // Where the three matrices (gate, up, down) of the experts of a layer are in the file. Those of
 // expert e begin at offset[m] + e*bytes[m]. All are multiples of 32.
@@ -64,4 +64,4 @@ class Store {
   std::unique_ptr<Work> work_;
 };
 
-}  // namespace engine
+}  // namespace rowhide

@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <iterator>
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 // By turns the first code point that belongs to the kind, and the first that does not any more.
@@ -167,4 +167,4 @@ CharKind char_kind(uint32_t code) {
   return among(kNumbers, code) ? CharKind::kNumber : CharKind::kOther;
 }
 
-}  // namespace engine
+}  // namespace rowhide

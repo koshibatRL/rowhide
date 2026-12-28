@@ -55,26 +55,26 @@ int main() {
   make(2);
   save(bytes.size());
   {
-    const engine::Gguf file(path);
+    const rowhide::Gguf file(path);
     assert(file.text("name") == "tiny" && file.integer("count") == 7 && file.real("eps") == 0.5);
     assert((file.integers("heads") == std::vector<int64_t>{0, -8}));
     assert(file.integers("count") == std::vector<int64_t>{7});
     assert(file.texts("words").size() == 2 && file.texts("words")[0] == "a");
-    const engine::Tensor &w = file.tensor("w");
+    const rowhide::Tensor &w = file.tensor("w");
     assert(w.bytes == 288 && w.offset == bytes.size() - 300 && w.shape[1] == 2 && w.shape[2] == 1);
     assert(file.tensor("n").bytes == 12 && file.find("other") == nullptr);
     assert(throws([&] { file.integer("name"); }) && throws([&] { file.text("absent"); }));
   }
   for (size_t size = 1; size < bytes.size(); size += 7) {  // a file that ends too early
     save(size);
-    assert(throws([&] { engine::Gguf file(path); }));
+    assert(throws([&] { rowhide::Gguf file(path); }));
   }
   make(3);  // more rows than the file has
   save(bytes.size());
-  assert(throws([&] { engine::Gguf file(path); }));
+  assert(throws([&] { rowhide::Gguf file(path); }));
   make(uint64_t{1} << 62);
   save(bytes.size());
-  assert(throws([&] { engine::Gguf file(path); }));
+  assert(throws([&] { rowhide::Gguf file(path); }));
   std::remove(path);
   std::puts("gguf: ok");
 }

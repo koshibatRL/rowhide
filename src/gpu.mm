@@ -13,7 +13,7 @@
 
 extern const char kKernels[];
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 [[noreturn]] void fail(const std::string &what, NSError *error) {
@@ -76,7 +76,7 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
     std::string source = kKernels;
-    if (const char *path = std::getenv("ENGINE_KERNELS")) {  // for tests that break something
+    if (const char *path = std::getenv("ROWHIDE_KERNELS")) {  // for tests that break something
       std::ifstream file(path);
       source.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     }
@@ -248,4 +248,4 @@ double Gpu::seconds(uint64_t number) const {
   return commands.GPUEndTime - commands.GPUStartTime;
 }
 
-}  // namespace engine
+}  // namespace rowhide

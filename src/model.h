@@ -12,7 +12,7 @@
 #include "reader.h"
 #include "store.h"
 
-namespace engine {
+namespace rowhide {
 
 // The tensors of a file in memory. Of the experts, there may be room for only a part.
 class Weights {
@@ -73,4 +73,4 @@ class Model {
   std::unique_ptr<Inside> inside_;
 };
 
-}  // namespace engine
+}  // namespace rowhide

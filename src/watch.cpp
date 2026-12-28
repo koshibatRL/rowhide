@@ -27,7 +27,7 @@
 #include <mutex>
 #include <stdexcept>
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 // What stands for a value that the system did not tell. problems() reports each of them.
@@ -423,4 +423,4 @@ std::string as_json(const Note &note) {
          ", \"low_power\": " + yes(note.low_power) + "}";
 }
 
-}  // namespace engine
+}  // namespace rowhide

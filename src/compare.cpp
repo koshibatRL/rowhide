@@ -9,7 +9,7 @@
 
 #include "watch.h"
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 constexpr int kWritten = 72, kCounted = 60;  // tokens in a round; the first ones warm the GPU up
@@ -123,4 +123,4 @@ bool compare(const Weights &weights, const std::vector<Contender> &contenders,
   return valid;
 }
 
-}  // namespace engine
+}  // namespace rowhide

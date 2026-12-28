@@ -7,7 +7,7 @@
 
 #include "model.h"
 
-namespace engine {
+namespace rowhide {
 
 struct Contender {
   std::string name;
@@ -23,4 +23,4 @@ struct Contender {
 bool compare(const Weights &weights, const std::vector<Contender> &contenders,
              const std::vector<int> &text, int rounds);
 
-}  // namespace engine
+}  // namespace rowhide

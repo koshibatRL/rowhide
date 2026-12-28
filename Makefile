@@ -1,26 +1,26 @@
-# The engine: make, make check
+# make, make check, make gate
 OUT = build
-FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -I.
+FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
 LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics
-ENGINE = $(patsubst %,$(OUT)/%.o,gguf unicode tokenizer reader store watch gpu kernels model compare)
+PARTS = $(patsubst %,$(OUT)/%.o,gguf unicode tokenizer reader store watch gpu kernels model compare)
 
-all: $(OUT)/engine
+all: $(OUT)/rowhide
 
-$(OUT)/%.o: %.cpp $(wildcard *.h)
+$(OUT)/%.o: src/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(OUT)
 	clang++ $(FLAGS) -c $< -o $@
 
-$(OUT)/%.o: %.mm $(wildcard *.h)
+$(OUT)/%.o: src/%.mm $(wildcard src/*.h)
 	@mkdir -p $(OUT)
 	clang++ $(FLAGS) -fobjc-arc -c $< -o $@
 
 # the source of the kernels becomes a part of the program, which compiles it when it starts
-$(OUT)/kernels.o: kernels.metal shared.h
+$(OUT)/kernels.o: src/kernels.metal src/shared.h
 	@mkdir -p $(OUT)
-	(echo 'extern const char kKernels[] = {'; cat shared.h kernels.metal | xxd -i; echo ', 0};') > $(OUT)/kernels.cpp
+	(echo 'extern const char kKernels[] = {'; cat src/shared.h src/kernels.metal | xxd -i; echo ', 0};') > $(OUT)/kernels.cpp
 	clang++ -std=c++20 -c $(OUT)/kernels.cpp -o $@
 
-$(OUT)/engine: $(OUT)/main.o $(ENGINE)
+$(OUT)/rowhide: $(OUT)/main.o $(PARTS)
 	clang++ $^ $(LINK) -o $@
 
 $(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o
@@ -36,8 +36,12 @@ $(OUT)/test_%: tests/test_%.cpp
 	clang++ $(FLAGS) $^ $(LINK) -o $@
 
 TESTS = $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/test_*.cpp))
-check: $(TESTS) $(OUT)/engine
+check: $(TESTS) $(OUT)/rowhide
 	for t in $(TESTS); do $$t || exit 1; done
 	python3 tests/broken.py
 
-.PHONY: all check
+# with the real models in models/, a few minutes
+gate: $(OUT)/rowhide
+	python3 tests/gate.py
+
+.PHONY: all check gate

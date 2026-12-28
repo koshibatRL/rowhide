@@ -13,7 +13,7 @@
 
 #include "unicode.h"
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 constexpr uint32_t kNone = UINT32_MAX;
@@ -428,4 +428,4 @@ bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size
 
 int Tokenizer::size() const { return static_cast<int>(tables_->pieces.size()); }
 
-}  // namespace engine
+}  // namespace rowhide

@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace engine {
+namespace rowhide {
 namespace {
 
 enum Kind : uint32_t {
@@ -258,4 +258,4 @@ std::vector<std::string_view> Gguf::texts(const std::string &key) const {
   return all;
 }
 
-}  // namespace engine
+}  // namespace rowhide

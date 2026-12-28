@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-namespace engine {
+namespace rowhide {
 
 enum class CharKind : uint8_t {
   kOther,
@@ -15,4 +15,4 @@ enum class CharKind : uint8_t {
 
 CharKind char_kind(uint32_t code);
 
-}  // namespace engine
+}  // namespace rowhide

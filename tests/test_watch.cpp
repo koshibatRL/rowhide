@@ -26,8 +26,8 @@
 
 namespace {
 
-using engine::Limits;
-using engine::Note;
+using rowhide::Limits;
+using rowhide::Note;
 using Texts = std::vector<std::string>;
 
 constexpr size_t kBig = 300'000'000 / 16384 * 16384, kSmall = 64 << 20, kPart = 4 << 20;
@@ -83,9 +83,9 @@ struct Interval {
 Interval during(const std::function<void()> &work) {
   Interval interval{};
   const double start = now(), was = own_time(), idle = idle_time();
-  interval.before = engine::take_note();
+  interval.before = rowhide::take_note();
   work();
-  interval.after = engine::take_note();
+  interval.after = rowhide::take_note();
   interval.mine = own_time() - was;
   interval.idle = idle_time() - idle;
   interval.waited = now() - start - interval.seconds();
@@ -238,7 +238,7 @@ void test_disk() {
   int wrong = 0;
   bool right = false;
   for (int round = 0; round < 10 && !right; round++) {
-    check(engine::drop_from_cache(path) < 0.01, "the large file stays in the page cache");
+    check(rowhide::drop_from_cache(path) < 0.01, "the large file stays in the page cache");
     const Interval other = during([&] { elsewhere(1, read_all); });
     const Interval own = during([&] { check(read_all(), "cannot read"); });
     const auto pause = static_cast<useconds_t>(1e6 * std::max(own.seconds(), other.seconds()));
@@ -287,7 +287,7 @@ bool throws(const std::function<void()> &what) {
 void test_cache() {
   const std::string path = make_file(kSmall);
   const auto share = [&](size_t offset, size_t bytes) {
-    return engine::cached_share(path, offset, bytes);
+    return rowhide::cached_share(path, offset, bytes);
   };
   const auto own_read = [&](const std::function<void()> &work) {
     const Interval interval = during(work);
@@ -296,7 +296,7 @@ void test_cache() {
   constexpr size_t kHalf = kSmall / 2;
   bool right = false;
   for (int round = 0; round < 5 && !right; round++) {  // others may need the memory just now
-    const double dropped = engine::drop_from_cache(path);
+    const double dropped = rowhide::drop_from_cache(path);
     double none = 0;
     const uint64_t looked = own_read([&] {
       for (int i = 0; i < 20; i++) none = share(0, kSmall);
@@ -307,7 +307,7 @@ void test_cache() {
     check(read_part(path, 0, kSmall, false), "cannot read");
     const double all = share(0, kSmall);
     const uint64_t cached = own_read([&] { read_part(path, 0, kSmall, false); });
-    const double left = engine::drop_from_cache(path);
+    const double left = rowhide::drop_from_cache(path);
     const uint64_t loaded = own_read([&] { read_part(path, 0, kSmall, false); });
     std::printf("cached: %.3f after dropping, %.3f after 20 looks, %.3f after reading a half "
                 "(%.3f and %.3f), %.3f after reading all, %.3f after dropping; to read it again "
@@ -325,7 +325,7 @@ void test_cache() {
   const std::string fresh(kPart, 'x');
   const int file = open(path.c_str(), O_RDWR);
   check(pwrite(file, fresh.data(), kPart, 0) == ssize_t{kPart}, "cannot write");
-  check(engine::drop_from_cache(path) < 0.01, "written pages stay in the page cache");
+  check(rowhide::drop_from_cache(path) < 0.01, "written pages stay in the page cache");
   std::string back(kPart, ' ');
   check(pread(file, back.data(), kPart, 0) == ssize_t{kPart} && back == fresh, "data is lost");
   close(file);
@@ -333,8 +333,8 @@ void test_cache() {
   check(throws([&] { share(0, kSmall + 1); }) && throws([&] { share(kSmall + 1, 1); }) &&
             throws([&] { share(1, kUnknown); }) && throws([&] { share(0, 0); }),
         "a part that is not in the file has a share");
-  check(throws([] { engine::cached_share("/nowhere", 0, 1); }) &&
-            throws([] { engine::drop_from_cache("/nowhere"); }),
+  check(throws([] { rowhide::cached_share("/nowhere", 0, 1); }) &&
+            throws([] { rowhide::drop_from_cache("/nowhere"); }),
         "a file that does not exist has a share");
 }
 
@@ -433,12 +433,12 @@ void test_problems() {
 }
 
 void test_json() {
-  check(engine::as_json({1, 2.5, 0.25, 3, 4, 5, 6, 7, 0, true, false, true}) ==
+  check(rowhide::as_json({1, 2.5, 0.25, 3, 4, 5, 6, 7, 0, true, false, true}) ==
             "{\"ns\": 1, \"cpu_s\": 2.500000, \"own_cpu_s\": 0.250000, \"swapped\": 3, "
             "\"disk_read\": 4, \"disk_written\": 5, \"own_disk_read\": 6, \"free_bytes\": 7, "
             "\"heat\": 0, \"on_battery\": true, \"display_asleep\": false, \"low_power\": true}",
         "a note as JSON");
-  check(engine::as_json({1, kNoTime, 0, kUnknown, 4, 5, 6, 7, -1, false, true, false}) ==
+  check(rowhide::as_json({1, kNoTime, 0, kUnknown, 4, 5, 6, 7, -1, false, true, false}) ==
             "{\"ns\": 1, \"cpu_s\": null, \"own_cpu_s\": 0.000000, \"swapped\": null, "
             "\"disk_read\": 4, \"disk_written\": 5, \"own_disk_read\": 6, \"free_bytes\": 7, "
             "\"heat\": null, \"on_battery\": false, \"display_asleep\": true, "
@@ -458,13 +458,13 @@ void test_cost() {
   const Interval all = during([&] {
     for (double &time : times) {
       const double start = now();
-      engine::take_note();
+      rowhide::take_note();
       time = 1e6 * (now() - start);
     }
   });
   const double first = times[0], cpu = 1e6 * all.mine / static_cast<double>(times.size());
   const uint64_t memory = memory_in_use();
-  for (int i = 0; i < 1000; i++) engine::take_note();
+  for (int i = 0; i < 1000; i++) rowhide::take_note();
   const uint64_t more = std::max(memory_in_use(), memory) - memory;
   std::sort(times.begin(), times.end());
   const double middle = times[times.size() / 2], most = times[times.size() * 99 / 100];
@@ -482,7 +482,7 @@ void test_display() {
   bool same = false;
   for (int i = 0; i < 10 && !same; i++) {
     if (i > 0) usleep(300'000);  // it may fall asleep or wake up right now
-    same = engine::take_note().display_asleep == (CGDisplayIsAsleep(CGMainDisplayID()) != 0);
+    same = rowhide::take_note().display_asleep == (CGDisplayIsAsleep(CGMainDisplayID()) != 0);
   }
   check(same, "the display");
 }
@@ -498,7 +498,7 @@ int main() {
   test_disk();
   test_cache();
   test_display();
-  std::puts(as_json(engine::take_note()).c_str());
+  std::puts(as_json(rowhide::take_note()).c_str());
   for (const std::string &path : files) std::remove(path.c_str());
   std::puts("watch: ok");
 }

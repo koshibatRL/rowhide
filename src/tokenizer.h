@@ -8,7 +8,7 @@
 
 #include "gguf.h"
 
-namespace engine {
+namespace rowhide {
 
 class Tokenizer {
  public:
@@ -34,4 +34,4 @@ class Tokenizer {
   std::unique_ptr<const Tables> tables_;
 };
 
-}  // namespace engine
+}  // namespace rowhide

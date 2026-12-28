@@ -1,6 +1,6 @@
 """Does the engine answer with a good model, and refuse a broken one instead of crashing?
 
-    make build/engine && python3 tests/broken.py
+    make build/rowhide && python3 tests/broken.py
 
 Makes two tiny models with random weights, one of each kind that the engine knows, and makes sure
 that it runs them, and prints what it writes as text. Then it breaks them, in one place at a time.
@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
-ENGINE = Path(__file__).resolve().parent.parent / "build" / "engine"
+ENGINE = Path(__file__).resolve().parent.parent / "build" / "rowhide"
 LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
 SECONDS = 20
 AT_ONCE = 2  # engines; each compiles its kernels, and many at once bring the computer to its knees

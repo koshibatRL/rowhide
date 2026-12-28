@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace engine {
+namespace rowhide {
 
 // The numbers of the formats in the file.
 enum class Format : uint32_t { kF32 = 0, kF16 = 1, kQ4K = 12, kQ6K = 14, kI32 = 26 };
@@ -63,4 +63,4 @@ class Gguf {
   std::unordered_map<std::string, size_t> places_;
 };
 
-}  // namespace engine
+}  // namespace rowhide
