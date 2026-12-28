@@ -141,7 +141,7 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
   // Reading many tokens looks at 32 rows at a time, also after the last one.
   const size_t cache = static_cast<size_t>(all_kv) * static_cast<size_t>((context + 31) / 32 * 32) * 2;
   const Place keys = piece(cache), values = piece(cache);
-  kept.push_back({{keys, values}, 2, true, static_cast<size_t>(all_kv) * 2});
+  kept.push_back({{keys, values}, 2, 0, static_cast<size_t>(all_kv) * 2});
   constexpr int16_t kNsg = 16;
   Step step = make("attend_" + std::to_string(width),
                    {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, !gate}},
@@ -153,24 +153,25 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
   step.threads = kNsg * kSimd;
   step.group_memory =
       static_cast<uint32_t>((4 * width + kNsg * 2 * (2 + width))) * sizeof(float);
-  with_place.push_back(plan.size());
+  with_place.emplace_back(plan.size(), offsetof(Attend, at));
   push(step, true);
   push(product(tensor(layer + "attn_output.weight", all, shape.width), out, false, &r, &g, to), true);
 }
 
 void Model::Inside::convolution(const std::string &layer, Place x, Place r, Place g, Place to) {
   const Tensor &w = tensor(layer + "shortconv.in_proj.weight", shape.width, 3 * shape.width);
-  const size_t bytes = 2 * static_cast<size_t>(shape.width) * sizeof(float);
-  const Place state = piece(bytes), out = vector(shape.width);
-  kept.push_back({{state, {}}, 1, false, bytes});
+  const size_t bytes = static_cast<size_t>(shape.width) * sizeof(float);
+  const Place inputs = piece(KEPT_INPUTS * bytes), out = vector(shape.width);
+  kept.push_back({{inputs, {}}, 1, KEPT_INPUTS, bytes});
   constexpr int16_t kNsg = 2;
   Step step = make(std::string("convolve") + suffix(w.format),
                    {{AS_NSG, kNsg}, {AS_NORM, true}, {AS_WIDTH, shape.width}},
-                   {weights.at(w), x, state, at(layer + "shortconv.conv.weight", 3, shape.width), out});
-  step.set_numbers(Product{shape.width, static_cast<int>(w.shape[1]),
-                           static_cast<int>(row_bytes(w.format, shape.width)), shape.eps});
+                   {weights.at(w), x, inputs, at(layer + "shortconv.conv.weight", 3, shape.width), out});
+  step.set_numbers(Convolve{shape.width, static_cast<int>(w.shape[1]),
+                            static_cast<int>(row_bytes(w.format, shape.width)), shape.eps, 0});
   step.groups_x = groups(shape.width, kNsg * 4);
   step.threads = kNsg * kSimd;
+  with_place.emplace_back(plan.size(), offsetof(Convolve, at));
   push(step, true);
   push(product(tensor(layer + "shortconv.out_proj.weight", shape.width, shape.width), out, false,
                &r, &g, to), true);
@@ -311,6 +312,9 @@ void Model::Inside::make_plan() {
   Step second = make("best_of_all", {}, {best, Place{tokens.id, 0}});
   second.set_numbers(parts);
   choice = {first, second};
+  Step third = make("draw_of_part", {}, {scores, Place{tokens.id, 0}, best});
+  third.groups_x = static_cast<uint32_t>(parts);
+  draw = {third, second};
 
   for (const Tensor &each : file.tensors()) {
     if (asked.count(each.name) == 0) {
@@ -335,20 +339,55 @@ void Model::Inside::bring(int layer, const Meeting &meeting) {
   }
 }
 
+Model::Mark Model::mark() const {
+  const Inside &in = *inside_;
+  Mark mark{in.length, {}};
+  for (const Kept &each : in.kept) {
+    for (const int back : {1, 2}) {
+      if (each.rows == 0) continue;
+      const char *from = in.work.data + each.places[0].offset + each.row(in.length - back);
+      mark.inputs.insert(mark.inputs.end(), from, from + each.bytes);
+    }
+  }
+  return mark;
+}
+
+void Model::back_to(const Mark &mark) {
+  wait();
+  Inside &in = *inside_;
+  if (mark.length > in.reached) throw std::runtime_error("the mark is from another text");
+  const char *from = mark.inputs.data();
+  for (const Kept &each : in.kept) {
+    for (const int back : {1, 2}) {
+      if (each.rows == 0) continue;
+      std::memcpy(in.work.data + each.places[0].offset + each.row(mark.length - back), from, each.bytes);
+      from += each.bytes;
+      in.reached = mark.length - 2 + each.rows;  // so that nothing goes back further from here
+    }
+  }
+  in.length = mark.length, in.scored = false;
+}
+
 void Model::Inside::send(bool choose) {
   if (length >= context) throw std::runtime_error("the text is too long for the cache");
   const auto here = static_cast<size_t>(length) * sizeof(int32_t);
   plan[0].places[1].offset = here;
-  for (const size_t i : with_place) {
-    Attend numbers;
-    std::memcpy(&numbers, plan[i].numbers, sizeof(numbers));
-    numbers.at = length;
-    plan[i].set_numbers(numbers);
+  for (const auto &[step, offset] : with_place) {
+    std::memcpy(plan[step].numbers + offset, &length, sizeof(length));
   }
   std::vector<Step> part;
   if (choose) {
     choice[1].places[1].offset = here;
     part = choice;
+    if (sampling.temperature > 0) {
+      constexpr double kAll = 1e30;
+      draw[0].places[1].offset = draw[1].places[1].offset = here;
+      draw[0].set_numbers(Draw{
+          shape.words, static_cast<float>(sampling.temperature),
+          static_cast<float>(sampling.min_p > 0 ? -std::log(sampling.min_p) : kAll), length,
+          {static_cast<uint32_t>(sampling.seed), static_cast<uint32_t>(sampling.seed >> 32)}});
+      part.insert(part.end(), draw.begin(), draw.end());
+    }
   }
   size_t from = 0;
   const auto submit = [&](size_t to) {
@@ -364,7 +403,8 @@ void Model::Inside::send(bool choose) {
     bring(static_cast<int>(m), meetings[m]);
   }
   submit(plan.size());
-  length++;
+  length++, scored = true;
+  reached = std::max(reached, length);
 }
 Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
@@ -485,9 +525,23 @@ int Model::length() const { return inside_->length; }
 void Model::forget() {
   wait();
   for (const Kept &each : inside_->kept) {
-    if (!each.per_token) std::memset(inside_->work.data + each.places[0].offset, 0, each.bytes);
+    const size_t rows = static_cast<size_t>(each.rows);  // the text begins after inputs of zero
+    if (rows > 0) std::memset(inside_->work.data + each.places[0].offset, 0, rows * each.bytes);
   }
-  inside_->length = 0;
+  inside_->length = inside_->reached = 0, inside_->scored = false;
+}
+
+bool Model::back_to(int length) {
+  Inside &in = *inside_;
+  if (length < 0 || length > in.length) throw std::runtime_error("the text is not that long");
+  if (length == in.length) return true;
+  for (const Kept &each : in.kept) {
+    // The next token needs the two before it. All that came later has taken their places.
+    if (each.rows > 0 && in.reached - (length - 2) > each.rows) return false;
+  }
+  wait();
+  in.length = length, in.scored = false;
+  return true;
 }
 
 void Model::read(int token) {
@@ -518,7 +572,7 @@ void Model::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
 }
 
 void Model::write() {
-  if (inside_->length == 0) throw std::runtime_error("there is no text to go on from");
+  if (!inside_->scored) throw std::runtime_error("there is no token to go on from");
   inside_->send(true);
 }
 
@@ -529,6 +583,16 @@ void Model::wait(int except) {
 
 const float *Model::scores() const {
   return reinterpret_cast<const float *>(inside_->work.data + inside_->scores.offset);
+}
+
+void Model::choose_by(const Sampling &sampling) {
+  if (!(sampling.temperature >= 0 && sampling.temperature <= 100)) {
+    throw std::runtime_error("the temperature has to be from 0 to 100");
+  }
+  if (!(sampling.min_p >= 0 && sampling.min_p <= 1)) {
+    throw std::runtime_error("min-p has to be from 0 to 1");
+  }
+  inside_->sampling = sampling;
 }
 
 int Model::written(int at) const {
@@ -542,17 +606,12 @@ std::vector<char> Model::trace() const {
     const char *from = in.work.data + place.offset + offset;
     out.insert(out.end(), from, from + bytes);
   };
-  const auto at = static_cast<size_t>(in.length - 1);
   for (size_t l = 0; l < in.kept.size(); l++) {
     const auto dense = static_cast<size_t>(in.shape.dense_layers);
     if (l >= dense) add(in.ids[l - dense], 0, static_cast<size_t>(in.shape.used) * sizeof(int));
     const Kept &each = in.kept[l];
     for (int i = 0; i < each.count; i++) {
-      if (each.per_token) {
-        add(each.places[i], at * each.bytes, each.bytes);
-      } else {  // pairs of an old and a new number
-        for (size_t o = 0; o < each.bytes; o += 8) add(each.places[i], o + 4, 4);
-      }
+      add(each.places[i], each.row(in.length - 1), each.bytes);
     }
   }
   return out;

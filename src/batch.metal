@@ -345,32 +345,30 @@ kernel void attend_many(constant AttendMany &args [[buffer(0)]], device const fl
 template [[host_name("attend_many_64")]] kernel decltype(attend_many<64>) attend_many<64>;
 template [[host_name("attend_many_128")]] kernel decltype(attend_many<128>) attend_many<128>;
 
-// The short convolution, from the products b, c and x of every token. The state is b*x of the two
-// tokens before.
+// The short convolution, from the products b, c and x of every token, and b*x of the two before
 struct Inputs {
-  device const float *bcx;
-  device const float2 *state;
-  int width;
+  device const float *bcx, *kept;
+  int width, position;  // of the first token
   float at(int token, int j) const {
-    if (token < 0) return state[j][2 + token];
+    if (token < 0) return kept[kept_at(position + token, width) + j];
     device const float *row = bcx + (long)token*3*width;
     return row[j]*row[2*width + j];
   }
 };
-kernel void convolve_many(constant int &width [[buffer(0)]], device const float *bcx [[buffer(1)]],
-                          device const float2 *state [[buffer(2)]],
+kernel void convolve_many(constant int2 &args [[buffer(0)]], device const float *bcx [[buffer(1)]],
+                          device const float *kept [[buffer(2)]],
                           device const packed_float3 *taps [[buffer(3)]],
                           device float *to [[buffer(4)]], uint2 at [[thread_position_in_grid]]) {
-  const Inputs in = {bcx, state, width};
-  const int j = at.x, t = at.y;
+  const int width = args[0], j = at.x, t = at.y;
+  const Inputs in = {bcx, kept, width, args[1]};
   const float3 w = taps[j];
   to[(long)t*width + j] = bcx[((long)3*t + 1)*width + j]*
                           (in.at(t - 2, j)*w[0] + in.at(t - 1, j)*w[1] + in.at(t, j)*w[2]);
 }
-// Afterwards, the state for the next token. The numbers are the width and the tokens.
-kernel void keep_inputs(constant int2 &args [[buffer(0)]], device const float *bcx [[buffer(1)]],
-                        device float2 *state [[buffer(2)]], uint j [[thread_position_in_grid]]) {
-  const Inputs in = {bcx, state, args[0]};
-  const float2 next = float2(in.at(args[1] - 2, j), in.at(args[1] - 1, j));
-  state[j] = next;
+// Afterwards, for the next tokens. The numbers are the width, the position of the first of the last
+// tokens, and which one it is here.
+kernel void keep_inputs(constant int3 &args [[buffer(0)]], device const float *bcx [[buffer(1)]],
+                        device float *kept [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+  const Inputs in = {bcx, kept, args[0], 0};
+  kept[kept_at(args[1] + at.y, args[0]) + at.x] = in.at(args[2] + at.y, at.x);
 }

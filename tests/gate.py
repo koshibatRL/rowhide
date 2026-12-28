@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import shutil
@@ -58,14 +59,14 @@ class Mutant:
     old: str
     new: str
     file: str = "kernels.metal"
-    # The test that has to notice it: "reading", "many" (at once), and "writing" are the parts of
-    # this one (the last is needed if it only shows when the engine writes ahead or needs the SSD),
-    # and the others are programs with arguments.
+    # The test that has to notice it: "reading", "many" (at once), "writing" (if it only shows when
+    # the engine writes ahead or needs the SSD) and "again" (it goes back, or draws a token) are the
+    # parts of this one, and the others are programs with arguments.
     test: str = "reading"
     says: str = ""  # a part of the message, if the engine notices it by itself
 
 
-OWN = ("reading", "many", "writing")  # tests, see Mutant
+OWN = ("reading", "many", "writing", "again")  # tests, see Mutant
 
 # What the engine says if it gets numbers that are none, at the end or when it chooses experts
 NONE, TWICE = "the scores are no numbers", "a step names an expert twice"
@@ -284,7 +285,7 @@ MUTANTS = [
         "while (!flights.empty())",
         "batch.cpp",
         "many",
-        "the scores are no numbers",
+        NONE,
     ),
     Mutant(
         "no waiting for a sweep",
@@ -292,7 +293,106 @@ MUTANTS = [
         "",
         "store.cpp",
         "many",
-        "the scores are no numbers",
+        NONE,
+    ),
+    Mutant(
+        "one too far back",
+        "in.reached - (length - 2) > each.rows)",
+        "in.reached - (length - 2) > each.rows + 1)",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "dropped tokens do not count",
+        "reached = std::max(reached, length);",
+        "",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "too few inputs to go back",
+        "std::min(n, KEPT_INPUTS)",
+        "std::min(n, 2)",
+        "batch.cpp",
+        "again",
+    ),
+    Mutant(
+        "the same noise for each token",
+        "uint4(i/4, args.at, 0, 0)",
+        "uint4(i/4, 0, 0, 0)",
+        test="again",
+    ),
+    Mutant(
+        "half of the seed",
+        "static_cast<uint32_t>(sampling.seed >> 32)",
+        "0",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "no smallest probability", "below < -args.margin ? NEVER : ", "", test="build/test_sampling"
+    ),
+    Mutant(
+        "the temperature upside down",
+        "below/args.temperature",
+        "below*args.temperature",
+        test="build/test_sampling",
+    ),
+    Mutant(
+        "a mark with other inputs",
+        "each.row(mark.length - back)",
+        "each.row(mark.length - 2 * back)",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "a mark from another text",
+        "marks_.back().length > same)",
+        "marks_.back().length > same + 1000)",
+        "talk.cpp",
+        "server conversation",
+    ),
+    Mutant(
+        "text that is not the same",
+        "model_.written(same) == tokens[static_cast<size_t>(same)]",
+        "true",
+        "talk.cpp",
+        "server conversation",
+    ),
+    Mutant(
+        "a stop that goes out",
+        "return take(end);",
+        "return take(end + 1);",
+        "server.cpp",
+        "server stop",
+    ),
+    Mutant(
+        "the beginning of a stop goes out",
+        "sure = std::min(sure, waiting_.size() - part);",
+        "",
+        "server.cpp",
+        "server stop",
+    ),
+    Mutant(
+        "for every host",
+        'if (name != "localhost" && name != "127.0.0.1")',
+        "if (name.empty())",
+        "server.cpp",
+        "server refusals",
+    ),
+    Mutant(
+        "the seed of the last one",
+        "arc4random_buf(&wish.sampling.seed, sizeof(wish.sampling.seed));",
+        "",
+        "server.cpp",
+        "server choice",
+    ),
+    Mutant(
+        "nobody notices who has left",
+        "return there && !pieces.stopped();",
+        "return !pieces.stopped() || there;",
+        "server.cpp",
+        "server connections",
     ),
 ]
 
@@ -532,6 +632,67 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
     return good
 
 
+def check_back(version: Version, case: Case, folder: Path) -> bool:
+    """Goes back in the texts and reads the ends again."""
+    tokens = folder / "tokens"
+    write_lines(tokens, list(case.texts.values()))
+    said = [
+        engine(version, *how, "--share", str(share), "again", case.model, tokens).split()
+        for how in ([], ["--single"])
+        for share in (1, SHARE)
+    ]
+    good = said == [["same"] * len(case.texts)] * 4
+    print("    goes back and reads the end again:", end=" ")
+    print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
+    return good
+
+
+def random_bits(c: tuple[int, int, int, int], key: tuple[int, int]) -> tuple[int, int, int, int]:
+    """Philox 4x32 with 10 rounds, see also tests/test_sampling.cpp"""
+    low = 0xFFFFFFFF
+    for i in range(10):
+        a, b = 0xD2511F53 * c[0], 0xCD9E8D57 * c[2]
+        k = (key[0] + i * 0x9E3779B9) & low, (key[1] + i * 0xBB67AE85) & low
+        c = (b >> 32) ^ c[1] ^ k[0], b & low, (a >> 32) ^ c[3] ^ k[1], a & low
+    return c
+
+
+def check_drawing(version: Version, case: Case, folder: Path) -> bool:
+    """Lets the engine draw its tokens, and draws them again here from the same scores."""
+    temperature, min_p, seed = 0.8, 0.01, (3 << 32) + 5
+    how = ["--temperature", str(temperature), "--min-p", str(min_p), "--seed", str(seed)]
+    texts = [text[:60] for text in case.texts.values()]
+    tokens = folder / "tokens"
+    write_lines(tokens, texts)
+    outs = [
+        engine(version, *how, "--single", "--share", str(share), "write", case.model, tokens, "50")
+        for share in (1, SHARE)
+    ]
+    written, other = ([json.loads(line)["tokens"] for line in out.splitlines()] for out in outs)
+    longer = [text + more for text, more in together(texts, written)]
+    good = count = 0
+    for text, more, (raw, _) in together(texts, written, run(version, case.model, longer, folder)):
+        scores = array("f", raw)
+        words = len(scores) // (len(text) + len(more))
+        for i in range(min(len(more), max(1, 100_000 // words))):  # this is slow
+            at = len(text) + i
+            row = scores[(at - 1) * words : at * words]
+            top = max(row)
+            drawn = {}
+            for word, score in enumerate(row):
+                if score - top < math.log(min_p):
+                    continue
+                bits = random_bits((word // 4, at, 0, 0), (seed & 0xFFFFFFFF, seed >> 32))
+                rare = -math.log1p(-(bits[word % 4] + 0.5) / 2**32)
+                drawn[word] = (score - top) / temperature - math.log(rare)
+            good += drawn.get(more[i], -math.inf) > max(drawn.values()) - 1e-4
+            count += 1
+    fine = good == count and written == other
+    print(f"    draws the right token {good} of {count} times, also with less memory:", end=" ")
+    print("ok" if fine else "WRONG", flush=True)
+    return fine
+
+
 def passes(case: Case, folder: Path, everything: bool) -> bool:
     print(f"== {case.model.name}", flush=True)
     try:
@@ -540,6 +701,8 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check(Version(), case, folder, everything, single=False)
             and check_parts(Version(), case, folder)
             and check_writing(Version(), case, folder)
+            and check_back(Version(), case, folder)
+            and check_drawing(Version(), case, folder)
         )
     except EngineError as error:
         print("   ", str(error).strip(), "WRONG", flush=True)
@@ -565,6 +728,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
             elif mutant.test == "many":
                 good = check(version, case, folder, False, single=False)
                 good = good and check_parts(version, case, folder)
+            elif mutant.test == "again":
+                good = check_back(version, case, folder) and check_drawing(version, case, folder)
             else:
                 good = check_writing(version, case, folder)
         except EngineError as error:

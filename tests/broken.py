@@ -601,6 +601,16 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         for count in ("0", "-1", "abc", "3x", "", "2147483647", "99999999999999999999")
     ]
     commands.append((["ask", path, "Why", "is", "the", "sky", "blue?"], "in quotes"))
+    for option, value, reason in (
+        ("--temperature", "-1", "from 0 to 100"),
+        ("--temperature", "hot", "from 0 to 100"),
+        ("--min-p", "1.1", "from 0 to 1"),
+        ("--seed", "-1", "a whole number"),
+        ("--seed", "1.5", "a whole number"),
+        ("--context", "0", "is not a number of tokens"),
+        ("--heat", "1", "no such option"),
+    ):
+        commands.append(([option, value, "write", path, tokens, "5"], reason))
     ids = {"1 x": "no id", "99999999999": "no id", "1 1.5": "no id", "1024": "no such token"}
     for text, reason in (
         ids | {"-1": "no such token", "": "no texts", " ": "an empty line"}

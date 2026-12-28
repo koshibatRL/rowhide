@@ -161,6 +161,7 @@ struct Tokenizer::Tables {
   class Merger;
 
   std::vector<Special> specials(std::string_view text, bool controls) const;
+  std::string earlier(std::string_view answer) const;
 
   std::vector<std::string> pieces;             // the bytes of each token
   std::unordered_map<std::string, int> words;  // tokens by their bytes
@@ -175,6 +176,7 @@ struct Tokenizer::Tables {
 
   std::vector<bool> ends;
   bool numbers_first = false;
+  bool keeps_thoughts = false;  // of the earlier answers in a conversation
   bool add_first = false, add_last = false;
   int first = -1, last = -1;
 };
@@ -316,7 +318,7 @@ Tokenizer::Tokenizer(const Gguf &file) {
   const auto flag = [&](const std::string &name, bool otherwise) {
     return file.has(prefix + name) ? file.integer(prefix + name) != 0 : otherwise;
   };
-  tables->numbers_first = split == "minicpm5";
+  tables->numbers_first = tables->keeps_thoughts = split == "minicpm5";
   tables->add_first = flag("add_bos_token", split == "lfm2");
   tables->add_last = flag("add_eos_token", false);
   tables->first = id("bos_token_id");
@@ -413,15 +415,40 @@ std::string Tokenizer::decode(int token) const {
   return tables_->pieces.at(static_cast<size_t>(token));
 }
 
-std::vector<int> Tokenizer::question(std::string_view text) const {
+std::vector<int> Tokenizer::conversation(std::span<const Message> messages) const {
   std::vector<int> tokens = encode("<|im_start|>", true, true);
   const auto add = [&](std::string_view part, bool special) {
     const std::vector<int> more = encode(part, false, special);
     tokens.insert(tokens.end(), more.begin(), more.end());
   };
-  add("user\n" + std::string(text), false);
-  add("<|im_end|>\n<|im_start|>assistant\n", true);
+  for (const Message &each : messages) {
+    add(each.role + "\n" + (each.role == "assistant" ? tables_->earlier(each.text) : each.text), false);
+    add("<|im_end|>\n<|im_start|>", true);
+  }
+  add("assistant\n", false);
   return tokens;
+}
+
+// An answer as a part of the conversation that follows
+std::string Tokenizer::Tables::earlier(std::string_view answer) const {
+  constexpr std::string_view kBegin = "<think>", kEnd = "</think>";
+  const auto trimmed = [](std::string_view text, const char *what) {
+    text.remove_prefix(std::min(text.find_first_not_of(what), text.size()));
+    text.remove_suffix(text.size() - std::min(text.find_last_not_of(what) + 1, text.size()));
+    return std::string(text);
+  };
+  const size_t end = answer.rfind(kEnd);
+  const bool thought = end != std::string_view::npos;
+  const std::string_view rest = thought ? answer.substr(end + kEnd.size()) : answer;
+  if (!keeps_thoughts) return thought ? trimmed(rest, " \t\n\r") : std::string(answer);
+  if (!thought && answer.find(kBegin) != std::string_view::npos) return std::string(answer);
+  std::string_view thoughts = thought ? answer.substr(0, answer.find(kEnd)) : std::string_view();
+  if (thoughts.rfind(kBegin) != std::string_view::npos) {
+    thoughts.remove_prefix(thoughts.rfind(kBegin) + kBegin.size());
+  }
+  std::string said(rest);
+  said.erase(0, std::min(said.find_first_not_of('\n'), said.size()));
+  return "<think>\n" + trimmed(thoughts, "\n") + "\n</think>\n\n" + said;
 }
 
 bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size_t>(token)); }

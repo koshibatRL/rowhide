@@ -1,6 +1,8 @@
 // Rowhide on the command line.
 //   rowhide ask MODEL QUESTION [COUNT]        prints the answer while it is written, at most COUNT
 //                                            tokens
+//   rowhide chat MODEL                        the same for each line of the input, in one text
+//   rowhide serve MODEL                       the same for other programs, see server.h
 // The others are for tests:
 //   rowhide tokens MODEL TEXT                 prints the tokens of a file with a text
 //   rowhide scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens one at a time, writes
@@ -10,27 +12,36 @@
 //   rowhide write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
 //                                            them and the time, and writes the same as above, but
 //                                            only for the last token
+//   rowhide again MODEL TOKENS                goes back a little in each text and reads the end again;
+//                                            prints whether the scores are the same as before
 //   rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
 //                                            those of the program, the others are source files; the
 //                                            text is the first one in TOKENS
 //   rowhide drop MODEL                       makes macOS forget its copy of the file in memory,
 //                                            and prints the share that stays
-// With --share S before all that, only a share S of the experts stays in memory (0 to 1).
+// Before all that, there can be options, see below. Without --share, the tests keep all experts in
+// memory, and the others as many as fit.
 // TOKENS is a file with the ids of the tokens, separated by spaces, one text per line.
 #include <mach/mach_time.h>
 
 #include <fcntl.h>
 #include <sys/file.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <fstream>
+#include <iostream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -41,6 +52,8 @@
 #include "gguf.h"
 #include "gpu.h"
 #include "model.h"
+#include "server.h"
+#include "talk.h"
 #include "tokenizer.h"
 #include "watch.h"
 
@@ -48,10 +61,10 @@ namespace {
 
 using rowhide::Gguf;
 using rowhide::Gpu;
+using rowhide::kAhead;
 using rowhide::Model;
 
 constexpr int kMostTokens = 1 << 20;  // to write
-constexpr int kAhead = 2;  // tokens that the GPU gets before it has finished the last one
 
 double now_ms() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; }
 
@@ -138,42 +151,84 @@ void write(Model &model, const std::vector<int> &tokens, bool single, int count)
   std::printf("]}\n");
 }
 
-// Prints the answer to a question. The GPU is always a few tokens ahead of what is printed; what it
-// wrote after the end of the answer is dropped.
-void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<int> &question,
-         int count) {
-  const double start = now_ms();
-  model.read(question);
-  model.wait();
-  const double read = now_ms();
-  const int from = model.length();
-  int written = 0;
-  bool ended = false;
-  const auto print = [&](int until) {
-    for (; !ended && written < until; written++) {
-      const int token = model.written(from + written);
-      ended = tokenizer.ends(token);
-      if (ended) break;
-      const std::string piece = tokenizer.decode(token);
-      std::fwrite(piece.data(), 1, piece.size(), stdout);
-      std::fflush(stdout);
+// Whether the model finds the same scores, to the last bit, when it goes back in a text and reads the
+// end again: after it has written something else, by reading it one by one or at once.
+bool again(Model &model, const std::vector<int> &tokens, bool single) {
+  const std::span all(tokens);
+  const auto read = [&](size_t from) {
+    if (single) {
+      for (const int token : all.subspan(from)) model.read(token), model.wait();
+    } else {
+      model.read(all.subspan(from));
     }
+    model.wait();
+    return std::vector<float>(model.scores(), model.scores() + model.words());
   };
-  for (int asked = 1; asked <= count && !ended; asked++) {
-    model.write();
-    model.wait(kAhead);
-    print(asked - kAhead);
+  std::vector<float> wanted;
+  // one token at once goes another way, with other rounding
+  for (const int back : {single ? 1 : 2, 3, 16, 29}) {
+    model.forget();
+    const std::vector<float> found = read(0);
+    if (wanted.empty()) wanted = found;
+    const rowhide::Model::Mark end = model.mark();
+    for (int i = 0; i < 30 - back; i++) model.write();
+    // It may refuse to go one further, but if it does not, it has to be right.
+    int from = std::max(0, static_cast<int>(tokens.size()) - back);
+    if (from > 0 && model.back_to(from - 1)) {
+      from--;
+    } else if (!model.back_to(from)) {
+      return false;
+    }
+    if (found != wanted || read(static_cast<size_t>(from)) != wanted) return false;
+    // A mark also works after more tokens than a convolution keeps, but nothing before it does.
+    const auto on = [&] {
+      model.read(tokens[0]), model.read(tokens[1]), model.wait();
+      return std::vector<float>(model.scores(), model.scores() + model.words());
+    };
+    const std::vector<float> after = on();
+    for (int i = 0; i < 50; i++) model.write();
+    model.back_to(end);
+    if (single && model.back_to(end.length - 1) && read(tokens.size() - 1) != wanted) return false;
+    model.back_to(end);
+    if (on() != after) return false;
   }
-  model.wait();
-  print(model.length() - from);
-  const double end = now_ms();
+  model.finish();
+  return true;
+}
+
+// Prints the answer while the model writes it, and returns it.
+std::string print_answer(rowhide::Talk &talk, const std::vector<int> &tokens, int count) {
+  std::string all;
+  const rowhide::Answer done = talk.answer(tokens, count, [&](const std::string &piece) {
+    all += piece;
+    std::fwrite(piece.data(), 1, piece.size(), stdout);
+    return std::fflush(stdout) == 0;
+  });
   std::printf("\n");
   std::fflush(stdout);
-  model.finish();
-  const int steps = model.length() - from;
   std::fprintf(stderr, "%s%d tokens read, %.1f ms each; %d written, %.1f ms each\n",
-               ended ? "" : "stopped at the limit; ", from, (read - start) / from, written,
-               (end - read) / steps);
+               done.ended ? "" : "stopped at the limit; ", done.read, done.read_ms / done.read,
+               done.written, done.write_ms / std::max(1, done.written));
+  return all;
+}
+
+// Each line of the input is a question. The model remembers those before, and its answers.
+void chat(Model &model, const rowhide::Tokenizer &tokenizer) {
+  const bool typed = isatty(STDIN_FILENO) != 0;
+  rowhide::Talk talk(model, tokenizer);
+  std::vector<rowhide::Message> messages;
+  std::string line;
+  while (typed && std::fprintf(stderr, "> "), std::getline(std::cin, line)) {
+    if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+    messages.push_back({"user", line});
+    const std::vector<int> tokens = tokenizer.conversation(messages);
+    const int room = model.context() - static_cast<int>(tokens.size());
+    if (room < 1) {
+      throw std::runtime_error("the conversation is too long now; --context gives it more tokens");
+    }
+    messages.push_back({"assistant", print_answer(talk, tokens, room)});
+  }
+  if (typed) std::fprintf(stderr, "\n");
 }
 
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
@@ -186,7 +241,25 @@ void wait_for_turn() {
   if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
 }
 
-// macOS stops a program without a word when the memory runs out.
+// The share of the experts for which there is enough memory now. macOS stops a program without a word
+// when the memory runs out, or, before that, compresses some of it, which makes everything slow.
+double share_that_fits(const Gguf &file, const Gpu &gpu) {
+  double experts = 0, others = 1e9;  // for the text, and for what other programs may still need
+  for (const rowhide::Tensor &each : file.tensors()) {
+    const bool expert = each.name.find("_exps.") != std::string::npos;
+    (expert ? experts : others) += static_cast<double>(each.bytes);
+  }
+  const auto there = static_cast<double>(rowhide::take_note().free_bytes);
+  const double room = std::min(there, static_cast<double>(gpu.most_memory())) - others;
+  if (there <= 0 || experts <= 0 || room >= experts) return 1;
+  // with less than a tenth, a token might not have all of its experts at once
+  const double share = std::max(0.1, std::floor(100 * room / experts) / 100);
+  std::fprintf(stderr, "%.1f GB of memory are free now, so %.0f%% of the experts stay there and the "
+                       "others on the SSD (--share changes that)\n", there / 1e9, 100 * share);
+  return share;
+}
+
+// The same as a warning, for a share that somebody has chosen
 void warn_of_memory(const Gguf &file, double share) {
   double needed = 0;
   for (const rowhide::Tensor &each : file.tensors()) {
@@ -212,33 +285,94 @@ int count_in(const std::string &text) {
   return static_cast<int>(count);
 }
 
-int run(int argc, char **argv) {
-  double share = 1;
-  const bool single = argc > 1 && std::string(argv[1]) == "--single";
-  if (single) argc--, argv++;
-  if (argc > 2 && std::string(argv[1]) == "--share") {
-    char *end = nullptr;
-    share = std::strtod(argv[2], &end);
-    if (end == argv[2] || *end != 0 || !(share > 0 && share <= 1)) {
-      throw std::runtime_error("--share needs a number above 0 and up to 1, for example 0.5");
+// What comes before the command. Takes it out of argc and argv.
+struct Options {
+  double share = 0;  // 0: as much as fits
+  int context = 8192;
+  int port = 8080;
+  bool single = false;
+  rowhide::Sampling sampling;
+
+  Options(int &argc, char **&argv) {
+    bool seeded = false;
+    for (; argc > 1 && std::strncmp(argv[1], "--", 2) == 0; argc--, argv++) {
+      const std::string name = argv[1];
+      if (name == "--single") {
+        single = true;
+        continue;
+      }
+      const char *const value = argc > 2 ? argv[2] : "";
+      if (name == "--share") {
+        share = number(value);
+        if (!(share > 0 && share <= 1)) {
+          throw std::runtime_error("--share needs a number above 0 and up to 1, for example 0.5");
+        }
+      } else if (name == "--temperature") {
+        sampling.temperature = number(value);
+      } else if (name == "--min-p") {
+        sampling.min_p = number(value);
+      } else if (name == "--context") {
+        context = count_in(value);
+      } else if (name == "--port") {
+        const double wanted = number(value);
+        if (!(wanted >= 0 && wanted <= 65535 && wanted == std::floor(wanted))) {
+          throw std::runtime_error("--port needs a number from 1 to 65535, or 0 for any that is free");
+        }
+        port = static_cast<int>(wanted);
+      } else if (name == "--seed") {
+        const char *const end = value + std::strlen(value);
+        const auto [stop, error] = std::from_chars(value, end, sampling.seed);
+        seeded = stop == end && error == std::errc();
+        if (!seeded) throw std::runtime_error("--seed needs a whole number from 0");
+      } else {
+        throw std::runtime_error("no such option: " + name);
+      }
+      argc--, argv++;
     }
-    argc -= 2, argv += 2;
+    if (!seeded) sampling.seed = std::random_device()();
   }
+
+ private:
+  static double number(const char *text) {
+    char *end = nullptr;
+    const double value = std::strtod(text, &end);
+    return end == text || *end != 0 ? std::nan("") : value;
+  }
+};
+
+int run(int argc, char **argv) {
+  const Options options(argc, argv);
+  const bool single = options.single;
+  const double share = options.share > 0 ? options.share : 1;  // for the tests
   const std::string what = argc > 1 ? argv[1] : "";
   const auto has = [&](std::initializer_list<int> counts) {
     return std::find(counts.begin(), counts.end(), argc) != counts.end();
   };
   if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
-  if (!(what == "ask" && has({4, 5})) && !(what == "tokens" && has({4})) &&
-      !(what == "scores" && has({6, 7})) && !(what == "write" && has({5, 7})) &&
+  if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve") && has({3})) &&
+      !(what == "tokens" && has({4})) && !(what == "scores" && has({6, 7})) &&
+      !(what == "again" && has({4})) && !(what == "write" && has({5, 7})) &&
       !(what == "compare" && argc >= 5) && !(what == "drop" && has({3}))) {
-    std::fprintf(stderr, "usage: rowhide [--share S] ask MODEL \"QUESTION\" [COUNT]\n\n"
+    std::fprintf(stderr, "usage: rowhide [OPTIONS] ask MODEL \"QUESTION\" [COUNT]\n"
+                         "       rowhide [OPTIONS] chat MODEL\n"
+                         "       rowhide [OPTIONS] serve MODEL\n\n"
                          "MODEL is a GGUF file, and COUNT the most tokens of the answer (1024).\n"
-                         "S is the share of the experts that stays in memory (1, all of them).\n\n"
+                         "chat reads one question per line and remembers those before.\n"
+                         "serve answers programs that know the API of OpenAI, only on this Mac.\n\n"
+                         "  --share S        share of the experts that stays in memory, up to 1\n"
+                         "                   (as many as fit)\n"
+                         "  --temperature T  0 always takes the most likely token, 1 draws one by\n"
+                         "                   its probability (0)\n"
+                         "  --min-p P        leaves out tokens that are less than P times as likely\n"
+                         "                   as the best one (0)\n"
+                         "  --seed N         the same number gives the same answer again\n"
+                         "  --context N      tokens that a conversation can have (8192)\n"
+                         "  --port N         for serve (8080)\n\n"
                          "For the tests, see src/main.cpp:\n"
                          "       rowhide tokens MODEL TEXT\n"
                          "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
                          "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
+                         "       rowhide [--share S] again MODEL TOKENS\n"
                          "       rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]\n"
                          "       rowhide drop MODEL\n");
     return 2;
@@ -258,19 +392,30 @@ int run(int argc, char **argv) {
     std::printf("\n");
     return 0;
   }
-  if (what == "ask") {
+  if (what == "ask" || what == "chat" || what == "serve") {
     const rowhide::Tokenizer tokenizer(file);
     if (tokenizer.size() < file.tensor("token_embd.weight").shape[1]) {
       throw std::runtime_error("the model has more words than its table");
     }
-    const std::vector<int> question = tokenizer.question(argv[3]);
+    std::vector<int> question;
+    if (what == "ask") question = tokenizer.conversation(std::vector<rowhide::Message>{{"user", argv[3]}});
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
     wait_for_turn();
-    warn_of_memory(file, share);
-    const rowhide::Weights weights(gpu, file, share);
-    Model model(weights, static_cast<int>(question.size()) + count + 1);
-    ask(model, tokenizer, question, count);
+    if (options.share > 0) warn_of_memory(file, share);
+    const rowhide::Weights weights(gpu, file, options.share > 0 ? share : share_that_fits(file, gpu));
+    const int size = static_cast<int>(question.size()) + count + 1;
+    Model model(weights, what == "ask" ? size : options.context);
+    model.choose_by(options.sampling);
+    if (what == "ask") {
+      rowhide::Talk talk(model, tokenizer);
+      print_answer(talk, question, count);
+    } else if (what == "chat") {
+      chat(model, tokenizer);
+    } else {
+      const std::string path = argv[2], name = path.substr(path.rfind('/') + 1);
+      rowhide::serve(model, tokenizer, {options.port, name, options.sampling});
+    }
     return 0;
   }
   const std::vector<std::vector<int>> texts = texts_in(argv[3]);
@@ -296,7 +441,15 @@ int run(int argc, char **argv) {
     }
     return rowhide::compare(weights, contenders, texts[0], std::max(1, std::atoi(argv[4]))) ? 0 : 3;
   }
+  if (what == "again") {
+    Model model(weights, static_cast<int>(longest) + 64);
+    for (size_t t = 0; t < texts.size(); t++) {
+      std::printf("%s\n", again(model, texts[t], single) ? "same" : "other");
+    }
+    return 0;
+  }
   Model model(weights, static_cast<int>(longest) + count + 1);
+  model.choose_by(options.sampling);
   std::ofstream out, trace;
   if (what == "scores" || argc == 7) {
     const int first = what == "scores" ? 4 : 5;

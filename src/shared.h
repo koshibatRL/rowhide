@@ -13,6 +13,7 @@
 #define MOST_CHOSEN 32
 #define MOST_EXPERTS 256
 #define UNIT 32  // bytes; places of experts are multiples of it
+#define KEPT_INPUTS 32  // a convolution keeps those of the last tokens; a power of 2
 #define NEVER -1e30f  // a score that is as good as none; fast math does not know infinity
 
 // An expert that takes part in this step: where its three matrices are, in units, and its weight.
@@ -25,6 +26,13 @@ struct Product {
   int width, rows;  // of the matrix
   int row_bytes;
   float eps;
+};
+
+struct Convolve {
+  int width, rows;  // of the matrix
+  int row_bytes;
+  float eps;
+  int at;  // the position of this token
 };
 
 struct Pick {
@@ -44,6 +52,14 @@ struct Attend {
 struct Best {
   float score;
   int token;
+};
+
+struct Draw {
+  int words;
+  float temperature;
+  float margin;          // a token takes part if its score is no further below the best one
+  int at;                // the position of the new token; it and the seed give the random numbers
+  unsigned int seed[2];
 };
 
 // ------------------------------------------------- for many tokens at once, see batch.metal

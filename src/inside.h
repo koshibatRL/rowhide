@@ -37,12 +37,15 @@ struct Meeting {
   Place chosen, ids;
 };
 
-// What a layer remembers of a token: rows of the cache for keys and values, or a state that changes.
+// What a layer remembers of each token: keys and values, or the inputs of a convolution.
 struct Kept {
   Place places[2];
   int count;
-  bool per_token;
-  size_t bytes;  // of each
+  int rows;      // 0: there is one for every token of the text; else only for so many of the last
+  size_t bytes;  // of a row
+
+  // The place of a position; the two before the text count, too.
+  size_t row(int at) const { return static_cast<size_t>(rows > 0 ? (at + rows) % rows : at) * bytes; }
 };
 
 struct Batch;
@@ -58,15 +61,20 @@ struct Model::Inside {
   size_t used = 0;       // bytes of work
   Memory tokens;         // the text, and one more place
   std::vector<Step> plan;  // from a token to the scores of all words
-  std::vector<Step> choice;  // from there to the next token
+  std::vector<Step> choice;  // from there to the best next token
+  std::vector<Step> draw;    // and after that to a random one, if wanted
+  Sampling sampling;
   std::vector<Meeting> meetings;  // one for each layer with experts, if not all are in memory
-  std::vector<size_t> with_place;  // steps of the plan that need the position
+  std::vector<std::pair<size_t, size_t>> with_place;  // steps of the plan that need the position,
+                                                      // and where in their numbers
   Place scores, turns;
   std::vector<Kept> kept;  // for each layer
   std::vector<Place> ids;  // of the chosen experts, for the layers after the dense ones
   std::vector<Place> tables;  // where all experts are, for the same layers
   std::unique_ptr<Batch> batch;  // once the model has to read many tokens
   int length = 0;
+  int reached = 0;  // the largest length of this text, also if tokens were dropped later
+  bool scored = false;  // whether the scores belong to the last token
   uint64_t last = 0;
   std::set<std::string> asked;
 

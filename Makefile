@@ -2,7 +2,7 @@
 OUT = build
 FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
 LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics
-PARTS = $(patsubst %,$(OUT)/%.o,gguf unicode tokenizer reader store watch gpu kernels model batch compare)
+PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store watch gpu kernels model batch talk server compare)
 
 all: $(OUT)/rowhide
 
@@ -27,12 +27,14 @@ $(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o
 	clang++ $(FLAGS) -O3 $^ -o $@
 
 # each test needs only the parts that it tests
+$(OUT)/test_json: $(OUT)/json.o
 $(OUT)/test_gguf: $(OUT)/gguf.o
 $(OUT)/test_tokenizer: $(OUT)/tokenizer.o $(OUT)/unicode.o $(OUT)/gguf.o
 $(OUT)/test_reader: $(OUT)/reader.o
 $(OUT)/test_store: $(OUT)/store.o $(OUT)/reader.o
 $(OUT)/test_watch: $(OUT)/watch.o
 $(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
+$(OUT)/test_sampling: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_%: tests/test_%.cpp
 	clang++ $(FLAGS) $^ $(LINK) -o $@
 
@@ -40,6 +42,7 @@ TESTS = $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/test_*.cpp))
 check: $(TESTS) $(OUT)/rowhide
 	for t in $(TESTS); do $$t || exit 1; done
 	python3 tests/broken.py
+	python3 tests/server.py
 	python3 tests/gate.py
 
 # with the real models in models/NAME/, a few minutes

@@ -350,11 +350,13 @@ kernel void mix(constant Product &args [[buffer(0)]], device const char *w [[buf
 template [[host_name("mix_q4k")]] kernel decltype(mix<Q4K, 2, 4>) mix<Q4K, 2, 4>;
 template [[host_name("mix_q6k")]] kernel decltype(mix<Q6K, 2, 4>) mix<Q6K, 2, 4>;
 
-// The first matrix of a short convolution, w*x = b, c and x, and the convolution itself. The state
-// is the input of the last two tokens.
+// The first matrix of a short convolution, w*x = b, c and x, and the convolution itself. It needs
+// b*x of the last two tokens, but keeps more of them, so that the model can go back a little.
+static inline int kept_at(int position, int width) { return (position & (KEPT_INPUTS - 1))*width; }
+
 template <typename M, int nr, int lanes>
-kernel void convolve(constant Product &args [[buffer(0)]], device const char *w [[buffer(1)]],
-                     device const float *x [[buffer(2)]], device float2 *state [[buffer(3)]],
+kernel void convolve(constant Convolve &args [[buffer(0)]], device const char *w [[buffer(1)]],
+                     device const float *x [[buffer(2)]], device float *kept [[buffer(3)]],
                      device const packed_float3 *taps [[buffer(4)]], device float *to [[buffer(5)]],
                      uint group [[threadgroup_position_in_grid]],
                      ushort lane [[thread_index_in_simdgroup]],
@@ -374,10 +376,10 @@ kernel void convolve(constant Product &args [[buffer(0)]], device const char *w 
   if (lane >= nr*lanes) return;
   const int j = first + lane;
   const float now = sums[0][lane]*sums[2][lane];
-  const float2 s = state[j];
+  const float2 s = float2(kept[kept_at(args.at - 2, n) + j], kept[kept_at(args.at - 1, n) + j]);
   const float3 t = taps[j];
   to[j] = sums[1][lane]*(s[0]*t[0] + s[1]*t[1] + now*t[2]);
-  state[j] = float2(s[1], now);
+  kept[kept_at(args.at, n) + j] = now;
 }
 template [[host_name("convolve_q4k")]] kernel decltype(convolve<Q4K, 1, 4>) convolve<Q4K, 1, 4>;
 template [[host_name("convolve_q6k")]] kernel decltype(convolve<Q6K, 1, 4>) convolve<Q6K, 1, 4>;
@@ -529,4 +531,45 @@ kernel void best_of_all(constant int &parts [[buffer(0)]], device const Best *fr
   const float top = simd_max(best);
   const int who = simd_min(best == top ? at : INT_MAX);
   if (lane == 0) token[0] = who;
+}
+
+// A token drawn by its probability, exp(score/temperature) divided by the sum over all: the one with
+// the largest score/temperature + noise, if the noise has a Gumbel distribution. So there is nothing
+// to sort or to add up. For this, best_of_part and best_of_all come before, to find the best score,
+// and best_of_all again afterwards.
+
+// Philox 4x32 with 10 rounds (Salmon et al. 2011): random bits for a place, without any state
+static inline uint4 random_bits(uint4 c, uint2 key) {
+  UNROLL (short i = 0; i < 10; i++) {
+    const uint m0 = 0xD2511F53u, m1 = 0xCD9E8D57u;
+    c = uint4(mulhi(m1, c[2]) ^ c[1] ^ key[0], m1*c[2], mulhi(m0, c[0]) ^ c[3] ^ key[1], m0*c[0]);
+    key += uint2(0x9E3779B9u, 0xBB67AE85u);
+  }
+  return c;
+}
+
+kernel void draw_of_part(constant Draw &args [[buffer(0)]], device const float *scores [[buffer(1)]],
+                         device const int *best_token [[buffer(2)]], device Best *to [[buffer(3)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  const float top = scores[best_token[0]];
+  const uint2 key = uint2(args.seed[0], args.seed[1]);
+  float best = -INFINITY;
+  int at = 0;
+  for (int i = group*PART + 4*lane; i < min((int)(group + 1)*PART, args.words); i += 128) {
+    const uint4 bits = random_bits(uint4(i/4, args.at, 0, 0), key);
+    UNROLL (short k = 0; k < 4; k++) {
+      if (i + k >= args.words) continue;
+      const float below = scores[i + k] - top;
+      // -log(1 - u) for a random u from 0 to 1. The small ones decide, so they have to be exact.
+      const float u = ((float)bits[k] + 0.5f)*0x1p-32f;
+      const float rare = u < 0.002f ? u*(1 + u*(0.5f + u/3)) : -log(1 - u);
+      const float score = below < -args.margin ? NEVER : below/args.temperature - log(rare);
+      at = score > best ? i + k : at;
+      best = max(best, score);
+    }
+  }
+  const float most = simd_max(best);
+  const int who = simd_min(best == most ? at : INT_MAX);
+  if (lane == 0) to[group] = {most, who};
 }

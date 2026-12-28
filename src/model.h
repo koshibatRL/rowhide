@@ -36,6 +36,13 @@ class Weights {
   std::map<std::string, size_t> places_;
 };
 
+// How to choose the next token.
+struct Sampling {
+  double temperature = 0;  // 0: always the most likely one. 1: by the probabilities of the model
+  double min_p = 0;        // only tokens that are at least this share as likely as the best one
+  uint64_t seed = 0;       // the same seed and text give the same tokens
+};
+
 class Model {
  public:
   // Throws std::runtime_error for a model that it does not know. Several can share their weights.
@@ -49,20 +56,33 @@ class Model {
   int length() const;   // tokens in the cache
 
   void forget();  // begins a new text
+  // Drops all but the first tokens of the text. The next step has to read one. A model with
+  // convolutions can only go back to 30 tokens before the last one that it ever had in this text;
+  // false: that was too far, and nothing has changed.
+  bool back_to(int length);
+
+  // A place to go back to from anywhere, as long as the text before it stays the same.
+  struct Mark {
+    int length;
+    std::vector<char> inputs;  // of the convolutions, for the last two tokens
+  };
+  Mark mark() const;  // after the last token; wait() first
+  void back_to(const Mark &mark);
 
   // Lets the model read a token. The scores of all words for the next one are there after wait().
   void read(int token);
   // The same for many, and much faster. For tests, it also keeps what trace() says of each token.
   void read(std::span<const int> tokens, std::vector<std::vector<char>> *traces = nullptr);
-  // The same, with the most likely token after all that it has read or written so far.
+  // The same, with a token that it chooses after all that it has read or written so far.
   // Both return at once if all experts are in memory. If not, they need the CPU to bring them.
   void write();
+  void choose_by(const Sampling &sampling);  // throws for numbers that make no sense
 
   // Until the GPU has finished all that was asked for, except for the last few tokens.
   void wait(int except = 0);
   void finish();  // the same for all, and makes sure that nothing has failed
   const float *scores() const;  // after the last token
-  int written(int at) const;   // the token at a position of the text; wait() first
+  int written(int at) const;   // the token at a position of the text, also one that it has read
 
   // What the last token did, for tests. For every layer: the experts that it chose as ints, without
   // the shared one, and what it left behind. This is its key and value in the cache (halves), or

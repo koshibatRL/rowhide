@@ -1,0 +1,22 @@
+// Answers requests over HTTP, in the form that programs for the API of OpenAI know:
+// POST /v1/chat/completions, GET /v1/models and GET /health.
+#pragma once
+
+#include <string>
+
+#include "model.h"
+#include "tokenizer.h"
+
+namespace rowhide {
+
+struct Serving {
+  int port = 8080;
+  std::string name;   // of the model
+  Sampling sampling;  // unless a request has its own
+};
+
+// Only programs on this computer can connect. Returns never; throws std::runtime_error if the port
+// is not free, or if the model or the GPU has failed.
+[[noreturn]] void serve(Model &model, const Tokenizer &tokenizer, const Serving &serving);
+
+}  // namespace rowhide

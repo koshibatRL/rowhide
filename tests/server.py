@@ -1,0 +1,294 @@
+"""Does the server answer like the API of OpenAI, and like `rowhide chat`?
+
+    make && python3 tests/server.py [answers|choice|stop|refusals|connections|conversation]
+
+It serves tiny models with random weights, so the answers are nonsense, but always the same.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from broken import ENGINE, gguf, tiny
+
+CONTEXT = 1500
+Answer = tuple[int, dict[str, Any]]
+
+
+@contextmanager
+def server(model: Path, *options: str) -> Iterator[int]:
+    """The port of a server with this model"""
+    how: list[str | Path] = [
+        ENGINE,
+        "--port",
+        "0",
+        "--context",
+        str(CONTEXT),
+        *options,
+        "serve",
+        model,
+    ]
+    with subprocess.Popen(how, stderr=subprocess.PIPE, text=True) as running:
+        try:
+            assert running.stderr is not None
+            for line in running.stderr:
+                if line.startswith("ready at"):
+                    break
+            else:
+                raise RuntimeError("the server does not start")
+            threading.Thread(target=running.stderr.read, daemon=True).start()
+            yield int(line.split(":")[2].split("/")[0])
+            assert running.poll() is None, "the server has ended"
+        finally:
+            running.terminate()
+
+
+def send(port: int, method: str, path: str, body: Any = None, **head: str) -> Answer:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    text = body if body is None or isinstance(body, (str, bytes)) else json.dumps(body)
+    names = {"Content-Type": "application/json"} if body is not None else {}
+    names |= {name.replace("_", "-"): value for name, value in head.items()}
+    connection.request(method, path, text, names)
+    answer = connection.getresponse()
+    found: dict[str, Any] = json.loads(answer.read())
+    connection.close()
+    return answer.status, found
+
+
+def ask(port: int, conversation: Any, **more: Any) -> Answer:
+    body = {"messages": conversation, "max_tokens": 40} | more
+    return send(port, "POST", "/v1/chat/completions", body)
+
+
+def stream(port: int, messages: list[dict[str, Any]], **more: Any) -> list[dict[str, Any]]:
+    body = {"messages": messages, "max_tokens": 40, "stream": True} | more
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    head = {"Content-Type": "application/json"}
+    connection.request("POST", "/v1/chat/completions", json.dumps(body), head)
+    parts = connection.getresponse().read().decode().split("\n\n")
+    connection.close()
+    assert parts[-2:] == ["data: [DONE]", ""], parts[-3:]
+    return [json.loads(part.removeprefix("data: ")) for part in parts[:-2]]
+
+
+def said(answer: Answer) -> str:
+    code, body = answer
+    assert code == 200, body
+    text: str = body["choices"][0]["message"]["content"]
+    return text
+
+
+def user(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": text}
+
+
+def test_answers(port: int) -> None:
+    question = [user("Why is the sky blue?")]
+    code, whole = ask(port, question)
+    text = said((code, whole))
+    assert (
+        whole["object"] == "chat.completion"
+        and whole["choices"][0]["message"]["role"] == "assistant"
+    )
+    usage = whole["usage"]
+    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+    assert whole["choices"][0]["finish_reason"] in ("stop", "length")
+
+    parts = stream(port, question, stream_options={"include_usage": True})
+    pieces = [part["choices"][0]["delta"].get("content", "") for part in parts[:-1]]
+    assert "".join(pieces) == text and len(pieces) > 3
+    assert parts[-2]["choices"][0]["finish_reason"] == whole["choices"][0]["finish_reason"]
+    assert parts[-1]["usage"]["completion_tokens"] == usage["completion_tokens"]
+    assert {part["object"] for part in parts} == {"chat.completion.chunk"}
+
+    parted = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": t} for t in ("Why is ", "the sky blue?")],
+        }
+    ]
+    assert said(ask(port, parted)) == text
+    # the usual settings of other programs
+    usual: dict[str, Any] = {
+        "n": 1,
+        "top_p": 1,
+        "presence_penalty": 0,
+        "stop": None,
+        "user": "me",
+        "tools": [],
+    }
+    assert said(ask(port, question, **usual)) == text
+
+
+def test_conversation(port: int) -> None:
+    """What the server still knows must not change an answer. After another text, it reads all of a
+    conversation anew."""
+    messages = [{"role": "system", "content": "Be brief."}, user("One? " * 30)]
+    first: Any = None
+    before = 0
+    for turn in range(4):
+        code, whole = ask(port, messages)
+        text = said((code, whole))
+        first = first or (list(messages), text)
+        # It knows everything up to where its last answer began, at least.
+        kept = whole["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert kept >= before - 2, (turn, kept, before)
+        before = whole["usage"]["prompt_tokens"]
+        said(ask(port, [user(f"something else {turn}")]))
+        code, anew = ask(port, messages)
+        assert anew["usage"]["prompt_tokens_details"]["cached_tokens"] < 20
+        assert said((code, anew)) == text, turn
+        messages += [{"role": "assistant", "content": text}, user(f"And {turn}?")]
+    assert said(ask(port, first[0])) == first[1]  # back to an earlier place
+
+
+def test_choice(port: int) -> None:
+    question = [user("Why?")]
+    hot = {"temperature": 1.5, "seed": 7}
+    text = said(ask(port, question, **hot))
+    assert said(ask(port, question, **hot)) == text
+    assert said(ask(port, question, temperature=1.5, seed=8)) != text
+    assert said(ask(port, question, temperature=1.5)) != said(ask(port, question, temperature=1.5))
+    assert said(ask(port, question)) == said(ask(port, question, temperature=0, seed=8))
+
+
+def test_stop(port: int) -> None:
+    question = [user("Why is the sky blue?")]
+    text = said(ask(port, question))
+    stop = text[10:13]
+    for more in ({"stop": stop}, {"stop": ["not in there", stop]}):
+        code, whole = ask(port, question, **more)
+        assert said((code, whole)) == text[: text.index(stop)]
+        assert whole["choices"][0]["finish_reason"] == "stop"
+        parts = stream(port, question, **more)
+        pieces = [part["choices"][0]["delta"].get("content", "") for part in parts]
+        assert "".join(pieces) == text[: text.index(stop)]
+
+
+def test_refusals(port: int) -> None:
+    good = [user("Why?")]
+    for more, reason in (
+        ({"messages": []}, "messages"),
+        ({"messages": "Why?"}, "messages"),
+        ({"messages": [{"role": "user"}]}, "content"),
+        ({"messages": [{"role": "cat", "content": "x"}]}, "role"),
+        ({"messages": [*good, {"role": "assistant", "content": "x"}]}, "last"),
+        ({"messages": [user("Why? " * 5000)]}, "--context"),
+        ({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}, "only text"),
+        ({"max_tokens": 0}, "max_tokens"),
+        ({"max_tokens": 1.5}, "max_tokens"),
+        ({"temperature": -1}, "temperature"),
+        ({"temperature": "hot"}, "temperature"),
+        ({"min_p": 2}, "min-p"),
+        ({"seed": -1}, "seed"),
+        ({"top_p": 0.9}, "top_p"),
+        ({"n": 2}, "n is not"),
+        ({"stream": 1}, "stream"),
+        ({"stop": [""]}, "stop"),
+        ({"stop": 3}, "stop"),
+        ({"logprobs": True}, "logprobs"),
+        ({"tools": [{"type": "function"}]}, "tools"),
+        ({"response_format": {"type": "json_object"}}, "response_format"),
+    ):
+        code, body = ask(port, good, **more)
+        assert code == 400 and reason in body["error"]["message"], (more, code, body)
+    path = "/v1/chat/completions"
+    for text in ("", "{", "[]", "null", b'{"messages": "\xff"}'):
+        assert send(port, "POST", path, text)[0] in (400, 411), text
+    assert send(port, "GET", path)[0] == 404 and send(port, "GET", "/")[0] == 404
+    # what a page in a browser could send
+    body = {"messages": good}
+    assert send(port, "POST", path, body, Host="example.com")[0] == 403
+    assert send(port, "POST", path, body, Host="localhost.example.com:80")[0] == 403
+    assert send(port, "GET", "/v1/models", Host="example.com")[0] == 403
+    assert send(port, "POST", path, json.dumps(body), Content_Type="text/plain")[0] == 415
+    assert send(port, "POST", path, "x", Content_Length="99999999999")[0] == 400
+    assert send(port, "POST", path, "x", Content_Length="999999999")[0] == 413
+
+
+def test_connections(port: int) -> None:
+    for text in (
+        b"",
+        b"\r\n\r\n",
+        b"GET\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost\r\n\r\n",
+        b"\0" * 100_000,
+    ):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+            raw.sendall(text)
+            raw.shutdown(socket.SHUT_WR)
+            while raw.recv(4096):
+                pass
+    # many at once get the same answers as one after the other
+    questions = [[user(f"Number {i}?")] for i in range(8)]
+    alone = [said(ask(port, question)) for question in questions]
+    found: list[str] = [""] * len(questions)
+
+    def put(i: int) -> None:
+        found[i] = said(ask(port, questions[i]))
+
+    threads = [threading.Thread(target=put, args=(i,)) for i in range(len(questions))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert found == alone
+    # somebody who leaves does not keep the others waiting
+    long = {"max_tokens": 1400, "temperature": 5, "seed": 3}
+    start = time.monotonic()
+    code, whole = ask(port, questions[3], **long)
+    needed = time.monotonic() - start
+    assert whole["usage"]["completion_tokens"] > 800, "this test needs another seed"
+    body = json.dumps({"messages": questions[3], "stream": True} | long)
+    head = ["POST /v1/chat/completions HTTP/1.1", "Host: localhost"]
+    head += ["Content-Type: application/json", f"Content-Length: {len(body)}", "", body]
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.sendall("\r\n".join(head).encode())
+        raw.recv(100)
+    start = time.monotonic()
+    assert said(ask(port, questions[0])) == alone[0]
+    assert time.monotonic() - start < needed / 3, needed
+    assert send(port, "GET", "/health") == (200, {"status": "ok"})
+    assert send(port, "GET", "/v1/models?x=1")[1]["data"][0]["id"].endswith(".gguf")
+
+
+TESTS = (
+    test_answers,
+    test_choice,
+    test_stop,
+    test_refusals,
+    test_connections,
+    test_conversation,
+)
+
+
+def main() -> int:
+    wanted = [test for test in TESTS if test.__name__.endswith(sys.argv[1] if sys.argv[1:] else "")]
+    with tempfile.TemporaryDirectory() as place:
+        for kind in ("lfm2moe", "minicpm5_moe"):
+            path = Path(place) / f"{kind}.gguf"
+            path.write_bytes(gguf(tiny(kind)))
+            with server(path) as port:
+                for test in wanted:
+                    try:
+                        test(port)
+                    except AssertionError:
+                        print(f"server: WRONG, {test.__name__} with {kind}", flush=True)
+                        raise
+    print(f"server: ok, {len(wanted)} tests with 2 models")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

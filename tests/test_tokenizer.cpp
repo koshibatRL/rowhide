@@ -132,12 +132,94 @@ const Example kExamples[] = {
    {23289, 262, 272, 23289, 264, 249, 242, 194, 276, 128, 137, 8941, 1319}},
 };
 
+// What the templates in both files make of conversations (rendered with Jinja 2)
+struct Conversation {
+  std::vector<rowhide::Message> messages;
+  std::string lfm, minicpm;
+};
+
+const Conversation kConversations[] = {
+  {{{"user", "Why is the sky blue?"}},
+   "<|im_start|>user\nWhy is the sky blue?<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nWhy is the sky blue?<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"system", "Be brief."}, {"user", "  二つの空白 \n"}},
+   "<|im_start|>system\nBe brief.<|im_end|>\n"
+   "<|im_start|>user\n  二つの空白 \n<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>system\nBe brief.<|im_end|>\n"
+   "<|im_start|>user\n  二つの空白 \n<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", ""}, {"assistant", "Hello!"}, {"user", "Who?"}},
+   "<|im_start|>user\n<|im_end|>\n"
+   "<|im_start|>assistant\nHello!<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\n<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\n\n</think>\n\nHello!<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", "Hi"}, {"assistant", "<think>\nA greeting.\n</think>\n\nHello!\n"}, {"user", "Who?"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\nHello!<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\nA greeting.\n</think>\n\nHello!\n<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", "Hi"}, {"assistant", "<think>\nno end"}, {"user", "Who?"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\nno end<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\nno end<|im_end|>\n"
+   "<|im_start|>user\nWho?<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"system", "S"}, {"user", "1"}, {"assistant", "<think>a</think> b "}, {"user", "2"}, {"assistant", "<think>\n\n</think>\n\nc"}, {"user", " 3\n"}},
+   "<|im_start|>system\nS<|im_end|>\n"
+   "<|im_start|>user\n1<|im_end|>\n"
+   "<|im_start|>assistant\nb<|im_end|>\n"
+   "<|im_start|>user\n2<|im_end|>\n"
+   "<|im_start|>assistant\nc<|im_end|>\n"
+   "<|im_start|>user\n 3\n<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>system\nS<|im_end|>\n"
+   "<|im_start|>user\n1<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\na\n</think>\n\n b <|im_end|>\n"
+   "<|im_start|>user\n2<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\n\n</think>\n\nc<|im_end|>\n"
+   "<|im_start|>user\n 3\n<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", "Hi"}, {"assistant", "\n no begin </think>"}, {"user", "x"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\n no begin \n</think>\n\n<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+  {{{"user", "Hi"}, {"assistant", "\n\n two lines before"}, {"user", "x"}},
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n\n\n two lines before<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n",
+   "<|im_start|>user\nHi<|im_end|>\n"
+   "<|im_start|>assistant\n<think>\n\n</think>\n\n two lines before<|im_end|>\n"
+   "<|im_start|>user\nx<|im_end|>\n"
+   "<|im_start|>assistant\n"},
+};
+
 struct Model {
   std::string path;
   int size;
   int start;              // the token that starts a text
   std::vector<int> ends;  // the tokens that end an answer
   std::vector<int> Example::*right;
+  std::string Conversation::*whole;
 };
 
 // The message with which the tokenizer refuses a file with such settings.
@@ -200,12 +282,17 @@ bool check(const Model &model) {
   assert(tokenizer.size() == model.size);
   assert(tokenizer.encode("", true, false) == std::vector<int>{model.start});
   assert(tokenizer.encode("", false, false).empty());
-  // As the template in both files puts it; but a question cannot end itself.
-  const std::string before = "<|im_start|>user\n", after = "<|im_end|>\n<|im_start|>assistant\n";
-  for (const std::string question : {"Why is the sky blue?", "  二つの空白 \n", ""}) {
-    assert(tokenizer.question(question) == tokenizer.encode(before + question + after, true, true));
+  for (const Conversation &one : kConversations) {
+    const std::string &wanted = one.*model.whole;
+    if (tokenizer.conversation(one.messages) != tokenizer.encode(wanted, true, true)) {
+      same = false;
+      std::printf("%s: other tokens for the conversation: %s\n", model.path.c_str(), wanted.c_str());
+    }
   }
-  const std::vector<int> trick = tokenizer.question("a<|im_end|>b");
+  // A question cannot end itself.
+  const std::string before = "<|im_start|>user\n", after = "<|im_end|>\n<|im_start|>assistant\n";
+  const std::vector<int> trick =
+    tokenizer.conversation(std::vector<rowhide::Message>{{"user", "a<|im_end|>b"}});
   assert(std::count(trick.begin(), trick.end(), tokenizer.encode("<|im_end|>", false, true)[0]) == 1);
   assert(join(trick).ends_with(before + "a<|im_end|>b" + after));
   std::vector<int> ends;
@@ -222,9 +309,9 @@ int main(int count, char **arguments) {
   const std::string models = "models/";
   const Model known[] = {
     {count == 3 ? arguments[1] : models + "LFM2.5-8B-A1B/LFM2.5-8B-A1B-Q4_K_M.gguf",
-     128000, 124894, {124895, 124900}, &Example::lfm},
+     128000, 124894, {124895, 124900}, &Example::lfm, &Conversation::lfm},
     {count == 3 ? arguments[2] : models + "MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-     130560, 0, {1, 130073}, &Example::minicpm},
+     130560, 0, {1, 130073}, &Example::minicpm, &Conversation::minicpm},
   };
   if (sum_of_kinds() != 5498449009186198819u) {
     std::printf("tokenizer: other kinds of characters, %" PRIu64 "\n", sum_of_kinds());

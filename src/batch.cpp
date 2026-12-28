@@ -175,12 +175,13 @@ void Batch::convolution(int layer, Place g) {
   norm(sum, n, g, input);
   product(in.file.tensor(name + "in_proj.weight"), input, q, true);
   Step step = make("convolve_many", {}, {q, state, in.weights.at(in.file.tensor(name + "conv.weight")), out});
-  step.set_numbers(width);
+  step.set_numbers(std::array{width, in.length + first});
   step.groups_x = groups(width, kSimd), step.groups_y = static_cast<uint32_t>(n);
   push(step, true);
   Step keep = make("keep_inputs", {}, {q, state});
-  keep.set_numbers(std::array{width, n});
-  keep.groups_x = groups(width, kSimd);
+  const int last = std::min(n, KEPT_INPUTS);
+  keep.set_numbers(std::array{width, in.length + first + n - last, n - last, 0});  // as int3 in Metal
+  keep.groups_x = groups(width, kSimd), keep.groups_y = static_cast<uint32_t>(last);
   push(keep, true);
   product(in.file.tensor(name + "out_proj.weight"), out, delta, false);
   add(sum, delta);
@@ -230,10 +231,10 @@ void Batch::note(int layer) {
       put(room.data + ids.offset + static_cast<size_t>(t) * MOST_CHOSEN * sizeof(int),
           static_cast<size_t>(s.used) * sizeof(int));
     }
-    for (int i = 0; kept.per_token && i < kept.count; i++) {
+    for (int i = 0; kept.rows == 0 && i < kept.count; i++) {
       put(in.work.data + kept.places[i].offset + static_cast<size_t>(in.length + t) * kept.bytes, kept.bytes);
     }
-    if (!kept.per_token) {
+    if (kept.rows > 0) {
       const size_t width = static_cast<size_t>(s.width);
       put(reinterpret_cast<const char *>(&inputs[static_cast<size_t>(t) * width]), width * sizeof(float));
     }
@@ -457,7 +458,8 @@ void Batch::all_layers() {
   push(in.product(own ? in.file.tensor("output.weight") : embeddings, x, false, nullptr, nullptr,
                   in.scores), true);
   submit();
-  in.length += n;
+  in.length += n, in.scored = true;
+  in.reached = std::max(in.reached, in.length);
 }
 
 }  // namespace rowhide
