@@ -140,8 +140,8 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
 
   // Reading many tokens looks at 32 rows at a time, also after the last one.
   const size_t cache = static_cast<size_t>(all_kv) * static_cast<size_t>((context + 31) / 32 * 32) * 2;
-  const Place keys = piece(cache), values = piece(cache);
-  kept.push_back({{keys, values}, 2, 0, static_cast<size_t>(all_kv) * 2});
+  const Place keys = piece(cache, kPage), values = piece(cache, kPage);
+  kept.push_back({{keys, values}, 2, false, static_cast<size_t>(all_kv) * 2});
   constexpr int16_t kNsg = 16;
   Step step = make("attend_" + std::to_string(width),
                    {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, !gate}},
@@ -161,8 +161,9 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
 void Model::Inside::convolution(const std::string &layer, Place x, Place r, Place g, Place to) {
   const Tensor &w = tensor(layer + "shortconv.in_proj.weight", shape.width, 3 * shape.width);
   const size_t bytes = static_cast<size_t>(shape.width) * sizeof(float);
-  const Place inputs = piece(KEPT_INPUTS * bytes), out = vector(shape.width);
-  kept.push_back({{inputs, {}}, 1, KEPT_INPUTS, bytes});
+  const auto rows = static_cast<size_t>(kept_row((context / BLOCK + 1) * BLOCK - 1) + 1);
+  const Place inputs = piece(rows * bytes, kPage), out = vector(shape.width);
+  kept.push_back({{inputs, {}}, 1, true, bytes});
   constexpr int16_t kNsg = 2;
   Step step = make(std::string("convolve") + suffix(w.format),
                    {{AS_NSG, kNsg}, {AS_NORM, true}, {AS_WIDTH, shape.width}},
@@ -344,7 +345,7 @@ Model::Mark Model::mark() const {
   Mark mark{in.length, {}};
   for (const Kept &each : in.kept) {
     for (const int back : {1, 2}) {
-      if (each.rows == 0) continue;
+      if (!each.inputs) continue;
       const char *from = in.work.data + each.places[0].offset + each.row(in.length - back);
       mark.inputs.insert(mark.inputs.end(), from, from + each.bytes);
     }
@@ -355,17 +356,16 @@ Model::Mark Model::mark() const {
 void Model::back_to(const Mark &mark) {
   wait();
   Inside &in = *inside_;
-  if (mark.length > in.reached) throw std::runtime_error("the mark is from another text");
+  if (mark.length > in.length) throw std::runtime_error("the mark is from another text");
   const char *from = mark.inputs.data();
   for (const Kept &each : in.kept) {
     for (const int back : {1, 2}) {
-      if (each.rows == 0) continue;
+      if (!each.inputs) continue;
       std::memcpy(in.work.data + each.places[0].offset + each.row(mark.length - back), from, each.bytes);
       from += each.bytes;
-      in.reached = mark.length - 2 + each.rows;  // so that nothing goes back further from here
     }
   }
-  in.length = mark.length, in.scored = false;
+  in.length = mark.length, in.inputs_from = mark.length - 2, in.scored = false;
 }
 
 void Model::Inside::send(bool choose) {
@@ -404,7 +404,7 @@ void Model::Inside::send(bool choose) {
   }
   submit(plan.size());
   length++, scored = doubtful = true;
-  reached = std::max(reached, length);
+  inputs_from = std::max(inputs_from, length - KEPT_INPUTS);
 }
 Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
@@ -496,7 +496,10 @@ Model::Model(const Weights &weights, int context, int library, const Model *othe
   Inside &in = *inside_;
   const Shape &s = in.shape;
   auto caches = static_cast<size_t>(s.head_width) * sizeof(float);  // and the table of the turns
-  for (const int heads : s.heads_kv) caches += static_cast<size_t>(heads * s.head_width) * 4;
+  for (const int heads : s.heads_kv) {
+    const size_t inputs = static_cast<size_t>(s.width) * sizeof(float) * 2 / BLOCK;
+    caches += heads > 0 ? static_cast<size_t>(heads * s.head_width) * 4 : inputs;
+  }
   if (context > s.longest) {
     throw std::runtime_error("the model was made for " + std::to_string(s.longest) + " tokens");
   }
@@ -525,16 +528,14 @@ int Model::length() const { return inside_->length; }
 void Model::forget() {
   wait();
   for (const Kept &each : inside_->kept) {
-    const size_t rows = static_cast<size_t>(each.rows);  // the text begins after inputs of zero
-    if (rows > 0) std::memset(inside_->work.data + each.places[0].offset, 0, rows * each.bytes);
     // Attention gives rows after the last token the weight zero, but zero times NaN is NaN.
-    if (rows > 0 || !inside_->doubtful) continue;
+    if (each.inputs || !inside_->doubtful) continue;
     for (int i = 0; i < each.count; i++) {
       std::memset(inside_->work.data + each.places[i].offset, 0,
                   static_cast<size_t>(inside_->context) * each.bytes);
     }
   }
-  inside_->length = inside_->reached = 0, inside_->scored = inside_->doubtful = false;
+  inside_->length = inside_->inputs_from = 0, inside_->scored = inside_->doubtful = false;
 }
 
 bool Model::back_to(int length) {
@@ -542,12 +543,35 @@ bool Model::back_to(int length) {
   if (length < 0 || length > in.length) throw std::runtime_error("the text is not that long");
   if (length == in.length) return true;
   for (const Kept &each : in.kept) {
-    // The next token needs the two before it. All that came later has taken their places.
-    if (each.rows > 0 && in.reached - (length - 2) > each.rows) return false;
+    for (const int needed : {length - 2, length - 1}) {
+      if (each.inputs && needed < in.inputs_from && !stays(needed)) return false;
+    }
   }
   wait();
-  in.length = length, in.scored = false;
+  in.length = length, in.inputs_from = std::min(in.inputs_from, length), in.scored = false;
   return true;
+}
+std::vector<std::span<char>> Model::memory(int block) const {
+  const Inside &in = *inside_;
+  const int start = block * BLOCK, end = start + BLOCK;
+  if (block < 0 || end > in.context) throw std::runtime_error("the cache has no such block");
+  std::vector<std::span<char>> all;
+  for (const Kept &each : in.kept) {
+    const int rows = each.inputs ? 2 : BLOCK;
+    for (int i = 0; i < each.count; i++) {
+      char *const from = in.work.data + each.places[i].offset + each.row(end - rows);
+      all.emplace_back(from, static_cast<size_t>(rows) * each.bytes);
+    }
+  }
+  return all;
+}
+void Model::go_on_after(std::span<const int> tokens) {
+  Inside &in = *inside_;
+  const int length = static_cast<int>(tokens.size());
+  if (length % BLOCK != 0 || length > in.context) throw std::runtime_error("no whole blocks");
+  wait();
+  std::copy(tokens.begin(), tokens.end(), reinterpret_cast<int32_t *>(in.tokens.data));
+  in.length = in.inputs_from = length, in.scored = false;
 }
 
 void Model::read(int token) {

@@ -32,19 +32,29 @@ build/rowhide ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 
 That's a 5.2 GB download, and the model has its own license. The other one that works is [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF), also as Q4_K_M.
 
-Rowhide keeps all experts in memory unless you tell it to keep fewer. It warns you if there isn't enough memory left, but it doesn't choose the share for you yet. This keeps half of them:
+Rowhide looks at how much memory is free and keeps as many experts there as fit. If you want another share, say so, for example `--share 0.5`.
+
+`chat` remembers what you said before, one question per line:
 
 ```bash
-build/rowhide --share 0.5 ask MiniCPM5-15B-A2.5B-Q4_K_M.gguf "Why is the sky blue?"
+build/rowhide chat LFM2.5-8B-A1B-Q4_K_M.gguf
 ```
+
+`serve` is for other programs. It speaks a part of OpenAI's API at `http://127.0.0.1:8080/v1`, and only programs on the same Mac can reach it:
+
+```bash
+build/rowhide serve LFM2.5-8B-A1B-Q4_K_M.gguf
+```
+
+It always takes the most likely token, unless you give it a `--temperature`. `build/rowhide` without anything else lists the options.
+
+With `--keep 10`, `chat` and `serve` write what the model remembers of long texts to `~/Library/Caches/rowhide`, up to 10 GB, and go on with them after a restart instead of reading them again. These files contain your texts, so nothing is kept unless you ask for it.
 
 ## What's missing
 
 - Other models. Anything but these two is refused.
-- Sampling. It always takes the most likely token.
-- Conversations. You ask one question and get one answer.
-- Fast reading. The prompt goes in one token at a time, at best as fast as the answer comes out. A long document takes minutes. I'm working on this one now.
-- A server, and a way to use it from other programs.
+- Many parts of the API: tools, JSON output, images, top-p. The server refuses what it can't do and says so.
+- More than one answer at a time. Requests wait for each other.
 
 ## Why it's faster
 

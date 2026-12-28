@@ -2,7 +2,7 @@
 OUT = build
 FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
 LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics
-PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store watch gpu kernels model batch talk server compare)
+PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store shelf watch gpu kernels model batch talk server compare)
 
 all: $(OUT)/rowhide
 
@@ -32,6 +32,7 @@ $(OUT)/test_gguf: $(OUT)/gguf.o
 $(OUT)/test_tokenizer: $(OUT)/tokenizer.o $(OUT)/unicode.o $(OUT)/gguf.o
 $(OUT)/test_reader: $(OUT)/reader.o
 $(OUT)/test_store: $(OUT)/store.o $(OUT)/reader.o
+$(OUT)/test_shelf: $(OUT)/shelf.o
 $(OUT)/test_watch: $(OUT)/watch.o
 $(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_sampling: $(OUT)/gpu.o $(OUT)/kernels.o

@@ -1,6 +1,6 @@
 """Does the server answer like the API of OpenAI, and like `rowhide chat`?
 
-    make && python3 tests/server.py [answers|choice|stop|refusals|connections|conversation]
+    make && python3 tests/server.py [answers|choice|stop|refusals|connections|conversation|shelf]
 
 It serves tiny models with random weights, so the answers are nonsense, but always the same.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import os
 import socket
 import struct
 import subprocess
@@ -25,12 +26,14 @@ from typing import Any
 from broken import ENGINE, Q4_K, Model, gguf, numbers, tiny
 
 CONTEXT = 1500
+BLOCK = 256  # tokens, see src/shared.h
 Answer = tuple[int, dict[str, Any]]
 
 
 @contextmanager
-def server(model: Path, *options: str) -> Iterator[int]:
+def server(model: Path, *options: str, home: Path | None = None) -> Iterator[int]:
     """The port of a server with this model"""
+    environment = os.environ | ({"HOME": str(home)} if home else {})
     how: list[str | Path] = [
         ENGINE,
         "--port",
@@ -41,7 +44,7 @@ def server(model: Path, *options: str) -> Iterator[int]:
         "serve",
         model,
     ]
-    with subprocess.Popen(how, stderr=subprocess.PIPE, text=True) as running:
+    with subprocess.Popen(how, stderr=subprocess.PIPE, text=True, env=environment) as running:
         try:
             assert running.stderr is not None
             for line in running.stderr:
@@ -289,6 +292,51 @@ def test_broken_token(port: int) -> None:
     assert said(ask(port, good)) == text
 
 
+def test_shelf(model: Path) -> None:
+    """With --keep, a new server goes on with old texts, and the answers stay the same."""
+    long = [user("Tell me about the rain. " * 30)]
+    asked = [
+        long,
+        [user("Something else. " * 40)],
+        [*long, {"role": "assistant", "content": "It falls."}, user("And then? " * 30)],
+    ]
+
+    def ask_all(port: int) -> tuple[list[str], list[int]]:
+        texts, known = [], []
+        for conversation in asked:
+            answer = ask(port, conversation)
+            texts.append(said(answer))
+            known.append(answer[1]["usage"]["prompt_tokens_details"]["cached_tokens"])
+            assert known[-1] < answer[1]["usage"]["prompt_tokens"]
+        said(ask(port, [user("ok")]))  # after that, the last one is on the SSD
+        return texts, known
+
+    with server(model) as port:
+        texts, known = ask_all(port)
+        assert max(known) < 20, known
+    with tempfile.TemporaryDirectory() as place:
+        home = Path(place)
+        with server(model, "--keep", "1", home=home) as port:
+            again, known = ask_all(port)
+            assert again == texts and max(known[:2]) < 20 and known[2] >= BLOCK, known
+        shelf = home / "Library" / "Caches" / "rowhide"
+        files = sorted(shelf.iterdir())
+        assert files and all(len(file.name) == 64 for file in files), files
+        with server(model, "--keep", "1", home=home) as port:
+            again, known = ask_all(port)
+            assert again == texts and all(k >= BLOCK and k % BLOCK == 0 for k in known), known
+        for file in files[::2]:
+            file.write_bytes(file.read_bytes()[:-1] + b"?")
+        with server(model, "--keep", "1", home=home) as port:
+            assert ask_all(port)[0] == texts
+        for file in shelf.iterdir():
+            file.unlink()
+        shelf.chmod(0o500)  # it cannot write there now
+        with server(model, "--keep", "1", home=home) as port:
+            assert ask_all(port)[0] == texts
+        shelf.chmod(0o700)
+
+
 TESTS = (
     test_answers,
     test_choice,
@@ -310,11 +358,11 @@ def main() -> int:
     count = 0
     with tempfile.TemporaryDirectory() as place:
         for name, data, tests in files:
+            path = Path(place) / f"{name}.gguf"
+            path.write_bytes(data)
             wanted = [test for test in tests if test.__name__.endswith(only)]
             if not wanted:
                 continue
-            path = Path(place) / f"{name}.gguf"
-            path.write_bytes(data)
             with server(path) as port:
                 for test in wanted:
                     try:
@@ -323,6 +371,13 @@ def main() -> int:
                         print(f"server: WRONG, {test.__name__} with {name}", flush=True)
                         raise
                     count += 1
+        for name, _, _ in files[:2] if "shelf".endswith(only) else []:
+            try:
+                test_shelf(Path(place) / f"{name}.gguf")
+            except AssertionError:
+                print(f"server: WRONG, test_shelf with {name}", flush=True)
+                raise
+            count += 1
     print(f"server: ok, {count} tests")
     return 0
 

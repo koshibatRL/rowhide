@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "model.h"
+#include "shelf.h"
 #include "tokenizer.h"
 
 namespace rowhide {
@@ -22,22 +23,28 @@ struct Answer {
 };
 
 // Answers one conversation after the other. If one begins like the last, as it does when it goes on,
-// the model reads only what is new.
+// the model reads only what is new. With a shelf, the same is true for all texts that are there.
 class Talk {
  public:
-  Talk(Model &model, const Tokenizer &tokenizer) : model_(model), tokenizer_(tokenizer) {}
+  Talk(Model &model, const Tokenizer &tokenizer, Shelf *shelf = nullptr)
+      : model_(model), tokenizer_(tokenizer), shelf_(shelf) {}
 
   // Goes on after the tokens, and writes at most count. Each token that it writes goes to say() as
   // soon as it is there, perhaps with only a part of a character; if that returns false, it stops.
   Answer answer(std::span<const int> tokens, int count,
                 const std::function<bool(const std::string &)> &say);
+  // Puts the tokens of the last answer() on the shelf. This can take a moment, so say all before.
+  void keep();
 
  private:
   int go_back(std::span<const int> tokens);
 
   Model &model_;
   const Tokenizer &tokenizer_;
-  std::vector<Model::Mark> marks_;  // where answers began, for models that cannot go back far
+  Shelf *shelf_;
+  int read_ = 0;  // tokens that keep() has to put there. Not the answer: models often get it back
+                  // without their thoughts, and then these blocks would be of no use
+  std::vector<Model::Mark> marks_;  // where answers began, for models that cannot go back anywhere
 };
 
 }  // namespace rowhide

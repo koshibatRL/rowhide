@@ -13,6 +13,8 @@
 //   rowhide write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
 //                                            them and the time, and writes the same as above, but
 //                                            only for the last token
+//   rowhide shelf MODEL TOKENS FOLDER         keeps the texts in a folder, and goes on with those that
+//                                            are there; see from_shelf()
 //   rowhide again MODEL TOKENS                goes back a little in each text and reads the end again;
 //                                            prints whether the scores are the same as before
 //   rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
@@ -40,12 +42,16 @@
 #include <ctime>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -54,6 +60,8 @@
 #include "gpu.h"
 #include "model.h"
 #include "server.h"
+#include "shared.h"
+#include "shelf.h"
 #include "talk.h"
 #include "tokenizer.h"
 #include "watch.h"
@@ -64,6 +72,7 @@ using rowhide::Gguf;
 using rowhide::Gpu;
 using rowhide::kAhead;
 using rowhide::Model;
+using rowhide::Shelf;
 
 constexpr int kMostTokens = 1 << 20;  // to write
 
@@ -152,6 +161,33 @@ void write(Model &model, const std::vector<int> &tokens, bool single, int count)
   std::printf("]}\n");
 }
 
+// Goes on with a text that is on the shelf, as far as it is there, and puts all of it there. Prints
+// how many blocks it found, and numbers that change with any bit of the scores or any token.
+void from_shelf(Model &model, Shelf &shelf, std::span<const int> tokens, bool single) {
+  const auto memory = [&](int block) { return model.memory(block); };
+  const std::span<const int> known = tokens.first(tokens.size() - 1);
+  model.forget();
+  const int blocks = shelf.load(known, 0, shelf.find(known), memory);
+  const size_t length = static_cast<size_t>(blocks) * BLOCK;
+  model.go_on_after(known.first(length));
+  if (single) {
+    for (const int token : tokens.subspan(length)) model.read(token), model.wait();
+  } else {
+    model.read(tokens.subspan(length));
+  }
+  std::printf("%d", blocks);
+  const auto print_scores = [&] {
+    model.finish();
+    const auto *const scores = reinterpret_cast<const char *>(model.scores());
+    const std::string_view all(scores, static_cast<size_t>(model.words()) * sizeof(float));
+    std::printf(" %zu", std::hash<std::string_view>()(all));
+  };
+  print_scores();
+  for (int i = 0; i < 40; i++) model.write();
+  print_scores();
+  std::printf("\n");
+  shelf.save(tokens, memory);
+}
 // Whether the model finds the same scores, to the last bit, when it goes back in a text and reads the
 // end again: after it has written something else, by reading it one by one or at once.
 bool again(Model &model, const std::vector<int> &tokens, bool single) {
@@ -193,6 +229,23 @@ bool again(Model &model, const std::vector<int> &tokens, bool single) {
     model.back_to(end);
     if (on() != after) return false;
   }
+  // It can go back to the end of each block, and from there again a little.
+  model.forget();
+  if (read(0) != wanted) return false;
+  for (size_t end = tokens.size() / BLOCK * BLOCK; end > 0; end -= BLOCK) {
+    if (end == tokens.size()) continue;
+    const int from = static_cast<int>(end);
+    if (!model.back_to(from)) return false;
+    const std::vector<float> found = read(end);
+    if (!single && found != wanted) return false;
+    if (!model.back_to(from) || read(end) != found) return false;
+    for (int i = 0; i < 5; i++) model.write();
+    if (!model.back_to(from)) return false;
+    model.read(tokens[end]), model.write(), model.write(), model.wait();
+    if (!model.back_to(from + 1)) return false;
+    model.back_to(from);
+    if (read(end) != found) return false;
+  }
   model.finish();
   return true;
 }
@@ -207,16 +260,17 @@ std::string print_answer(rowhide::Talk &talk, const std::vector<int> &tokens, in
   });
   std::printf("\n");
   std::fflush(stdout);
-  std::fprintf(stderr, "%s%d tokens read, %.1f ms each; %d written, %.1f ms each\n",
-               done.ended ? "" : "stopped at the limit; ", done.read, done.read_ms / done.read,
+  std::fprintf(stderr, "%s%d tokens known, %d read in %.0f ms; %d written, %.1f ms each\n",
+               done.ended ? "" : "stopped at the limit; ", done.kept, done.read, done.read_ms,
                done.written, done.write_ms / std::max(1, done.written));
+  talk.keep();
   return all;
 }
 
 // Each line of the input is a question. The model remembers those before, and its answers.
-void chat(Model &model, const rowhide::Tokenizer &tokenizer) {
+void chat(Model &model, const rowhide::Tokenizer &tokenizer, Shelf *shelf) {
   const bool typed = isatty(STDIN_FILENO) != 0;
-  rowhide::Talk talk(model, tokenizer);
+  rowhide::Talk talk(model, tokenizer, shelf);
   std::vector<rowhide::Message> messages;
   std::string line;
   while (typed && std::fprintf(stderr, "> "), std::getline(std::cin, line)) {
@@ -292,6 +346,7 @@ struct Options {
   int context = 8192;
   int port = 8080;
   bool single = false;
+  uint64_t keep = 0;  // bytes on the SSD for texts
   rowhide::Sampling sampling;
 
   Options(int &argc, char **&argv) {
@@ -314,6 +369,12 @@ struct Options {
         sampling.min_p = number(value);
       } else if (name == "--context") {
         context = count_in(value);
+      } else if (name == "--keep") {
+        const double wanted = number(value);
+        if (!(wanted > 0 && wanted <= 1e6)) {
+          throw std::runtime_error("--keep needs a number of GB, for example 10");
+        }
+        keep = static_cast<uint64_t>(wanted * 1e9);
       } else if (name == "--port") {
         const double wanted = number(value);
         if (!(wanted >= 0 && wanted <= 65535 && wanted == std::floor(wanted))) {
@@ -352,7 +413,7 @@ int run(int argc, char **argv) {
   if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
   if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve") && has({3})) &&
       !(what == "tokens" && has({4})) && !(what == "scores" && has({6, 7})) &&
-      !(what == "again" && has({4})) && !(what == "write" && has({5, 7})) &&
+      !(what == "again" && has({4})) && !(what == "shelf" && has({5})) && !(what == "write" && has({5, 7})) &&
       !(what == "compare" && argc >= 5) && !(what == "drop" && has({3}))) {
     std::fprintf(stderr, "usage: rowhide [OPTIONS] ask MODEL \"QUESTION\" [COUNT]\n"
                          "       rowhide [OPTIONS] chat MODEL\n"
@@ -368,12 +429,16 @@ int run(int argc, char **argv) {
                          "                   as the best one (0)\n"
                          "  --seed N         the same number gives the same answer again\n"
                          "  --context N      tokens that a conversation can have (8192)\n"
+                         "  --keep GB        keeps what the model remembers of long texts in\n"
+                         "                   ~/Library/Caches/rowhide, at most so much, and goes on\n"
+                         "                   with them after a new start without reading them again\n"
                          "  --port N         for serve (8080)\n\n"
                          "For the tests, see src/main.cpp:\n"
                          "       rowhide tokens MODEL TEXT\n"
                          "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
                          "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
                          "       rowhide [--share S] again MODEL TOKENS\n"
+                         "       rowhide [--share S] shelf MODEL TOKENS FOLDER\n"
                          "       rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]\n"
                          "       rowhide drop MODEL\n");
     return 2;
@@ -408,14 +473,22 @@ int run(int argc, char **argv) {
     const int size = static_cast<int>(question.size()) + count + 1;
     Model model(weights, what == "ask" ? size : options.context);
     model.choose_by(options.sampling);
+    std::optional<Shelf> room;
+    if (options.keep > 0) {
+      const char *const home = std::getenv("HOME");
+      if (!home || !*home) throw std::runtime_error("--keep needs the variable HOME");
+      room.emplace(std::string(home) + "/Library/Caches/rowhide", options.keep,
+                   rowhide::mark_of_file(file.path()));
+    }
+    Shelf *const shelf = room ? &*room : nullptr;
     if (what == "ask") {
-      rowhide::Talk talk(model, tokenizer);
+      rowhide::Talk talk(model, tokenizer, shelf);
       print_answer(talk, question, count);
     } else if (what == "chat") {
-      chat(model, tokenizer);
+      chat(model, tokenizer, shelf);
     } else {
       const std::string path = argv[2], name = path.substr(path.rfind('/') + 1);
-      rowhide::serve(model, tokenizer, {options.port, name, options.sampling});
+      rowhide::serve(model, tokenizer, {options.port, name, options.sampling, shelf});
     }
     return 0;
   }
@@ -441,6 +514,12 @@ int run(int argc, char **argv) {
       contenders.push_back({argv[i], source});
     }
     return rowhide::compare(weights, contenders, texts[0], std::max(1, std::atoi(argv[4]))) ? 0 : 3;
+  }
+  if (what == "shelf") {
+    Model model(weights, static_cast<int>(longest) + 64);
+    Shelf shelf(argv[4], 1 << 30, rowhide::mark_of_file(file.path()));
+    for (const std::vector<int> &text : texts) from_shelf(model, shelf, text, single);
+    return 0;
   }
   if (what == "again") {
     Model model(weights, static_cast<int>(longest) + 64);

@@ -57,8 +57,8 @@ class Model {
 
   void forget();  // begins a new text
   // Drops all but the first tokens of the text. The next step has to read one. A model with
-  // convolutions can only go back to 30 tokens before the last one that it ever had in this text;
-  // false: that was too far, and nothing has changed.
+  // convolutions can go back to 30 tokens before the last one that it ever had in this text, and to
+  // each multiple of BLOCK; false: it was another place, and nothing has changed.
   bool back_to(int length);
 
   // A place to go back to from anywhere, as long as the text before it stays the same.
@@ -68,6 +68,12 @@ class Model {
   };
   Mark mark() const;  // after the last token; wait() first
   void back_to(const Mark &mark);
+
+  // For those who keep a text somewhere else, see shelf.h: what the model remembers of a block, which
+  // is there once the text goes further, and stays until the text goes back; wait() first.
+  std::vector<std::span<char>> memory(int block) const;
+  // Goes on with a text of whole blocks, whose memory is filled again already.
+  void go_on_after(std::span<const int> tokens);
 
   // If one of the following throws std::runtime_error, nothing but forget() makes sense after it.
 
@@ -86,9 +92,9 @@ class Model {
   const float *scores() const;  // after the last token
   int written(int at) const;   // the token at a position of the text, also one that it has read
 
-  // What the last token did if it came alone, for tests. For every layer: the experts that it chose as ints, without
-  // the shared one, and what it left behind. This is its key and value in the cache (halves), or
-  // the numbers that a convolution needs for the next two (floats).
+  // What the last token did if it came alone, for tests. For every layer: the experts that it chose
+  // as ints, without the shared one, and what it left behind. This is its key and value in the cache
+  // (halves), or the numbers that a convolution needs for the next two (floats).
   std::vector<char> trace() const;
 
   double gpu_seconds() const;  // for the last token; only if all experts are in memory

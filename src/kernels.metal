@@ -352,7 +352,7 @@ template [[host_name("mix_q6k")]] kernel decltype(mix<Q6K, 2, 4>) mix<Q6K, 2, 4>
 
 // The first matrix of a short convolution, w*x = b, c and x, and the convolution itself. It needs
 // b*x of the last two tokens, but keeps more of them, so that the model can go back a little.
-static inline int kept_at(int position, int width) { return (position & (KEPT_INPUTS - 1))*width; }
+static inline int kept_at(int position, int width) { return kept_row(position)*width; }
 
 template <typename M, int nr, int lanes>
 kernel void convolve(constant Convolve &args [[buffer(0)]], device const char *w [[buffer(1)]],

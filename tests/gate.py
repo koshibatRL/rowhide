@@ -53,6 +53,7 @@ TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
+BLOCK = 256  # tokens, see src/shared.h
 
 
 @dataclass(frozen=True)
@@ -347,6 +348,62 @@ MUTANTS = [
         "if (rows > 0 || inside_->doubtful) continue;",
         "model.cpp",
         "server broken_token",
+    ),
+    Mutant(
+        "only one input at the end of a block",
+        "const int rows = each.inputs ? 2 : BLOCK;",
+        "const int rows = each.inputs ? 1 : BLOCK;",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "blocks without their inputs",
+        "end - 2 < n - last; end += BLOCK",
+        "end - 2 < 0; end += BLOCK",
+        "batch.cpp",
+        "again",
+    ),
+    Mutant(
+        "back to inputs that are gone",
+        "needed < in.inputs_from && !stays(needed)",
+        "needed < 0 && !stays(needed)",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "a block without those before",
+        "CC_SHA256_Update(&sum, last.data(), static_cast<CC_LONG>(last.size()));",
+        "",
+        "shelf.cpp",
+        "build/test_shelf",
+    ),
+    Mutant(
+        "damage on the SSD",
+        "head->sum == sum &&",
+        "head->sum + 1 != sum &&",
+        "shelf.cpp",
+        "build/test_shelf",
+    ),
+    Mutant(
+        "damaged numbers stay in the memory",
+        "for (const std::span<char> piece : pieces) std::memset(piece.data(), 0, piece.size());",
+        "",
+        "shelf.cpp",
+        "build/test_shelf",
+    ),
+    Mutant(
+        "the newest goes first",
+        "return a.second.used < b.second.used;",
+        "return a.second.used > b.second.used;",
+        "shelf.cpp",
+        "build/test_shelf",
+    ),
+    Mutant(
+        "a longer text than it was",
+        "read_ = from;",
+        "read_ = from + BLOCK;",
+        "talk.cpp",
+        "server shelf",
     ),
     Mutant(
         "a mark with other inputs",
@@ -736,6 +793,29 @@ def check_back(version: Version, case: Case, folder: Path) -> bool:
     return good
 
 
+def check_shelf(version: Version, case: Case, folder: Path) -> bool:
+    """Puts texts on the SSD and goes on with them in a new process."""
+    tokens = folder / "tokens"
+    write_lines(tokens, list(case.texts.values()))
+    good = True
+    blocks = [(len(text) - 1) // BLOCK for text in case.texts.values()]
+    for how in ([], ["--single"]):
+        with tempfile.TemporaryDirectory(dir=folder) as place:
+            first, second = (
+                engine(version, *how, "--share", str(share), "shelf", case.model, tokens, place)
+                for share in (1, SHARE)
+            )
+            size = sum(file.stat().st_size for file in Path(place).iterdir())
+        found = [[int(word) for word in line.split()] for line in second.splitlines()]
+        new = [[int(word) for word in line.split()] for line in first.splitlines()]
+        good &= [line[0] for line in new] == [0] * len(blocks)
+        good &= [line[0] for line in found] == blocks
+        good &= [line[1:] for line in new] == [line[1:] for line in found]
+    print(f"    goes on with {sum(blocks)} blocks from the SSD, {size / 1e6:.0f} MB:", end=" ")
+    print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
+    return good
+
+
 def random_bits(c: tuple[int, int, int, int], key: tuple[int, int]) -> tuple[int, int, int, int]:
     """Philox 4x32 with 10 rounds, see also tests/test_sampling.cpp"""
     low = 0xFFFFFFFF
@@ -791,6 +871,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check_parts(Version(), case, folder)
             and check_writing(Version(), case, folder)
             and check_back(Version(), case, folder)
+            and check_shelf(Version(), case, folder)
             and check_drawing(Version(), case, folder)
         )
     except EngineError as error:
@@ -818,7 +899,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = check(version, case, folder, False, single=False)
                 good = good and check_parts(version, case, folder)
             elif mutant.test == "again":
-                good = check_back(version, case, folder) and check_drawing(version, case, folder)
+                good = check_back(version, case, folder) and check_shelf(version, case, folder)
+                good = good and check_drawing(version, case, folder)
             else:
                 good = check_writing(version, case, folder)
         except EngineError as error:

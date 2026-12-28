@@ -178,11 +178,18 @@ void Batch::convolution(int layer, Place g) {
   step.set_numbers(std::array{width, in.length + first});
   step.groups_x = groups(width, kSimd), step.groups_y = static_cast<uint32_t>(n);
   push(step, true);
-  Step keep = make("keep_inputs", {}, {q, state});
-  const int last = std::min(n, KEPT_INPUTS);
-  keep.set_numbers(std::array{width, in.length + first + n - last, n - last, 0});  // as int3 in Metal
-  keep.groups_x = groups(width, kSimd), keep.groups_y = static_cast<uint32_t>(last);
-  push(keep, true);
+  const int start = in.length + first, last = std::min(n, KEPT_INPUTS);
+  const auto keep = [&](int from, int to, bool waits) {
+    if (from >= to) return;
+    Step some = make("keep_inputs", {}, {q, state});
+    some.set_numbers(std::array{width, start + from, from, 0});  // as int3 in Metal
+    some.groups_x = groups(width, kSimd), some.groups_y = static_cast<uint32_t>(to - from);
+    push(some, waits);
+  };
+  keep(n - last, n, true);
+  for (int end = BLOCK - start % BLOCK; end - 2 < n - last; end += BLOCK) {
+    keep(std::max(0, end - 2), std::min(end, n - last), false);
+  }
   product(in.file.tensor(name + "out_proj.weight"), out, delta, false);
   add(sum, delta);
 }
@@ -232,10 +239,10 @@ void Batch::note(int layer) {
       put(room.data + ids.offset + static_cast<size_t>(t) * MOST_CHOSEN * sizeof(int),
           static_cast<size_t>(s.used) * sizeof(int));
     }
-    for (int i = 0; kept.rows == 0 && i < kept.count; i++) {
+    for (int i = 0; !kept.inputs && i < kept.count; i++) {
       put(in.work.data + kept.places[i].offset + static_cast<size_t>(in.length + t) * kept.bytes, kept.bytes);
     }
-    if (kept.rows > 0) {
+    if (kept.inputs) {
       const size_t width = static_cast<size_t>(s.width);
       put(reinterpret_cast<const char *>(&inputs[static_cast<size_t>(t) * width]), width * sizeof(float));
     }
@@ -461,7 +468,7 @@ void Batch::all_layers() {
                   in.scores), true);
   submit();
   in.length += n, in.scored = true;
-  in.reached = std::max(in.reached, in.length);
+  in.inputs_from = std::max(in.inputs_from, in.length - KEPT_INPUTS);
 }
 
 }  // namespace rowhide

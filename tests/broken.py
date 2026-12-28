@@ -492,15 +492,16 @@ class Answer:
 
 
 def ask(command: list[str | Path]) -> Answer:
-    """Runs the engine. If it takes too long, it may have waited for another program's model."""
-    for _ in range(2):
+    """Runs the engine. The time that it waits for another program's model does not count."""
+    while True:
         try:
             done = subprocess.run(command, capture_output=True, text=True, timeout=SECONDS)
             return Answer(done.returncode, done.stdout, done.stderr)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as late:
+            if b"waiting until another program" not in (late.stderr or b""):
+                return Answer(None, "", "")
             with LOCK.open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)  # until the others have finished
-    return Answer(None, "", "")
 
 
 def run(way: Way, folder: Path) -> Answer:

@@ -53,7 +53,7 @@ class Client {
   }
   ~Client() {
     // If we closed while something is unread, the other side might lose our answer.
-    shutdown(file_, SHUT_WR);
+    end();
     const timeval moment{1, 0};
     setsockopt(file_, SOL_SOCKET, SO_RCVTIMEO, &moment, sizeof(moment));
     char unread[16 << 10];
@@ -83,6 +83,8 @@ class Client {
          "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
          std::to_string(body.size()) + "\r\n\r\n" + body);
   }
+
+  void end() { shutdown(file_, SHUT_WR); }  // nothing more comes from us
 
   // Whether somebody still waits for the answer
   bool waits() {
@@ -334,7 +336,7 @@ class Pieces {
 class Server {
  public:
   Server(Model &model, const Tokenizer &tokenizer, const Serving &serving)
-      : model_(model), tokenizer_(tokenizer), serving_(serving), talk_(model, tokenizer),
+      : model_(model), tokenizer_(tokenizer), serving_(serving), talk_(model, tokenizer, serving.shelf),
         started_(std::time(nullptr)) {}
 
   void handle(Client &client) {
@@ -431,11 +433,13 @@ class Server {
       client.reply(200, head + "\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", "
                                 "\"content\": " + quoted(all) + "}, \"finish_reason\": " + why + "}], " +
                             usage + "}");
-      return;
+    } else {
+      client.send(part("", why));
+      if (wish.usage) client.send("data: " + head + ".chunk\", \"choices\": [], " + usage + "}\n\n");
+      client.send("data: [DONE]\n\n");
     }
-    client.send(part("", why));
-    if (wish.usage) client.send("data: " + head + ".chunk\", \"choices\": [], " + usage + "}\n\n");
-    client.send("data: [DONE]\n\n");
+    client.end();
+    talk_.keep();
   }
 
   Model &model_;

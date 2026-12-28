@@ -14,7 +14,17 @@
 #define MOST_EXPERTS 256
 #define UNIT 32  // bytes; places of experts are multiples of it
 #define KEPT_INPUTS 32  // a convolution keeps those of the last tokens; a power of 2
+#define BLOCK 256       // tokens; what a text leaves in the cache can go to the SSD in such parts
 #define NEVER -1e30f  // a score that is as good as none; fast math does not know infinity
+
+// Where a convolution keeps its input of a token. The last ones take turns, but the last two of each
+// block stay, so that a text can go on from the end of any block. The two before the first token
+// have a place as well, which always holds zeros.
+static inline bool stays(int position) { return (position & (BLOCK - 1)) >= BLOCK - 2; }
+static inline int kept_row(int position) {
+  return stays(position) ? KEPT_INPUTS + 2*(position/BLOCK + (position < 0 ? 0 : 1)) + (position & 1)
+                         : position & (KEPT_INPUTS - 1);
+}
 
 // An expert that takes part in this step: where its three matrices are, in units, and its weight.
 struct Chosen {

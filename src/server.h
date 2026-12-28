@@ -5,6 +5,7 @@
 #include <string>
 
 #include "model.h"
+#include "shelf.h"
 #include "tokenizer.h"
 
 namespace rowhide {
@@ -13,6 +14,7 @@ struct Serving {
   int port = 8080;
   std::string name;   // of the model
   Sampling sampling;  // unless a request has its own
+  Shelf *shelf = nullptr;  // for texts, if they are to stay after the program has ended
 };
 
 // Only programs on this computer can connect. Returns never; throws std::runtime_error if the port

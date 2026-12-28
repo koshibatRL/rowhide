@@ -15,6 +15,7 @@
 namespace rowhide {
 
 constexpr int kSimd = 32;  // threads in a simdgroup
+constexpr size_t kPage = 16384;  // the SSD can write into the memory itself from such places
 
 // What the settings of a file say about its model.
 struct Shape {
@@ -41,11 +42,10 @@ struct Meeting {
 struct Kept {
   Place places[2];
   int count;
-  int rows;      // 0: there is one for every token of the text; else only for so many of the last
+  bool inputs;   // of a convolution: only the rows of kept_row(). Else one for every token
   size_t bytes;  // of a row
 
-  // The place of a position; the two before the text count, too.
-  size_t row(int at) const { return static_cast<size_t>(rows > 0 ? (at + rows) % rows : at) * bytes; }
+  size_t row(int at) const { return static_cast<size_t>(inputs ? kept_row(at) : at) * bytes; }
 };
 
 struct Batch;
@@ -73,7 +73,7 @@ struct Model::Inside {
   std::vector<Place> tables;  // where all experts are, for the same layers
   std::unique_ptr<Batch> batch;  // once the model has to read many tokens
   int length = 0;
-  int reached = 0;  // the largest length of this text, also if tokens were dropped later
+  int inputs_from = 0;  // all rows of kept_row() are there for the tokens from here on
   bool scored = false;  // whether the scores belong to the last token
   bool doubtful = false;  // since the last finish(), something may have become no number
   uint64_t last = 0;
@@ -105,7 +105,8 @@ struct Model::Inside {
     return weights.at(found);
   }
 
-  Place piece(size_t bytes) {
+  Place piece(size_t bytes, size_t starts_at = 256) {
+    used = (used + starts_at - 1) / starts_at * starts_at;
     const Place place{work.id, used};
     used += (bytes + 255) / 256 * 256;
     if (used > work.bytes) throw std::runtime_error("the work memory is too small");
