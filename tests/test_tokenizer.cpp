@@ -1,0 +1,189 @@
+// Compares the tokenizer with tokens that llama.cpp b13728 gave for the same texts.
+// Usage: test_tokenizer [LFM2.5-8B-A1B MiniCPM5-15B-A2.5B], both as GGUF files.
+#include <unistd.h>
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "tokenizer.h"
+
+using namespace std::string_view_literals;
+
+namespace {
+
+struct Example {
+  std::string_view text;
+  bool start, special;
+  std::vector<int> lfm, minicpm;  // the tokens of the two models
+};
+
+const Example kExamples[] = {
+  {""sv, true, true,
+   {124894},
+   {0}},
+  {" "sv, false, false,
+   {229},
+   {242}},
+  {"Hello, world!"sv, true, false,
+   {124894, 35808, 20, 1530, 9},
+   {0, 36417, 33, 1782, 22}},
+  {"  two,\t\ttabs \r\n\r\n   and lines \n\n"sv, false, false,
+   {229, 1046, 20, 206, 14652, 7453, 95598, 266, 309, 5190, 64019},
+   {242, 947, 33, 219, 87481, 6951, 242, 223, 220, 223, 220, 282, 316, 4240, 1974, 220}},
+  {"                 x"sv, false, false,
+   {63893, 2552},
+   {960, 769}},
+  {"in 2026  12345 or   7"sv, false, false,
+   {268, 229, 1217, 30, 229, 229, 9792, 2136, 432, 266, 229, 31},
+   {281, 242, 1734, 43, 282, 5645, 1266, 448, 394, 44}},
+  {"I'll say it's HERE'S what we'Ve done, isn'T it?"sv, false, false,
+   {49, 5515, 2491, 435, 589, 55528, 23905, 1119, 522, 15, 28058, 3506, 20, 6903, 32139, 435, 39},
+   {62, 2305, 1831, 411, 468, 51734, 8012, 976, 428, 128868, 3058, 33, 7008, 10528, 411, 52}},
+  {"メモリの帯域幅がボトルネックになる。"sv, true, true,
+   {124894, 4082, 8083, 1915, 583, 27950, 11050, 18057, 887, 10325, 36798, 7299, 4709, 14044, 646},
+   {0, 11613, 23140, 6696, 1411, 74249, 5658, 12115, 2395, 27231, 5196, 6551, 22712, 15413,
+    32436, 396}},
+  {"吾輩は猫である。　名前はまだ無い。"sv, false, false,
+   {1102, 131, 71921, 924, 40745, 12530, 646, 10794, 47329, 924, 25541, 52086, 646},
+   {28947, 23212, 124, 2506, 17947, 34777, 396, 47157, 86045, 2506, 51313, 105969, 396}},
+  {"for (int i = 0; i < n; i++) {\n    sum += a[i] * b[i];\n}\n"sv, false, false,
+   {2231, 342, 661, 723, 550, 229, 24, 35, 723, 927, 316, 35, 723, 21099, 827, 360, 9632, 12388,
+    267, 10146, 69, 767, 293, 10146, 5225, 604},
+   {1466, 343, 670, 734, 483, 242, 37, 48, 734, 527, 331, 48, 734, 9160, 2104, 394, 2601, 15735,
+    280, 6337, 82, 1101, 302, 6337, 14712, 1534}},
+  {"def f(x):\n\treturn x ** 2  # square\n"sv, false, false,
+   {3162, 291, 6279, 4673, 4624, 2552, 7575, 229, 26, 229, 2178, 8553, 207},
+   {3375, 301, 4184, 5826, 16583, 769, 6664, 242, 39, 242, 2410, 6637, 220}},
+  {"<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"sv, true, true,
+   {124894, 124899, 5922, 207, 41619, 124900, 207, 124899, 63514, 207, 124901, 207},
+   {0, 130072, 8448, 220, 19301, 130073, 220, 130072, 130071, 220, 8, 220}},
+  {"<|im_start|>user\nHi<|im_end|>\n"sv, true, false,
+   {124894, 36, 100, 333, 35670, 117671, 5922, 207, 41619, 36, 100, 333, 36008, 100, 703},
+   {0, 49, 113, 341, 32549, 113, 51, 8448, 220, 19301, 49, 113, 341, 24843, 113, 546}},
+  {"<think>a</think> b"sv, false, false,
+   {124901, 73, 124902, 293},
+   {8, 86, 9, 302}},
+  {"/think </s>"sv, false, false,
+   {23, 36442, 2442, 91, 38},
+   {130080, 2039, 104, 51}},
+  {"<|im_end|><|im_end <|im_end|>"sv, false, true,
+   {124900, 36, 100, 333, 36008, 229, 124900},
+   {130073, 49, 113, 341, 24843, 242, 130073}},
+  {"café naïve 😀 👩‍💻"sv, false, false,
+   {75, 1804, 359, 1615, 6337, 623, 53841, 231, 23304, 248, 111, 89615, 72885, 128},
+   {88, 51755, 125640, 78566, 244, 83199, 124, 378, 257, 76988, 141}},
+  {"\xff\xfe ok \xc0\xaf \xe3\x81"sv, false, false,
+   {54464, 6067, 41795, 8748, 41795, 8748},
+   {36180, 24038, 242, 36180, 242, 36180}},
+  {"a\0b"sv, false, false,
+   {73, 197, 74},
+   {86, 210, 87}},
+  {"１２３٤٥ Ⅷ½"sv, false, false,
+   {18898, 23676, 33488, 101978, 101968, 229, 46236, 109, 14583},
+   {76511, 96553, 325, 263, 171, 119, 171, 120, 242, 28197, 122, 19320}},
+  {"https://example.com/a?b=c&d=1%20"sv, false, false,
+   {6351, 1928, 11230, 1949, 32298, 39, 74, 93356, 67275, 37, 25, 13, 397},
+   {5490, 2280, 25237, 2563, 13179, 115807, 10584, 27, 89, 50, 38, 26, 491}},
+};
+
+struct Model {
+  std::string path;
+  int size;
+  int start;              // the token that starts a text
+  std::vector<int> ends;  // the tokens that end an answer
+  std::vector<int> Example::*right;
+};
+
+// The message with which the tokenizer refuses a file with such settings.
+std::string refusal(const std::string &model, const std::string &split) {
+  std::string bytes = "GGUF";
+  const auto put = [&](auto value) {
+    bytes.append(reinterpret_cast<const char *>(&value), sizeof(value));
+  };
+  const auto put_text = [&](const std::string &text) { put(uint64_t{text.size()}), bytes += text; };
+  put(uint32_t{3}), put(uint64_t{0}), put(uint64_t{2});
+  put_text("tokenizer.ggml.model"), put(uint32_t{8}), put_text(model);
+  put_text("tokenizer.ggml.pre"), put(uint32_t{8}), put_text(split);
+  bytes.append(32, '\0');
+  char path[] = "/tmp/test_tokenizer.XXXXXX";
+  close(mkstemp(path));
+  std::ofstream(path, std::ios::binary) << bytes;
+  std::string message;
+  try {
+    const engine::Gguf file(path);
+    const engine::Tokenizer tokenizer(file);
+  } catch (const std::runtime_error &error) {
+    message = error.what();
+  }
+  std::remove(path);
+  return message;
+}
+
+bool check(const Model &model) {
+  const engine::Tokenizer tokenizer{engine::Gguf(model.path)};  // must not need the file any more
+  const auto join = [&](const std::vector<int> &tokens) {
+    std::string text;
+    for (const int token : tokens) text += tokenizer.decode(token);
+    return text;
+  };
+  bool same = true;
+  std::string all;
+  for (const Example &one : kExamples) {
+    const auto found = tokenizer.encode(one.text, one.start, one.special);
+    if (found != one.*model.right) {
+      same = false;
+      std::printf("%s: other tokens for: %s\n", model.path.c_str(), std::string(one.text).c_str());
+    }
+    if (!one.text.starts_with('\xff')) all += one.text;  // bad bytes do not come back
+  }
+  // Long texts come back as they were. This would take hours if the time grew with the square.
+  while (all.size() < 1000000) all += all;
+  assert(join(tokenizer.encode(all, false, true)) == all);
+  const std::string letters(1000000, 'a');
+  assert(join(tokenizer.encode(letters, false, true)) == letters);
+
+  assert(tokenizer.size() == model.size);
+  assert(tokenizer.encode("", true, false) == std::vector<int>{model.start});
+  assert(tokenizer.encode("", false, false).empty());
+  std::vector<int> ends;
+  for (int token = 0; token < tokenizer.size(); token++) {
+    if (tokenizer.ends(token)) ends.push_back(token);
+  }
+  assert(ends == model.ends);
+  return same;
+}
+
+}  // namespace
+
+int main(int count, char **arguments) {
+  const std::string models = "../build/models/";  // from the folder engine/
+  const Model known[] = {
+    {count == 3 ? arguments[1] : models + "LFM2.5-8B-A1B/LFM2.5-8B-A1B-Q4_K_M.gguf",
+     128000, 124894, {124895, 124900}, &Example::lfm},
+    {count == 3 ? arguments[2] : models + "MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+     130560, 0, {1, 130073}, &Example::minicpm},
+  };
+  assert(refusal("llama", "lfm2").find("tokenizer.ggml.model llama") != std::string::npos);
+  assert(refusal("gpt2", "qwen2").find("tokenizer.ggml.pre qwen2") != std::string::npos);
+  size_t checked = 0;
+  bool same = true;
+  for (const Model &model : known) {
+    if (count != 3 && access(model.path.c_str(), R_OK) != 0) continue;
+    same = check(model) && same;
+    checked++;
+  }
+  if (checked == 0) {
+    std::puts("tokenizer: skipped, no models");
+    return 0;
+  }
+  if (!same) return 1;
+  std::printf("tokenizer: ok, %zu examples for %zu of 2 models\n", std::size(kExamples), checked);
+}

@@ -1,0 +1,86 @@
+// The GPU: memory that it shares with the CPU, kernels, and lists of steps to run.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace engine {
+
+class Gpu;
+
+// Memory for both processors, filled with zeros.
+struct Memory {
+  char *data = nullptr;
+  size_t bytes = 0;
+  int id = -1;
+};
+
+struct Place {
+  int memory = -1;
+  size_t offset = 0;
+};
+
+struct Kernel {
+  int id = -1;
+  int most_threads = 0;  // in a threadgroup
+};
+
+struct Constant {
+  int number;
+  std::variant<bool, int16_t, int32_t> value;
+};
+
+// A kernel together with everything it needs. Buffer 0 holds the numbers, then follow the places.
+struct Step {
+  static constexpr size_t kMostNumbers = 48, kMostPlaces = 8;
+
+  Kernel kernel;
+  bool waits = true;  // for all steps before this one
+  uint32_t groups_x = 1, groups_y = 1, threads = 32;
+  uint32_t group_memory = 0;  // bytes for each threadgroup
+  uint32_t numbers_bytes = 0, n_places = 0;
+  char numbers[kMostNumbers] = {};
+  Place places[kMostPlaces];
+
+  template <typename T>
+  void set_numbers(const T &value) {
+    static_assert(sizeof(T) <= kMostNumbers);
+    numbers_bytes = sizeof(T);
+    std::memcpy(numbers, &value, sizeof(T));
+  }
+};
+
+class Gpu {
+ public:
+  Gpu();  // compiles the kernels; throws std::runtime_error
+  ~Gpu();
+  Gpu(const Gpu &) = delete;
+  Gpu &operator=(const Gpu &) = delete;
+
+  Memory allocate(size_t bytes);
+
+  // A set of kernels from other source code than that of the program, for comparisons. Returns a
+  // number for kernel(); 0 are the kernels of the program.
+  int add_library(const std::string &source);
+  Kernel kernel(const std::string &name, const std::vector<Constant> &constants, int library = 0);
+
+  // Lets the GPU run the steps after all that it got before. Returns a number for wait.
+  uint64_t submit(std::span<const Step> steps);
+
+  // Until the GPU has finished. The CPU core stays awake, because the GPU is faster meanwhile.
+  void wait(uint64_t number);
+
+  double seconds(uint64_t number) const;  // that the GPU took; only of the last few
+
+ private:
+  struct Inside;
+  std::unique_ptr<Inside> inside_;
+};
+
+}  // namespace engine

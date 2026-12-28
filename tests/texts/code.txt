@@ -1,0 +1,14 @@
+def longest_words(text: str, count: int = 3) -> list[str]:
+    """The longest words of a text, each of them once, the longest first."""
+    words = {word.strip(".,;:!?()").lower() for word in text.split()}
+    return sorted(words, key=lambda word: (-len(word), word))[:count]
+
+
+def test_longest_words() -> None:
+    assert longest_words("") == []
+    assert longest_words("A cat, a Cat and an elephant!", 2) == ["elephant", "and"]
+    assert longest_words("one two three four", 1) == ["three"]
+
+
+def mean(numbers: list[float]) -> float:
+    """The mean, or 0 for an empty list."""

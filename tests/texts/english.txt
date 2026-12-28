@@ -1,0 +1,1 @@
+Memory stores each bit in a cell, and the cells lie in rows. Before a chip can read one of them, it has to open the whole row, which takes longer than the reading itself. So programs

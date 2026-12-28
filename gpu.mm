@@ -1,0 +1,196 @@
+#include "gpu.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <stdexcept>
+
+extern const char kKernels[];
+
+namespace engine {
+namespace {
+
+[[noreturn]] void fail(const std::string &what, NSError *error) {
+  throw std::runtime_error(what + (error ? std::string(": ") + error.description.UTF8String : ""));
+}
+
+constexpr size_t kKept = 64;  // command buffers whose times can still be asked for
+
+}  // namespace
+
+struct Gpu::Inside {
+  id<MTLDevice> device;
+  id<MTLCommandQueue> queue;
+  std::vector<id<MTLLibrary>> libraries;
+  // Metal does not watch our memory, so it may start a command buffer before the last one has
+  // finished. The fence stops it.
+  id<MTLFence> fence;
+  id<MTLResidencySet> resident;
+  std::vector<id<MTLBuffer>> memories;
+  std::vector<id<MTLComputePipelineState>> kernels;
+  std::map<std::string, Kernel> known;
+  std::deque<id<MTLCommandBuffer>> sent;
+  uint64_t count = 0;
+
+  // Null for those that are forgotten; the GPU has finished these.
+  id<MTLCommandBuffer> find(uint64_t number) const {
+    if (number == 0 || number > count) throw std::runtime_error("the GPU never got this number");
+    if (count - number >= sent.size()) return nil;
+    return sent[sent.size() - 1 - (count - number)];
+  }
+};
+
+Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
+  Inside &in = *inside_;
+  @autoreleasepool {
+    in.device = MTLCreateSystemDefaultDevice();
+    if (in.device == nil) throw std::runtime_error("no GPU");
+    in.queue = [in.device newCommandQueue];
+    in.fence = [in.device newFence];
+    std::string source = kKernels;
+    if (const char *path = std::getenv("ENGINE_KERNELS")) {  // for tests that break something
+      std::ifstream file(path);
+      source.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    add_library(source);
+    NSError *error = nil;
+    in.resident = [in.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
+                                                     error:&error];
+    if (in.resident == nil) fail("no residency set", error);
+    [in.queue addResidencySet:in.resident];
+  }
+}
+
+Gpu::~Gpu() {
+  if (inside_->count > 0) [inside_->sent.back() waitUntilCompleted];
+}
+
+int Gpu::add_library(const std::string &source) {
+  Inside &in = *inside_;
+  @autoreleasepool {
+    NSError *error = nil;
+    id<MTLLibrary> library = [in.device newLibraryWithSource:@(source.c_str())
+                                                     options:[MTLCompileOptions new]
+                                                       error:&error];
+    if (library == nil) fail("cannot compile the kernels", error);
+    in.libraries.push_back(library);
+    return static_cast<int>(in.libraries.size()) - 1;
+  }
+}
+
+Memory Gpu::allocate(size_t bytes) {
+  Inside &in = *inside_;
+  @autoreleasepool {
+    // we order the steps ourselves
+    const MTLResourceOptions how =
+        MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
+    if (buffer == nil) throw std::runtime_error("no memory for " + std::to_string(bytes) + " bytes");
+    [in.resident addAllocation:buffer];
+    [in.resident commit];
+    [in.resident requestResidency];
+    in.memories.push_back(buffer);
+    return {static_cast<char *>(buffer.contents), bytes, static_cast<int>(in.memories.size()) - 1};
+  }
+}
+
+Kernel Gpu::kernel(const std::string &name, const std::vector<Constant> &constants, int library) {
+  Inside &in = *inside_;
+  std::string key = std::to_string(library) + ' ' + name;
+  @autoreleasepool {
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    for (const Constant &constant : constants) {
+      const auto number = static_cast<NSUInteger>(constant.number);
+      key += ' ' + std::to_string(constant.number) + '=';
+      std::visit(
+          [&](auto value) {
+            using T = decltype(value);
+            const MTLDataType type = std::is_same_v<T, bool>      ? MTLDataTypeBool
+                                     : std::is_same_v<T, int16_t> ? MTLDataTypeShort
+                                                                  : MTLDataTypeInt;
+            [values setConstantValue:&value type:type atIndex:number];
+            key += std::to_string(value);
+          },
+          constant.value);
+    }
+    if (const auto found = in.known.find(key); found != in.known.end()) return found->second;
+    NSError *error = nil;
+    id<MTLFunction> function = [in.libraries.at(static_cast<size_t>(library))
+        newFunctionWithName:@(name.c_str())
+             constantValues:values
+                      error:&error];
+    if (function == nil) fail("no kernel " + name, error);
+    id<MTLComputePipelineState> made = [in.device newComputePipelineStateWithFunction:function
+                                                                                error:&error];
+    if (made == nil) fail("cannot make the kernel " + name, error);
+    in.kernels.push_back(made);
+    return in.known[key] = {static_cast<int>(in.kernels.size()) - 1,
+                            static_cast<int>(made.maxTotalThreadsPerThreadgroup)};
+  }
+}
+
+uint64_t Gpu::submit(std::span<const Step> steps) {
+  Inside &in = *inside_;
+  @autoreleasepool {
+    id<MTLCommandBuffer> commands = [in.queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> encoder =
+        [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [encoder waitForFence:in.fence];
+    int kernel = -1;
+    for (const Step &step : steps) {
+      // the GPU does nothing at all, and says nothing, if a threadgroup has too many threads
+      if (static_cast<int>(step.threads) > step.kernel.most_threads) {
+        [encoder endEncoding];
+        throw std::runtime_error("too many threads in a threadgroup");
+      }
+      if (step.waits) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      if (step.kernel.id != kernel) {
+        kernel = step.kernel.id;
+        [encoder setComputePipelineState:in.kernels[static_cast<size_t>(kernel)]];
+      }
+      [encoder setBytes:step.numbers length:step.numbers_bytes atIndex:0];
+      for (uint32_t i = 0; i < step.n_places; i++) {
+        const Place &place = step.places[i];
+        [encoder setBuffer:in.memories[static_cast<size_t>(place.memory)]
+                    offset:place.offset
+                   atIndex:i + 1];
+      }
+      if (step.group_memory > 0) {
+        [encoder setThreadgroupMemoryLength:(step.group_memory + 15) / 16 * 16 atIndex:0];
+      }
+      [encoder dispatchThreadgroups:MTLSizeMake(step.groups_x, step.groups_y, 1)
+              threadsPerThreadgroup:MTLSizeMake(step.threads, 1, 1)];
+    }
+    [encoder updateFence:in.fence];
+    [encoder endEncoding];
+    [commands commit];
+    in.sent.push_back(commands);
+    if (in.sent.size() > kKept) {
+      [in.sent.front() waitUntilCompleted];
+      in.sent.pop_front();
+    }
+  }
+  return ++in.count;
+}
+
+void Gpu::wait(uint64_t number) {
+  id<MTLCommandBuffer> commands = inside_->find(number);
+  if (commands == nil) return;
+  while (commands.status < MTLCommandBufferStatusCompleted) {
+    __asm__ volatile("wfe");  // rest until the next event, about a microsecond
+  }
+  if (commands.status == MTLCommandBufferStatusError) fail("the GPU failed", commands.error);
+}
+
+double Gpu::seconds(uint64_t number) const {
+  id<MTLCommandBuffer> commands = inside_->find(number);
+  if (commands == nil) throw std::runtime_error("the time of this token is forgotten");
+  return commands.GPUEndTime - commands.GPUStartTime;
+}
+
+}  // namespace engine
