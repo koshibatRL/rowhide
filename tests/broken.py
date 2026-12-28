@@ -1,0 +1,549 @@
+"""Does the engine refuse a broken model, instead of crashing or answering something wrong?
+
+    make build/engine && python3 tests/broken.py
+
+Makes two tiny models with random weights, one of each kind that the engine knows, and makes sure
+that it runs them. Then it breaks them, in one place at a time. The engine passes if it refuses
+each of these with a reason, in time. A GPU that fails is no refusal, and "vector" is no reason.
+
+These changes are missing on purpose, because the model is as good as before:
+  - a context_length that is too large or odd: it is only a promise, no matrix depends on it, and
+    the engine calculates the angles for any position
+  - a matrix that really is in Q6_K instead of Q4_K, or the other way round: the engine knows both.
+    So here the file only claims the other format
+  - an LFM2.5 with an output.weight of its own: without one, it uses the embeddings again
+  - an empty table of words, when the engine only writes: it takes and prints numbers of tokens.
+    So here it has to turn a text into tokens
+  - square matrices with width and rows swapped
+"""
+
+import fcntl
+import json
+import math
+import random
+import signal
+import string
+import struct
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from pathlib import Path
+
+ENGINE = Path(__file__).resolve().parent.parent / "build" / "engine"
+LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
+SECONDS = 20
+AT_ONCE = 2  # engines; each compiles its kernels, and many at once bring the computer to its knees
+WRITTEN = 5  # tokens
+SHARE = 0.5  # of the experts in memory, when the SSD brings the others
+
+WIDTH, HEADS, HIDDEN, WORDS = 256, 4, 512, 1024
+F32, F16, Q4_K, Q6_K = 0, 1, 12, 14  # the numbers of the formats in a file
+IN_BLOCK = {F32: 1, F16: 1, Q4_K: 256, Q6_K: 256}
+ALIGN = 32
+
+type Value = bool | int | float | str | list[int] | list[str]
+
+
+@dataclass(frozen=True)
+class Matrix:
+    name: str
+    shape: tuple[int, ...]  # numbers in a row, rows, copies
+    format: int
+    mean: float = 0
+    spread: float = 1
+    claimed: int | None = None  # the format that the file names, if it is not the true one
+    start: int | None = None  # the same for the place of the numbers
+
+
+@dataclass(frozen=True)
+class Model:
+    kind: str
+    settings: Mapping[str, Value]
+    matrices: tuple[Matrix, ...]
+
+    def find(self, name: str) -> Matrix:
+        [found] = [matrix for matrix in self.matrices if matrix.name == name]
+        return found
+
+    def setting(self, name: str, value: Value) -> "Model":
+        """With another value for a setting that is there."""
+        key = name if name in self.settings else f"{self.kind}.{name}"
+        assert key in self.settings and self.settings[key] != value
+        return replace(self, settings={**self.settings, key: value})
+
+    def matrix(self, old: str, **changes: object) -> "Model":
+        """With other facts about one matrix."""
+        new = replace(self.find(old), **changes)  # type: ignore[arg-type]
+        assert new != self.find(old)
+        return replace(self, matrices=tuple(new if m.name == old else m for m in self.matrices))
+
+    def without(self, name: str) -> "Model":
+        gone = self.find(name)
+        return replace(self, matrices=tuple(m for m in self.matrices if m is not gone))
+
+    def plus(self, matrix: Matrix) -> "Model":
+        return replace(self, matrices=(*self.matrices, matrix))
+
+
+@lru_cache(maxsize=128)
+def numbers(name: str, shape: tuple[int, ...], how: int, mean: float, spread: float) -> bytes:
+    """Random numbers, always the same for the same matrix."""
+    rng = random.Random(f"{name} {shape}")
+    count = math.prod(shape)
+    if how in (F32, F16):
+        letter = "f" if how == F32 else "e"
+        return struct.pack(f"<{count}{letter}", *(rng.gauss(mean, spread) for _ in range(count)))
+    size = 1 / math.sqrt(max(shape[0], 1))
+    blocks = []
+    for _ in range(count // 256):
+        step = size * rng.uniform(0.7, 1.3)
+        if how == Q4_K:
+            scales = struct.pack("<ee", step / 166, step / 166 * 7.5)
+            blocks.append(scales + rng.randbytes(12 + 128))
+        else:
+            blocks.append(rng.randbytes(128 + 64 + 16) + struct.pack("<e", step / 1350))
+    return b"".join(blocks)
+
+
+def text(value: str) -> bytes:
+    return struct.pack("<Q", len(value.encode())) + value.encode()
+
+
+def encoded(value: Value) -> bytes:
+    """The kind of a setting and its value."""
+    if isinstance(value, bool):
+        return struct.pack("<I?", 7, value)
+    if isinstance(value, int):
+        return struct.pack("<Ii", 5, value) if value < 0 else struct.pack("<II", 4, value)
+    if isinstance(value, float):
+        return struct.pack("<If", 6, value)
+    if isinstance(value, str):
+        return struct.pack("<I", 8) + text(value)
+    if value and isinstance(value[0], int):
+        return struct.pack(f"<IIQ{len(value)}i", 9, 5, len(value), *value)
+    return struct.pack("<IIQ", 9, 8, len(value)) + b"".join(text(str(each)) for each in value)
+
+
+def padded(data: bytes) -> bytes:
+    return data + bytes(-len(data) % ALIGN)
+
+
+def gguf(model: Model) -> bytes:
+    head = [b"GGUF", struct.pack("<IQQ", 3, len(model.matrices), len(model.settings))]
+    head += [text(key) + encoded(value) for key, value in model.settings.items()]
+    data = []
+    at = 0
+    for m in model.matrices:
+        head.append(text(m.name) + struct.pack(f"<I{len(m.shape)}Q", len(m.shape), *m.shape))
+        start = at if m.start is None else m.start
+        head.append(struct.pack("<IQ", m.format if m.claimed is None else m.claimed, start))
+        data.append(padded(numbers(m.name, m.shape, m.format, m.mean, m.spread)))
+        at += len(data[-1])
+    return padded(b"".join(head)) + b"".join(data)
+
+
+def tiny(kind: str) -> Model:
+    """A small model of one of the two kinds, with all the parts of a real one."""
+    lfm = kind == "lfm2moe"
+    layers, experts, used, head = (4, 8, 4, 64) if lfm else (3, 24, 16, 128)
+    heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
+    settings: dict[str, Value] = {
+        "block_count": layers,
+        "context_length": 8192,
+        "embedding_length": WIDTH,
+        "feed_forward_length": HIDDEN,
+        "expert_feed_forward_length": HIDDEN,
+        "attention.head_count": HEADS,
+        "attention.head_count_kv": heads_kv if lfm else heads_kv[0],
+        "attention.layer_norm_rms_epsilon": 1e-5 if lfm else 1e-6,
+        "rope.freq_base": 5e6,
+        "expert_count": experts,
+        "expert_used_count": used,
+        "expert_gating_func": 2,
+        "leading_dense_block_count": 1,
+        "vocab_size": WORDS,
+    }
+    if lfm:
+        settings["shortconv.l_cache"] = 3
+    else:
+        settings |= {
+            "attention.key_length": head,
+            "attention.value_length": head,
+            "rope.dimension_count": head,
+            "expert_shared_count": 1,
+            "expert_weights_norm": True,
+            "expert_weights_scale": 3.66,
+        }
+    pairs = [a + b for a in string.ascii_letters for b in string.ascii_letters]
+    words = [chr(code) for code in range(33, 127)] + pairs
+    table: dict[str, Value] = {
+        "model": "gpt2",
+        "pre": "lfm2" if lfm else "minicpm5",
+        "tokens": words[:WORDS],
+        "token_type": [1] * WORDS,
+        "merges": ["a b"],
+        "bos_token_id": 0,
+        "eos_token_id": 1,
+    }
+
+    matrices: list[Matrix] = []
+
+    def norm(name: str, width: int = WIDTH) -> None:
+        matrices.append(Matrix(f"{name}.weight", (width,), F32, 1, 0.2))
+
+    def add(name: str, how: int, *shape: int) -> None:
+        matrices.append(Matrix(f"{name}.weight", shape, how))
+
+    add("token_embd", Q6_K if lfm else Q4_K, WIDTH, WORDS)
+    norm("token_embd_norm" if lfm else "output_norm")
+    if not lfm:
+        add("output", Q6_K, WIDTH, WORDS)
+    for number, kv in enumerate(heads_kv):
+        layer = f"blk.{number}."
+        mixed = Q6_K if number % 2 else Q4_K
+        norm(layer + "attn_norm")
+        norm(layer + "ffn_norm")
+        if kv:
+            add(layer + "attn_q", Q4_K, WIDTH, HEADS * head)
+            add(layer + "attn_k", Q4_K, WIDTH, kv * head)
+            add(layer + "attn_v", mixed, WIDTH, kv * head)
+            add(layer + "attn_output", Q4_K, HEADS * head, WIDTH)
+            if lfm:
+                norm(layer + "attn_q_norm", head)
+                norm(layer + "attn_k_norm", head)
+            else:
+                add(layer + "attn_gate", Q4_K, WIDTH, HEADS * head)
+        else:
+            matrices.append(Matrix(layer + "shortconv.conv.weight", (3, WIDTH), F32, 0, 0.7))
+            add(layer + "shortconv.in_proj", Q4_K, WIDTH, 3 * WIDTH)
+            add(layer + "shortconv.out_proj", Q4_K, WIDTH, WIDTH)
+        parts: list[tuple[str, tuple[int, ...]]] = [("", ())]
+        if number > 0:
+            router = Matrix(layer + "ffn_gate_inp.weight", (WIDTH, experts), F32, 0, 0.06)
+            matrices += [router, Matrix(layer + "exp_probs_b.bias", (experts,), F32, 0, 0.02)]
+            parts = [("_exps", (experts,))] + ([] if lfm else [("_shexp", ())])
+        for end, copies in parts:
+            add(f"{layer}ffn_gate{end}", Q4_K, WIDTH, HIDDEN, *copies)
+            add(f"{layer}ffn_up{end}", Q4_K, WIDTH, HIDDEN, *copies)
+            add(f"{layer}ffn_down{end}", mixed, HIDDEN, WIDTH, *copies)
+    named = {f"{kind}.{name}": value for name, value in settings.items()}
+    named |= {f"tokenizer.ggml.{name}": value for name, value in table.items()}
+    named |= {"general.architecture": kind, "general.alignment": ALIGN}
+    return Model(kind, named, tuple(matrices))
+
+
+@dataclass(frozen=True)
+class Way:
+    """One way to break a model."""
+
+    name: str
+    model: Model
+    share: float = 1
+    command: str = "write"
+    size: float | None = None  # of the file, if its end is missing; below 0: so many bytes less
+
+
+def sizes(model: Model, name: str) -> Iterator[Way]:
+    """One matrix has another size. The numbers in the file fit to it."""
+    old = model.find(name)
+    width, *rest = old.shape
+    block = IN_BLOCK[old.format]
+    some = 1 if block == 1 else 8  # rows: the kernels take 8 at once, but that is not the test here
+    shapes = {"wider": (width + block, *rest), "narrower": (width - block, *rest)}
+    if not rest:
+        shapes["turned"] = (1, width)
+    else:
+        rows, *copies = rest
+        shapes["with more rows"] = (width, rows + some, *copies)
+        shapes["with fewer rows"] = (width, rows - some, *copies)
+        if rows != width:
+            shapes["turned"] = (rows, width, *copies)
+        if copies:
+            shapes["with a copy more"] = (width, rows, copies[0] + 1)
+            shapes["with a copy less"] = (width, rows, copies[0] - 1)
+            shapes["with rows for copies"] = (width, copies[0], rows)
+        else:
+            shapes["twice in one"] = (width, rows, 2)
+    for how, shape in shapes.items():
+        yield Way(f"{name} {how}", model.matrix(name, shape=shape))
+
+
+def settings(model: Model, values: Mapping[str, list[Value]]) -> Iterator[Way]:
+    for name, others in values.items():
+        for value in others:
+            yield Way(f"{name} = {value}", model.setting(name, value))
+
+
+def missing(model: Model, *names: str) -> Iterator[Way]:
+    for name in names:
+        yield Way(f"no {name}", model.without(name))
+
+
+def renamed(model: Model, *names: str) -> Iterator[Way]:
+    for name in names:
+        yield Way(f"{name} has another name", model.matrix(name, name=name.replace(".w", "s.w")))
+
+
+def extra(model: Model, *names: str) -> Iterator[Way]:
+    for name in names:
+        yield Way(f"{name} is too much", model.plus(Matrix(name, (WIDTH,), F32, 1, 0.2)))
+
+
+def formats(model: Model, *names: str) -> Iterator[Way]:
+    for name in names:
+        old = model.find(name).format
+        if old == F32:
+            yield Way(f"{name} in F16", model.matrix(name, format=F16))
+        else:
+            other, label = (Q6_K, "Q6_K") if old == Q4_K else (Q4_K, "Q4_K")
+            yield Way(f"{name} claims to be in {label}", model.matrix(name, claimed=other))
+
+
+def files(model: Model, name: str) -> Iterator[Way]:
+    size = len(gguf(model))
+    yield Way(f"{name} starts at the end of the file", model.matrix(name, start=size))
+    yield Way(f"{name} starts far behind the file", model.matrix(name, start=1 << 40))
+    yield Way(f"{name} starts just before 2^64", model.matrix(name, start=(1 << 64) - ALIGN))
+    yield Way("the last numbers are missing", model, size=-ALIGN)
+    yield Way("half of the file is missing", model, size=size // 2)
+    yield Way("the file ends in its head", model, size=1000)
+    yield Way("the file is empty", model, size=0)
+
+
+def lfm_ways() -> Iterator[Way]:
+    model = tiny("lfm2moe")
+    for name in (
+        "token_embd.weight",
+        "token_embd_norm.weight",
+        "blk.1.attn_norm.weight",
+        "blk.1.ffn_norm.weight",
+        "blk.1.attn_q_norm.weight",
+        "blk.1.attn_k_norm.weight",
+        "blk.1.attn_q.weight",
+        "blk.1.attn_k.weight",
+        "blk.1.attn_v.weight",
+        "blk.1.attn_output.weight",
+        "blk.2.shortconv.conv.weight",
+        "blk.2.shortconv.in_proj.weight",
+        "blk.2.shortconv.out_proj.weight",
+        "blk.1.ffn_gate_exps.weight",
+        "blk.1.ffn_up_exps.weight",
+        "blk.1.ffn_down_exps.weight",
+        "blk.1.ffn_gate_inp.weight",
+        "blk.1.exp_probs_b.bias",
+    ):
+        yield from sizes(model, name)
+    yield from settings(
+        model,
+        {
+            "block_count": [0, -1, 3, 5, 1000000],
+            "attention.head_count": [0, -1, 3, 8, 1000000],
+            "attention.head_count_kv": [
+                [0, 0, 0, 1],
+                [0, -1, 0, 1],
+                [-1, 2, 0, 1],
+                [0, 3, 0, 1],
+                [0, 1000, 0, 1],
+                [0, 2, 0],
+            ],
+            "expert_count": [0, -1, 7, 9, 257, 1000000],
+            "expert_used_count": [0, -1, 9, 1000000],
+            "embedding_length": [0, -1, 255, 512, 1 << 20],
+            "feed_forward_length": [0, HIDDEN // 2],
+            "expert_feed_forward_length": [0, HIDDEN // 2],
+            "context_length": [0, -1],
+        },
+    )
+    yield from missing(
+        model,
+        "token_embd.weight",
+        "token_embd_norm.weight",
+        "blk.1.attn_norm.weight",
+        "blk.1.ffn_norm.weight",
+        "blk.1.attn_q_norm.weight",
+        "blk.1.attn_k_norm.weight",
+        "blk.1.attn_q.weight",
+        "blk.1.attn_output.weight",
+        "blk.2.shortconv.conv.weight",
+        "blk.2.shortconv.in_proj.weight",
+        "blk.2.shortconv.out_proj.weight",
+        "blk.1.ffn_down_exps.weight",
+        "blk.1.ffn_gate_inp.weight",
+        "blk.1.exp_probs_b.bias",
+    )
+    yield from renamed(model, "token_embd_norm.weight", "blk.1.ffn_up_exps.weight")
+    yield from extra(model, "blk.4.attn_norm.weight", "blk.1.attn_gate.weight", "blk.1.new.weight")
+    yield from formats(
+        model,
+        "token_embd.weight",
+        "blk.1.attn_norm.weight",
+        "blk.1.attn_q.weight",
+        "blk.2.shortconv.conv.weight",
+        "blk.2.shortconv.in_proj.weight",
+        "blk.1.ffn_gate_exps.weight",
+        "blk.1.ffn_down_exps.weight",
+        "blk.1.ffn_gate_inp.weight",
+        "blk.1.exp_probs_b.bias",
+    )
+    yield from files(model, "blk.1.attn_q.weight")
+    yield Way("no words", model.matrix("token_embd.weight", shape=(WIDTH, 0)))
+    empty = model.setting("tokenizer.ggml.tokens", [])
+    yield Way("an empty table of words", empty, command="tokens")
+
+
+def minicpm_ways() -> Iterator[Way]:
+    """Only what differs from the other kind."""
+    model = tiny("minicpm5_moe")
+    for name in (
+        "token_embd.weight",
+        "output_norm.weight",
+        "output.weight",
+        "blk.1.attn_q.weight",
+        "blk.1.attn_gate.weight",
+        "blk.1.ffn_gate_shexp.weight",
+        "blk.1.ffn_up_shexp.weight",
+        "blk.1.ffn_down_shexp.weight",
+    ):
+        yield from sizes(model, name)
+    yield from settings(
+        model,
+        {
+            "block_count": [0, -1, 2, 4, 1000000],
+            "attention.head_count": [0, -1, 3, 8, 1000000],
+            "attention.head_count_kv": [0, -1, 2, 3, 1000],
+            "attention.key_length": [0, -1, 64, 127, 1000000],
+            "attention.value_length": [0, 64],
+            "context_length": [0, -1],
+        },
+    )
+    yield from missing(
+        model,
+        "output.weight",
+        "output_norm.weight",
+        "blk.1.attn_gate.weight",
+        "blk.1.ffn_up_shexp.weight",
+    )
+    yield from renamed(model, "output.weight", "blk.1.attn_gate.weight")
+    yield from extra(model, "blk.1.attn_q_norm.weight", "token_embd_norm.weight")
+    other = replace(model.find("blk.1.attn_norm.weight"), mean=-1)
+    yield Way(f"{other.name} is there twice", model.plus(other))
+    yield from formats(
+        model,
+        "output.weight",
+        "output_norm.weight",
+        "blk.1.attn_gate.weight",
+        "blk.1.ffn_down_shexp.weight",
+    )
+
+
+def share_ways() -> Iterator[Way]:
+    """While the SSD brings a part of the experts."""
+    model = tiny("minicpm5_moe")
+    up, down = "blk.1.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"
+    ways = [*sizes(model, up), *missing(model, up, down), *formats(model, up, down)]
+    ways += settings(model, {"expert_count": [0, -1, 23, 25], "expert_used_count": [0, 25]})
+    ways += files(model, down)
+    for way in ways:
+        yield replace(way, name=f"{way.name}, on the SSD", share=SHARE)
+
+
+@dataclass(frozen=True)
+class Answer:
+    code: int | None  # None: it did not end in time
+    out: str
+    error: str
+
+
+def ask(command: list[str | Path]) -> Answer:
+    """Runs the engine. If it takes too long, it may have waited for another program's model."""
+    for _ in range(2):
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=SECONDS)
+            return Answer(done.returncode, done.stdout, done.stderr)
+        except subprocess.TimeoutExpired:
+            with LOCK.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)  # until the others have finished
+    return Answer(None, "", "")
+
+
+def run(way: Way, folder: Path) -> Answer:
+    data = gguf(way.model)
+    if way.size is not None:
+        data = data[: int(way.size)]
+    with tempfile.NamedTemporaryFile(dir=folder, suffix=".gguf") as file:
+        file.write(data)
+        file.flush()
+        path = Path(file.name)
+        if way.command == "tokens":
+            answer = ask([ENGINE, "tokens", path, folder / "text"])
+        else:
+            share = ["--share", str(way.share)] if way.share < 1 else []
+            answer = ask([ENGINE, *share, "write", path, folder / "tokens", str(WRITTEN)])
+        return replace(answer, error=answer.error.replace(str(path), "MODEL"))
+
+
+def fault(answer: Answer) -> str:
+    """What is wrong with an answer to a broken model; empty if the engine has refused it."""
+    if answer.code is None:
+        return f"did not end within {SECONDS} s"
+    if answer.code < 0:
+        return f"crashed with {signal.Signals(-answer.code).name}"
+    if answer.code == 0:
+        return "was not refused"
+    said = [line for line in answer.error.splitlines() if not line.startswith("loaded in ")]
+    reason = " ".join(said).removeprefix("MODEL: ")
+    if "the GPU failed" in reason:
+        return "was not refused before the GPU failed"
+    if "error" not in reason.lower() and len(reason.split()) < 2:
+        return f"was refused without a reason, only: {reason!r}"
+    return ""
+
+
+def runs(kind: str, folder: Path) -> bool:
+    """Whether the engine takes a good model. If not, it means nothing that it refuses others."""
+    model = tiny(kind)
+    whole, part = (run(Way("", model, share), folder) for share in (1, SHARE))
+    text = run(Way("", model, command="tokens"), folder)
+    for answer in (whole, part, text):
+        if answer.code != 0:
+            print(f"{kind}: the good model fails, {answer.code}: {answer.error.strip()}")
+            return False
+    written, again = (json.loads(answer.out)["tokens"] for answer in (whole, part))
+    if len(written) != WRITTEN or not all(0 <= t < WORDS for t in written) or written != again:
+        print(f"{kind}: the good model writes {written}, and with the SSD {again}")
+        return False
+    if not text.out.split():
+        print(f"{kind}: the good model finds no tokens in a text")
+        return False
+    return True
+
+
+def main() -> int:
+    kinds = {"lfm2moe": lfm_ways, "minicpm5_moe": minicpm_ways}
+    ways = [replace(way, name=f"{kind}: {way.name}") for kind in kinds for way in kinds[kind]()]
+    ways += [replace(way, name=f"minicpm5_moe: {way.name}") for way in share_ways()]
+    assert len({way.name for way in ways}) == len(ways)
+    with tempfile.TemporaryDirectory() as name:
+        folder = Path(name)
+        (folder / "tokens").write_text("1 2 3\n")
+        (folder / "text").write_text("abc")
+        if not all([runs(kind, folder) for kind in kinds]):
+            return 1
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
+    bad = [(way.name, what) for way, what in zip(ways, faults, strict=True) if what]
+    for name, what in bad:
+        print(f"{name}: {what}")
+    if bad:
+        print(f"broken: {len(bad)} of {len(ways)} ways went WRONG")
+        return 1
+    print(f"broken: ok, {len(ways)} ways")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
