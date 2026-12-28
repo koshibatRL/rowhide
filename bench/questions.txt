@@ -1,0 +1,12 @@
+Explain why the sky is blue to a ten-year-old.
+Write a Python function that finds the longest common prefix of a list of strings, and explain it.
+東京から京都へ行くのに、新幹線と夜行バスのどちらがよいか、費用と時間を比べて教えてください。
+What were the main causes of the First World War? Give a short overview.
+A train leaves at 9:40 and arrives at 13:05, with a stop of 25 minutes. How long does it move?
+Write a short story about a lighthouse keeper who finds a letter in a bottle.
+次の文を丁寧なメールに書き直してください。「明日の会議、30分遅れます。先に始めてて。」
+Compare the B-tree and the LSM tree. When would you choose which one?
+Give me a recipe for a simple lentil soup for four people.
+Write a SQL query that lists the three best-selling products of each month, and explain it.
+二分探索が正しく動くための条件と、よくある間違いを3つ説明してください。
+What should I check before I buy a used bicycle?

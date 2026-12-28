@@ -13,6 +13,7 @@
 //   rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
 //                                            those of the program, the others are source files; the
 //                                            text is the first one in TOKENS
+//   rowhide drop MODEL                       makes macOS forget its copy of the file in memory
 // With --share S before all that, only a share S of the experts stays in memory (0 to 1).
 // TOKENS is a file with the ids of the tokens, separated by spaces, one text per line.
 #include <mach/mach_time.h>
@@ -37,6 +38,7 @@
 #include "gpu.h"
 #include "model.h"
 #include "tokenizer.h"
+#include "watch.h"
 
 namespace {
 
@@ -161,14 +163,20 @@ int main(int argc, char **argv) try {
   const auto has = [&](std::initializer_list<int> counts) {
     return std::find(counts.begin(), counts.end(), argc) != counts.end();
   };
-  if (!(what == "ask" && has({4, 5})) && !(what == "tokens" && has({4})) && !(what == "write" && has({5, 7})) &&
-      !(what == "scores" && has({6, 7})) && !(what == "compare" && argc >= 5)) {
+  if (!(what == "ask" && has({4, 5})) && !(what == "tokens" && has({4})) &&
+      !(what == "scores" && has({6, 7})) && !(what == "write" && has({5, 7})) &&
+      !(what == "compare" && argc >= 5) && !(what == "drop" && has({3}))) {
     std::fprintf(stderr, "usage: rowhide [--share S] ask MODEL QUESTION [COUNT]\n"
                          "       rowhide tokens MODEL TEXT\n"
                          "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
                          "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
-                         "       rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]\n");
+                         "       rowhide compare MODEL TOKENS ROUNDS [KERNELS ...]\n"
+                         "       rowhide drop MODEL\n");
     return 2;
+  }
+  if (what == "drop") {
+    if (rowhide::drop_from_cache(argv[2]) > 0) throw std::runtime_error("macOS keeps the file");
+    return 0;
   }
   const Gguf file(argv[2]);
   if (what == "tokens") {
@@ -202,7 +210,9 @@ int main(int argc, char **argv) try {
   const double start = now_ms();
   wait_for_turn();
   const rowhide::Weights weights(gpu, file, share);
-  std::fprintf(stderr, "loaded in %.2f s\n", (now_ms() - start) / 1e3);
+  const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
+  std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
+               (now_ms() - start) / 1e3, all >> 20, experts >> 20);
   if (what == "compare") {
     std::vector<rowhide::Contender> contenders{{"now", ""}};
     for (int i = 5; i < argc; i++) {
