@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -108,10 +109,23 @@ struct Rule {
     }
     return missing;
   }
-  int lowest() const {
+  // Many steps at once: only in the end some have to go.
+  void sweep(int steps, const std::vector<Names> &uses) {
+    for (int i = 0; i < steps; i++) {
+      step++;
+      for (double &each : score) each *= std::exp2(-1 / half_life);
+      for (int each = 0; each < kExperts; each++) {
+        const Names &named = uses[static_cast<size_t>(each)];
+        if (std::find(named.begin(), named.end(), i) == named.end()) continue;
+        score[each] += 1, last[each] = step, in.insert(each);
+      }
+    }
+    while (in.size() > slots) in.erase(lowest(false));
+  }
+  int lowest(bool spares_named = true) const {
     int best = -1;
     for (const int each : in) {  // smaller numbers first
-      if (last[each] == step) continue;
+      if (spares_named && last[each] == step) continue;
       if (best < 0 || score[each] < score[best] ||
           (score[each] == score[best] && last[each] < last[best])) {
         best = each;
@@ -195,6 +209,58 @@ class Checked {
     asked_[layer].clear();
   }
 
+  // Some layers one after the other, as a model reads a prompt: for each, the steps that name its
+  // experts. Those that the GPU would still need leave as late as possible, or by chance.
+  void sweep(const std::vector<std::pair<int, std::vector<Names>>> &all, int steps, bool ahead,
+             std::mt19937_64 &random) {
+    struct Used {
+      int layer, expert;
+      Store::Place place;
+    };
+    std::deque<Used> used;
+    const auto leave = [&] {
+      const Used first = used.front();
+      assert(arena_.holds(first.place, first.layer, first.expert));  // nobody has written there
+      store_->leave(first.layer, first.expert);
+      used.pop_front();
+    };
+    for (size_t l = 0; l < all.size(); l++) {
+      const auto &[layer, uses] = all[l];
+      store_->begin(layer, steps, uses);
+      if (used_by(uses) > 0) assert(refuses([&] { store_->begin(layer, steps, uses); }));
+      if (ahead && l + 1 < all.size()) store_->expect(all[l + 1].first);
+      taken_ += used_by(uses);
+      rule(layer).sweep(steps, uses);
+      for (int each = 0; each < kExperts; each++) {
+        if (uses[static_cast<size_t>(each)].empty()) continue;
+        Store::Place place;
+        while (!store_->there(layer, each, place)) {
+          if (!used.empty()) leave();
+        }
+        assert(arena_.holds(place, layer, each));
+        used.push_back({layer, each, place});
+        while (!used.empty() && random() % 4 == 0) leave();
+      }
+    }
+    while (!used.empty()) leave();
+    missing_ = store_->counts().missing;
+    check_counts();
+    arena_.check_guards();
+    // The layers have kept the right ones: a step that names them misses none.
+    for (const auto &each : all) {
+      const Names kept(rule(each.first).in.begin(), rule(each.first).in.end());
+      std::vector<Store::Place> places(kept.size());
+      store_->take(each.first, kept, places);
+      assert(store_->wait(each.first, 0));
+      rule(each.first).take(kept), taken_ += kept.size();
+      check_counts();
+      for (size_t i = 0; i < kept.size(); i++) {
+        assert(arena_.holds(places[i], each.first, kept[i]));
+        places_[each.first][kept[i]] = places[i];
+      }
+    }
+  }
+
   // Everything that should be there, also in layers that are still waiting for others.
   void check_bytes() {
     for (int layer = 0; layer < kLayers; layer++) {
@@ -226,6 +292,10 @@ class Checked {
 
  private:
   Rule &rule(int layer) { return rules_[static_cast<size_t>(layer)]; }
+  static size_t used_by(const std::vector<Names> &uses) {
+    return static_cast<size_t>(
+        std::count_if(uses.begin(), uses.end(), [](const Names &each) { return !each.empty(); }));
+  }
   bool was_asked(int layer, int expert) const {
     const Names &asked = asked_[layer];
     return std::find(asked.begin(), asked.end(), expert) != asked.end();
@@ -296,6 +366,100 @@ void test_random_steps() {
     checked.check_bytes();
     if (is_cut) cut(false);
   }
+}
+
+std::vector<Names> random_uses(std::mt19937_64 &random, int steps, int phase) {
+  std::vector<Names> uses(kExperts);
+  const auto most = static_cast<size_t>(random() % 4);
+  for (int i = 0; i < steps; i++) {
+    for (const int each : random_names(random, most, phase)) {
+      uses[static_cast<size_t>(each)].push_back(i);
+    }
+  }
+  return uses;
+}
+
+// Sweeps of a few steps up to many, with and without reading ahead, and single steps in between
+void test_sweeps() {
+  std::mt19937_64 random(4);
+  const struct { int slots, spares; } cases[] = {{3, 1}, {5, 2}, {1, 4}, {7, 12}, {kExperts, 1}};
+  for (const auto &[slots, spares] : cases) {
+    for (const bool ahead : {false, true}) {
+      Reader reader(path, {4, 1 << 20});
+      Checked checked(reader, {kExperts, slots, 16, spares});
+      for (int i = 0; i < 400; i++) {
+        const int steps = static_cast<int>(random() % 40) + 1;
+        std::vector<std::pair<int, std::vector<Names>>> all;
+        for (int layer = static_cast<int>(random() % 2); layer < kLayers; layer++) {
+          all.emplace_back(layer, random_uses(random, steps, i / 50));
+        }
+        checked.sweep(all, steps, ahead, random);
+        if (ahead) continue;  // the rule does not know what else has been read
+        const int layer = static_cast<int>(random() % kLayers);
+        checked.take(layer, random_names(random, random() % static_cast<size_t>(std::min(slots, 3) + 1), i / 50));
+        checked.wait(layer, 0);
+        checked.check_bytes();
+      }
+    }
+  }
+}
+
+// A sweep that cannot read an expert, or that is stopped, leaves a store that still works.
+void test_stop() {
+  const Store::Setup setup{kExperts, 3, 16, 4};
+  const Arena arena(setup);
+  Reader reader(path, {2, 1 << 20});
+  Store store(reader, layers, setup, arena.begin());
+  std::vector<Names> uses(kExperts, Names{0});
+  Store::Place place;
+  const auto whole = [&] {
+    for (const int layer : {0, kLayers - 1}) {
+      store.begin(layer, 1, uses);
+      for (int each = 0; each < kExperts; each++) {
+        while (!store.there(layer, each, place)) {
+        }
+        assert(arena.holds(place, layer, each));
+        store.leave(layer, each);
+      }
+    }
+  };
+  whole();
+  for (const int until : {0, 2, 9}) {
+    store.begin(0, 1, uses), store.expect(1);
+    std::vector<Store::Place> places(1);
+    assert(refuses([&] { store.take(0, Names{1}, places); }));
+    assert(refuses([&] { store.expect(0); }) && refuses([&] { store.leave(1, 0); }));
+    for (int each = 0; each < until; each++) {
+      while (!store.there(0, each, place)) {
+      }
+      store.leave(0, each);
+      assert(refuses([&] { store.leave(0, each); }));
+    }
+    store.stop();
+    whole();
+  }
+  std::vector<Names> last(kExperts);
+  last[kFirstCut] = last[kFirstCut + 1] = {0};
+  std::vector<Names> others(kExperts);
+  others[0] = others[1] = others[2] = {0, 1, 2};
+  store.begin(kLayers - 1, 3, others);
+  for (const int each : {0, 1, 2}) {
+    while (!store.there(kLayers - 1, each, place)) {
+    }
+    store.leave(kLayers - 1, each);
+  }
+  cut(true);
+  store.begin(kLayers - 1, 1, last);
+  assert(refuses([&] {
+    while (!store.there(kLayers - 1, kFirstCut, place)) {
+    }
+  }));
+  store.stop();
+  cut(false);
+  whole();
+  assert(refuses([&] { store.begin(0, 1, std::span(uses).first(3)); }));
+  Store without(reader, layers, {kExperts, 3}, arena.begin());
+  assert(refuses([&] { without.begin(0, 1, uses); }));
 }
 
 // Takes these steps, then a new expert. Then all of stay must still be there, but not gone.
@@ -417,6 +581,8 @@ int main() {
   make_file();
   test_setups();
   test_examples();
+  test_sweeps();
+  test_stop();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();

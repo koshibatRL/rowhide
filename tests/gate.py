@@ -104,7 +104,82 @@ MUTANTS = [
         True,
     ),
     Mutant("the wrong expert goes", "= experts[i];", "= experts[0];", "store.cpp", True),
+    # these only show when many tokens are read at once
+    Mutant("other tokens", "(listed ? list[entry] : entry)", "(entry)", "batch.metal"),
+    Mutant("a token twice", "tile.count - 1)", "tile.count - 2)", "batch.metal"),
+    Mutant("only half of the rows", "r < height ? tile.gate", "true ? tile.gate", "batch.metal"),
+    Mutant(
+        "a block left out",
+        "simdgroup_load(b[i], px + 64*(4*i + k)",
+        "simdgroup_load(b[i], px + 64*(4*i + k%3)",
+        "batch.metal",
+    ),
+    Mutant(
+        "later tokens are seen",
+        "<= args.at + token0 + t ? x : NEVER",
+        "<= last ? x : NEVER",
+        "batch.metal",
+    ),
+    Mutant(
+        "32 rows are forgotten",
+        "lane == t ? keep[h][t]",
+        "lane == t && row0 != 64 ? keep[h][t]",
+        "batch.metal",
+    ),
+    Mutant("a sum of 32 rows", "total[h][t]*keep[h][t] +", "total[h][t] +", "batch.metal"),
+    Mutant(
+        "the same turn for all",
+        "turns[(long)position*(D/2)",
+        "turns[(long)args.at*(D/2)",
+        "batch.metal",
+    ),
+    Mutant(
+        "one result missing", "i = begins[group.y]; i", "i = begins[group.y] + 1; i", "batch.metal"
+    ),
+    Mutant("the input before", "in.at(t - 2, j)*w[0]", "in.at(t - 1, j)*w[0]", "batch.metal"),
+    Mutant(
+        "the wrong inputs stay", "in.at(args[1] - 2, j)", "in.at(args[1] - 1, j)", "batch.metal"
+    ),
+    Mutant(
+        "6 bits in the wrong order",
+        "(high >> 2*k & 0x03030303u)",
+        "(high >> 2*(3 - k) & 0x03030303u)",
+        "batch.metal",
+    ),
+    Mutant("chunks at the same place", "in.length + first, n,", "in.length, n,", "batch.cpp"),
+    Mutant(
+        "the first chunk again",
+        "static_cast<size_t>(first * in.shape.width)",
+        "static_cast<size_t>(0 * in.shape.width)",
+        "batch.h",
+    ),
+    Mutant(
+        "a group without its last",
+        "count += static_cast<int>(its_items.size());",
+        "count += std::max(0, static_cast<int>(its_items.size()) - 1);",
+        "batch.cpp",
+    ),
+    Mutant(
+        "the scores of another token",
+        "static_cast<size_t>(n - 1) * static_cast<size_t>(s.width)",
+        "static_cast<size_t>(n / 2) * static_cast<size_t>(s.width)",
+        "batch.cpp",
+    ),
+    Mutant(
+        "experts leave too early",
+        "while (!flights.empty() && in.gpu.done(flights.front().number))",
+        "while (!flights.empty())",
+        "batch.cpp",
+    ),
+    Mutant(
+        "no waiting for a sweep",
+        "if (pending.left.load(std::memory_order_acquire) > 0) return false;",
+        "",
+        "store.cpp",
+    ),
 ]
+
+MANY = 18  # of them, the last ones: see there
 
 
 @dataclass(frozen=True)
@@ -288,18 +363,26 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
 
 
 def check_parts(version: Version, model: Path, texts: list[list[int]], folder: Path) -> bool:
-    """Reads the texts in parts of different sizes. The last token always ends one."""
+    """Reads the texts in parts of different sizes, also with experts on the SSD. The last token
+    always ends one."""
     parts = [
         [sorted({*range(size - 1, len(text), size), len(text) - 1}) for text in texts]
         for size in PARTS
     ]
     ends = [
-        [(raw[-(len(raw) // len(at)) :], trace) for at, (raw, trace) in zip(wanted, all_of, strict=True)]
+        [
+            (raw[-(len(raw) // len(at)) :], trace)
+            for at, (raw, trace) in zip(wanted, all_of, strict=True)
+        ]
+        for share in (1, SHARE)
         for wanted in parts
-        for all_of in [run(version, model, texts, folder, wanted, single=False)]
+        for all_of in [run(version, model, texts, folder, wanted, single=False, share=share)]
     ]
     good = all(each == ends[0] for each in ends)
-    print(f"    in parts of {', '.join(map(str, PARTS))} tokens:", end=" ")
+    print(
+        f"    in parts of {', '.join(map(str, PARTS))} tokens, all or {SHARE:.0%} of the", end=" "
+    )
+    print("experts in memory:", end=" ")
     print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
     return good
 
@@ -349,7 +432,13 @@ def main() -> int:
                 if caught.get(mutant.name):
                     continue  # one model is enough
                 print(f"== {model.name}, {mutant.name}", flush=True)
-                only = "writing" if mutant.writes else "batch" if "batch" in mutant.file else "reading"
+                only = (
+                    "writing"
+                    if mutant.writes
+                    else "batch"
+                    if mutant in MUTANTS[-MANY:]
+                    else "reading"
+                )
                 version = broken(mutant, folder)
                 caught[mutant.name] = not passes(version, model, texts, folder, only, False)
         if options.mutants:
