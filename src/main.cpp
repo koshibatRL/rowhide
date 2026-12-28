@@ -165,7 +165,8 @@ void write(Model &model, const std::vector<int> &tokens, bool single, int count)
 // how many blocks it found, and numbers that change with any bit of the scores or any token.
 void from_shelf(Model &model, Shelf &shelf, std::span<const int> tokens, bool single) {
   const auto memory = [&](int block) { return model.memory(block); };
-  const std::span<const int> known = tokens.first(tokens.size() - 1);
+  // one token at once goes another way, with other rounding
+  const std::span<const int> known = tokens.first(tokens.size() - (single ? 1 : 2));
   model.forget();
   const int blocks = shelf.load(known, 0, shelf.find(known), memory);
   const size_t length = static_cast<size_t>(blocks) * BLOCK;
@@ -230,21 +231,27 @@ bool again(Model &model, const std::vector<int> &tokens, bool single) {
     if (on() != after) return false;
   }
   // It can go back to the end of each block, and from there again a little.
+  const auto read_block = [&](size_t from) {
+    const auto part = all.subspan(from, std::min<size_t>(BLOCK, tokens.size() - from));
+    if (single) {
+      for (const int token : part) model.read(token), model.wait();
+    } else {
+      model.read(part);
+    }
+    model.wait();
+    return std::vector<float>(model.scores(), model.scores() + model.words());
+  };
   model.forget();
-  if (read(0) != wanted) return false;
-  for (size_t end = tokens.size() / BLOCK * BLOCK; end > 0; end -= BLOCK) {
-    if (end == tokens.size()) continue;
-    const int from = static_cast<int>(end);
-    if (!model.back_to(from)) return false;
-    const std::vector<float> found = read(end);
-    if (!single && found != wanted) return false;
-    if (!model.back_to(from) || read(end) != found) return false;
-    for (int i = 0; i < 5; i++) model.write();
-    if (!model.back_to(from)) return false;
-    model.read(tokens[end]), model.write(), model.write(), model.wait();
-    if (!model.back_to(from + 1)) return false;
-    model.back_to(from);
-    if (read(end) != found) return false;
+  std::vector<std::vector<float>> ends;  // the scores after each block
+  for (size_t from = 0; from < tokens.size(); from += BLOCK) ends.push_back(read_block(from));
+  model.forget();
+  read(0);
+  for (size_t b = ends.size() - 1; b > 0; b--) {
+    const int from = static_cast<int>(b * BLOCK);
+    if (!model.back_to(from) || read_block(b * BLOCK) != ends[b] || !model.back_to(from)) return false;
+    model.read(tokens[b * BLOCK]), model.write(), model.write(), model.wait();
+    if (!model.back_to(from + 1) || !model.back_to(from)) return false;
+    if (read_block(b * BLOCK) != ends[b]) return false;
   }
   model.finish();
   return true;

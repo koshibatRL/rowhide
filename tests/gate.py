@@ -798,8 +798,8 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
     tokens = folder / "tokens"
     write_lines(tokens, list(case.texts.values()))
     good = True
-    blocks = [(len(text) - 1) // BLOCK for text in case.texts.values()]
-    for how in ([], ["--single"]):
+    for how, left in ([], 2), (["--single"], 1):  # tokens that it has to read at least
+        blocks = [(len(text) - left) // BLOCK for text in case.texts.values()]
         with tempfile.TemporaryDirectory(dir=folder) as place:
             first, second = (
                 engine(version, *how, "--share", str(share), "shelf", case.model, tokens, place)
