@@ -315,6 +315,7 @@ class Reference {
     note(verdict.choice, best - least);
     double sum = 0;
     for (const size_t e : order) sum += p[e];
+    sum = std::max(sum, 6.103515625e-5);  // as in llama.cpp
     Vector out(x.size());
     for (const size_t e : order) {
       Vector part = expert(layer, "_exps.weight", e, x);

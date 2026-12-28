@@ -198,13 +198,14 @@ kernel void settle(constant int &quarter [[buffer(0)]], device float4 *r [[buffe
   const int first = 256*group.x + lane;  // a simdgroup does 1024 numbers
   device float4 *to = r + (long)group.y*quarter + first;
   float4 sum[8];
-  UNROLL (short k = 0; k < 8; k++) sum[k] = to[32*k];
+  const short parts = min(8, (quarter - (first - lane))/32);  // fewer at the end of the row
+  UNROLL (short k = 0; k < 8; k++) sum[k] = k < parts ? to[32*k] : 0.0f;
   for (int i = begins[group.y]; i < begins[group.y + 1]; i++) {
     const Item item = items[i];
     device const float4 *x = results + (long)item.entry*quarter + first;
-    UNROLL (short k = 0; k < 8; k++) sum[k] += item.weight*x[32*k];
+    UNROLL (short k = 0; k < 8; k++) if (k < parts) sum[k] += item.weight*x[32*k];
   }
-  UNROLL (short k = 0; k < 8; k++) to[32*k] = sum[k];
+  UNROLL (short k = 0; k < 8; k++) if (k < parts) to[32*k] = sum[k];
 }
 
 // Queries (what = 0) and keys (1) get a norm, if the model has one, and are turned by their

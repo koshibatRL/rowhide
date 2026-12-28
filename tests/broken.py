@@ -1,11 +1,12 @@
 """Does the engine answer with a good model, and refuse a broken one instead of crashing?
 
-    make build/rowhide && python3 tests/broken.py
+    make build/rowhide && python3 tests/broken.py [PART_OF_A_NAME]
 
 Makes two tiny models with random weights, one of each kind that the engine knows, and makes sure
 that it runs them, and prints what it writes as text. Then it breaks them, in one place at a time.
 The engine passes if it refuses each of these with a reason, in time. A GPU that fails is no
-refusal, and "vector" is no reason.
+refusal, and "vector" is no reason. It also tries wrong commands, and a file that loses its end
+while the engine is using it.
 
 These changes are missing on purpose, because the model is as good as before:
   - a context_length that is too large or odd: it is only a promise, no matrix depends on it, and
@@ -18,6 +19,8 @@ These changes are missing on purpose, because the model is as good as before:
     So here it has to turn a text into tokens
   - square matrices with width and rows swapped
 """
+
+from __future__ import annotations
 
 import fcntl
 import json
@@ -34,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
+from typing import Union
 
 ENGINE = Path(__file__).resolve().parent.parent / "build" / "rowhide"
 LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
@@ -49,7 +53,7 @@ IN_BLOCK = {F32: 1, F16: 1, Q4_K: 256, Q6_K: 256}
 ALIGN = 32
 MARKS = ["<s>", "</s>", "<|im_start|>", "<|im_end|>"]  # the first tokens; the others are letters
 
-type Value = bool | int | float | str | list[int] | list[str]
+Value = Union[bool, int, float, str, list[int], list[str]]
 
 
 @dataclass(frozen=True)
@@ -73,23 +77,28 @@ class Model:
         [found] = [matrix for matrix in self.matrices if matrix.name == name]
         return found
 
-    def setting(self, name: str, value: Value) -> "Model":
+    def new_setting(self, name: str, value: Value) -> Model:
+        key = f"{self.kind}.{name}"
+        assert key not in self.settings
+        return replace(self, settings={**self.settings, key: value})
+
+    def setting(self, name: str, value: Value) -> Model:
         """With another value for a setting that is there."""
         key = name if name in self.settings else f"{self.kind}.{name}"
         assert key in self.settings and self.settings[key] != value
         return replace(self, settings={**self.settings, key: value})
 
-    def matrix(self, old: str, **changes: object) -> "Model":
+    def matrix(self, old: str, **changes: object) -> Model:
         """With other facts about one matrix."""
         new = replace(self.find(old), **changes)  # type: ignore[arg-type]
         assert new != self.find(old)
         return replace(self, matrices=tuple(new if m.name == old else m for m in self.matrices))
 
-    def without(self, name: str) -> "Model":
+    def without(self, name: str) -> Model:
         gone = self.find(name)
         return replace(self, matrices=tuple(m for m in self.matrices if m is not gone))
 
-    def plus(self, matrix: Matrix) -> "Model":
+    def plus(self, matrix: Matrix) -> Model:
         return replace(self, matrices=(*self.matrices, matrix))
 
 
@@ -132,8 +141,8 @@ def encoded(value: Value) -> bytes:
     return struct.pack("<IIQ", 9, 8, len(value)) + b"".join(text(str(each)) for each in value)
 
 
-def padded(data: bytes) -> bytes:
-    return data + bytes(-len(data) % ALIGN)
+def padded(data: bytes, align: int) -> bytes:
+    return data + bytes(-len(data) % align)
 
 
 def gguf(model: Model) -> bytes:
@@ -141,24 +150,26 @@ def gguf(model: Model) -> bytes:
     head += [text(key) + encoded(value) for key, value in model.settings.items()]
     data = []
     at = 0
+    align = model.settings["general.alignment"]
+    assert isinstance(align, int)
     for m in model.matrices:
         head.append(text(m.name) + struct.pack(f"<I{len(m.shape)}Q", len(m.shape), *m.shape))
         start = at if m.start is None else m.start
         head.append(struct.pack("<IQ", m.format if m.claimed is None else m.claimed, start))
-        data.append(padded(numbers(m.name, m.shape, m.format, m.mean, m.spread)))
+        data.append(padded(numbers(m.name, m.shape, m.format, m.mean, m.spread), align))
         at += len(data[-1])
-    return padded(b"".join(head)) + b"".join(data)
+    return padded(b"".join(head), align) + b"".join(data)
 
 
-def tiny(kind: str) -> Model:
+def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -> Model:
     """A small model of one of the two kinds, with all the parts of a real one."""
     lfm = kind == "lfm2moe"
-    layers, experts, used, head = (4, 8, 4, 64) if lfm else (3, 24, 16, 128)
+    layers, used, head = (4, 4, 64) if lfm else (3, 16, 128)
     heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
     settings: dict[str, Value] = {
         "block_count": layers,
         "context_length": 8192,
-        "embedding_length": WIDTH,
+        "embedding_length": width,
         "feed_forward_length": HIDDEN,
         "expert_feed_forward_length": HIDDEN,
         "attention.head_count": HEADS,
@@ -196,47 +207,47 @@ def tiny(kind: str) -> Model:
 
     matrices: list[Matrix] = []
 
-    def norm(name: str, width: int = WIDTH) -> None:
-        matrices.append(Matrix(f"{name}.weight", (width,), F32, 1, 0.2))
+    def norm(name: str, numbers: int = width) -> None:
+        matrices.append(Matrix(f"{name}.weight", (numbers,), F32, 1, 0.2))
 
     def add(name: str, how: int, *shape: int) -> None:
         matrices.append(Matrix(f"{name}.weight", shape, how))
 
-    add("token_embd", Q6_K if lfm else Q4_K, WIDTH, WORDS)
+    add("token_embd", Q6_K if lfm else Q4_K, width, WORDS)
     norm("token_embd_norm" if lfm else "output_norm")
     if not lfm:
-        add("output", Q6_K, WIDTH, WORDS)
+        add("output", Q6_K, width, WORDS)
     for number, kv in enumerate(heads_kv):
         layer = f"blk.{number}."
         mixed = Q6_K if number % 2 else Q4_K
         norm(layer + "attn_norm")
         norm(layer + "ffn_norm")
         if kv:
-            add(layer + "attn_q", Q4_K, WIDTH, HEADS * head)
-            add(layer + "attn_k", Q4_K, WIDTH, kv * head)
-            add(layer + "attn_v", mixed, WIDTH, kv * head)
-            add(layer + "attn_output", Q4_K, HEADS * head, WIDTH)
+            add(layer + "attn_q", Q4_K, width, HEADS * head)
+            add(layer + "attn_k", Q4_K, width, kv * head)
+            add(layer + "attn_v", mixed, width, kv * head)
+            add(layer + "attn_output", Q4_K, HEADS * head, width)
             if lfm:
                 norm(layer + "attn_q_norm", head)
                 norm(layer + "attn_k_norm", head)
             else:
-                add(layer + "attn_gate", Q4_K, WIDTH, HEADS * head)
+                add(layer + "attn_gate", Q4_K, width, HEADS * head)
         else:
-            matrices.append(Matrix(layer + "shortconv.conv.weight", (3, WIDTH), F32, 0, 0.7))
-            add(layer + "shortconv.in_proj", Q4_K, WIDTH, 3 * WIDTH)
-            add(layer + "shortconv.out_proj", Q4_K, WIDTH, WIDTH)
+            matrices.append(Matrix(layer + "shortconv.conv.weight", (3, width), F32, 0, 0.7))
+            add(layer + "shortconv.in_proj", Q4_K, width, 3 * width)
+            add(layer + "shortconv.out_proj", Q4_K, width, width)
         parts: list[tuple[str, tuple[int, ...]]] = [("", ())]
         if number > 0:
-            router = Matrix(layer + "ffn_gate_inp.weight", (WIDTH, experts), F32, 0, 0.06)
+            router = Matrix(layer + "ffn_gate_inp.weight", (width, experts), F32, 0, 0.06)
             matrices += [router, Matrix(layer + "exp_probs_b.bias", (experts,), F32, 0, 0.02)]
             parts = [("_exps", (experts,))] + ([] if lfm else [("_shexp", ())])
         for end, copies in parts:
-            add(f"{layer}ffn_gate{end}", Q4_K, WIDTH, HIDDEN, *copies)
-            add(f"{layer}ffn_up{end}", Q4_K, WIDTH, HIDDEN, *copies)
-            add(f"{layer}ffn_down{end}", mixed, HIDDEN, WIDTH, *copies)
+            add(f"{layer}ffn_gate{end}", Q4_K, width, HIDDEN, *copies)
+            add(f"{layer}ffn_up{end}", Q4_K, width, HIDDEN, *copies)
+            add(f"{layer}ffn_down{end}", mixed, HIDDEN, width, *copies)
     named = {f"{kind}.{name}": value for name, value in settings.items()}
     named |= {f"tokenizer.ggml.{name}": value for name, value in table.items()}
-    named |= {"general.architecture": kind, "general.alignment": ALIGN}
+    named |= {"general.architecture": kind, "general.alignment": align}
     return Model(kind, named, tuple(matrices))
 
 
@@ -354,8 +365,8 @@ def lfm_ways() -> Iterator[Way]:
                 [0, 1000, 0, 1],
                 [0, 2, 0],
             ],
-            "expert_count": [0, -1, 7, 9, 257, 1000000],
-            "expert_used_count": [0, -1, 9, 1000000],
+            "expert_count": [0, -1, 31, 33, 257, 1000000],
+            "expert_used_count": [0, -1, 33, 1000000],
             "embedding_length": [0, -1, 255, 512, 1 << 20],
             "feed_forward_length": [0, HIDDEN // 2],
             "expert_feed_forward_length": [0, HIDDEN // 2],
@@ -399,6 +410,7 @@ def lfm_ways() -> Iterator[Way]:
     yield Way("no words", model.matrix("token_embd.weight", shape=(WIDTH, 0)))
     empty = model.setting("tokenizer.ggml.tokens", [])
     yield Way("an empty table of words", empty, command="tokens")
+    yield Way("a number that is none", model.matrix("blk.1.attn_norm.weight", mean=math.nan))
 
 
 def minicpm_ways() -> Iterator[Way]:
@@ -431,6 +443,16 @@ def minicpm_ways() -> Iterator[Way]:
             "context_length": [0, -1, 3],
         },
     )
+    # with 128 numbers each, that many heads are 0 or the right number in 32 bits
+    yield from settings(model, {"attention.head_count": [1 << 25, (1 << 25) + HEADS, 1 << 27]})
+    yield Way("8192 is not wide enough", tiny("minicpm5_moe", width=8192 + 256))
+    longer = model.new_setting("rope.scaling.type", "linear")
+    yield Way("a setting that nobody knows", longer.new_setting("rope.scaling.factor", 8.0))
+    words, kinds = (model.settings[f"tokenizer.ggml.{name}"] for name in ("tokens", "token_type"))
+    assert isinstance(words, list) and isinstance(kinds, list)
+    fewer = model.setting("tokenizer.ggml.tokens", words[:-1])
+    fewer = fewer.setting("tokenizer.ggml.token_type", kinds[:-1])
+    yield Way("a word is missing in the table", fewer, command="ask")
     yield from missing(
         model,
         "output_norm.weight",
@@ -455,7 +477,7 @@ def share_ways() -> Iterator[Way]:
     model = tiny("minicpm5_moe")
     up, down = "blk.1.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"
     ways = [*sizes(model, up), *missing(model, up, down), *formats(model, up, down)]
-    ways += settings(model, {"expert_count": [0, -1, 23, 25], "expert_used_count": [0, 25]})
+    ways += settings(model, {"expert_count": [0, -1, 31, 33], "expert_used_count": [0, 33]})
     ways += files(model, down)
     for way in ways:
         yield replace(way, name=f"{way.name}, on the SSD", share=SHARE)
@@ -490,6 +512,8 @@ def run(way: Way, folder: Path) -> Answer:
         path = Path(file.name)
         if way.command == "tokens":
             answer = ask([ENGINE, "tokens", path, folder / "text"])
+        elif way.command == "ask":
+            answer = ask([ENGINE, "ask", path, "ab(c", str(WRITTEN)])
         else:
             share = ["--share", str(way.share)] if way.share < 1 else []
             answer = ask([ENGINE, *share, "write", path, folder / "tokens", str(WRITTEN)])
@@ -504,7 +528,8 @@ def fault(answer: Answer) -> str:
         return f"crashed with {signal.Signals(-answer.code).name}"
     if answer.code == 0:
         return "was not refused"
-    said = [line for line in answer.error.splitlines() if not line.startswith("loaded in ")]
+    notes = ("loaded in ", "waiting until ", "only ")
+    said = [line for line in answer.error.splitlines() if not line.startswith(notes)]
     reason = " ".join(said).removeprefix("MODEL: ")
     if "the GPU failed" in reason:
         return "was not refused before the GPU failed"
@@ -562,11 +587,87 @@ def answers(kind: str, folder: Path, share: float) -> bool:
     return True
 
 
+def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
+    """What the engine says to a wrong command, unless it is the right thing."""
+    path = folder / "good.gguf"
+    path.write_bytes(gguf(tiny("lfm2moe")))
+    tokens = folder / "tokens"
+    commands: list[tuple[list[str | Path], str]] = [
+        (["--share", share, "write", path, tokens, "5"], "--share needs a number")
+        for share in ("0", "-0.5", "1.5", "nan", "inf", "abc", "0.5x", "")
+    ]
+    commands += [
+        (["write", path, tokens, count], "is not a number of tokens")
+        for count in ("0", "-1", "abc", "3x", "", "2147483647", "99999999999999999999")
+    ]
+    commands.append((["ask", path, "Why", "is", "the", "sky", "blue?"], "in quotes"))
+    ids = {"1 x": "no id", "99999999999": "no id", "1 1.5": "no id", "1024": "no such token"}
+    for text, reason in (
+        ids | {"-1": "no such token", "": "no texts", " ": "an empty line"}
+    ).items():
+        file = folder / f"ids {text}"
+        file.write_text(text and text + "\n")
+        commands.append((["write", path, file, "5"], reason))
+    for command, reason in commands:
+        answer = ask([ENGINE, *command])
+        if answer.code != 1 or reason not in answer.error:
+            shown = " ".join(str(each) for each in command if each != path)
+            yield shown, f"has code {answer.code} and says {answer.error.strip()!r}"
+    closed = subprocess.run(
+        ["sh", "-c", '"$0" "$@" >&-', ENGINE, "tokens", path, folder / "text"],
+        stderr=subprocess.DEVNULL,
+    )
+    if closed.returncode == 0:
+        yield "tokens, with a closed output", "ends as if all were well"
+
+
+def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
+    """The file becomes shorter after the engine has looked at its head: while it waits for its turn
+    to load the matrices, or while it writes, and needs experts from the SSD."""
+    data = gguf(tiny("minicpm5_moe"))
+    path = folder / "shorter.gguf"
+    how: list[str | Path] = [
+        ENGINE,
+        "--share",
+        str(SHARE),
+        "write",
+        path,
+        folder / "tokens",
+        "5000",
+    ]
+    for sign, reason in (
+        ("waiting until", "cannot read MODEL"),
+        ("loaded in", "cannot read an expert"),
+    ):
+        path.write_bytes(data)
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                how, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            ) as p:
+                assert p.stderr is not None
+                if sign == "loaded in":
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                while (line := p.stderr.readline()) and not line.startswith(sign):
+                    pass
+                with path.open("r+b") as file:
+                    file.truncate(len(data) // 2)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                said = p.stderr.read().replace(str(path), "MODEL").strip()
+        if p.returncode != 1 or reason not in said:
+            yield (
+                f'the file loses its end after "{sign}"',
+                f"has code {p.returncode}, says {said!r}",
+            )
+
+
 def main() -> int:
+    some = sys.argv[1] if len(sys.argv) > 1 else ""
     kinds = {"lfm2moe": lfm_ways, "minicpm5_moe": minicpm_ways}
     ways = [replace(way, name=f"{kind}: {way.name}") for kind in kinds for way in kinds[kind]()]
     ways += [replace(way, name=f"minicpm5_moe: {way.name}") for way in share_ways()]
     assert len({way.name for way in ways}) == len(ways)
+    ways = [way for way in ways if some in way.name]
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         (folder / "tokens").write_text("1 2 3\n")
@@ -575,13 +676,20 @@ def main() -> int:
             return 1
         with ThreadPoolExecutor(AT_ONCE) as pool:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
-    bad = [(way.name, what) for way, what in zip(ways, faults, strict=True) if what]
+        others = [
+            each
+            for find in (wrong_commands, lost_ends)
+            if some in find.__name__
+            for each in find(folder)
+        ]
+    assert len(faults) == len(ways)
+    bad = [(way.name, what) for way, what in zip(ways, faults) if what] + others
     for name, what in bad:
         print(f"{name}: {what}")
     if bad:
-        print(f"broken: {len(bad)} of {len(ways)} ways went WRONG")
+        print(f"broken: {len(bad)} WRONG")
         return 1
-    print(f"broken: ok, {len(ways)} ways")
+    print(f"broken: ok, {len(ways)} broken models")
     return 0
 
 

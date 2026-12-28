@@ -23,6 +23,8 @@
 #include <sys/file.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -32,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "compare.h"
@@ -47,6 +50,7 @@ using rowhide::Gguf;
 using rowhide::Gpu;
 using rowhide::Model;
 
+constexpr int kMostTokens = 1 << 20;  // to write
 constexpr int kAhead = 2;  // tokens that the GPU gets before it has finished the last one
 
 double now_ms() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; }
@@ -55,9 +59,14 @@ std::vector<std::vector<int>> texts_in(const std::string &path) {
   std::ifstream file(path);
   std::vector<std::vector<int>> texts;
   for (std::string line; std::getline(file, line);) {
-    std::istringstream ids(line);
-    texts.emplace_back(std::istream_iterator<int>(ids), std::istream_iterator<int>());
-    if (texts.back().empty() || !ids.eof()) throw std::runtime_error(path + ": not a list of ids");
+    std::istringstream words(line);
+    std::vector<int> &ids = texts.emplace_back();
+    for (std::string word; words >> word;) {
+      const char *const end = word.data() + word.size();
+      const auto [stop, error] = std::from_chars(word.data(), end, ids.emplace_back());
+      if (stop != end || error != std::errc()) throw std::runtime_error(path + ": no id: " + word);
+    }
+    if (ids.empty()) throw std::runtime_error(path + ": an empty line");
   }
   if (texts.empty()) throw std::runtime_error("no texts in " + path);
   return texts;
@@ -159,6 +168,7 @@ void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<in
   print(model.length() - from);
   const double end = now_ms();
   std::printf("\n");
+  std::fflush(stdout);
   model.finish();
   const int steps = model.length() - from;
   std::fprintf(stderr, "%s%d tokens read, %.1f ms each; %d written, %.1f ms each\n",
@@ -166,32 +176,66 @@ void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<in
                (end - read) / steps);
 }
 
-}  // namespace
-
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
 // So each program that loads one waits here for the others. The lock ends with the program.
 void wait_for_turn() {
-  const int file = open("/tmp/one-model-at-a-time.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  // only to read, because it may belong to another user
+  const int file = open("/tmp/one-model-at-a-time.lock", O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
+  if (file >= 0 && flock(file, LOCK_EX | LOCK_NB) == 0) return;
+  std::fprintf(stderr, "waiting until another program has finished with its model\n");
   if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
 }
 
-int main(int argc, char **argv) try {
+// macOS stops a program without a word when the memory runs out.
+void warn_of_memory(const Gguf &file, double share) {
+  double needed = 0;
+  for (const rowhide::Tensor &each : file.tensors()) {
+    const bool expert = each.name.find("_exps.") != std::string::npos;
+    needed += static_cast<double>(each.bytes) * (expert ? share : 1);
+  }
+  const auto there = static_cast<double>(rowhide::take_note().free_bytes);
+  if (there <= 0 || needed < there) return;
+  std::fprintf(stderr, "only %.1f GB of memory are free now, and this needs %.1f GB; if macOS stops "
+                       "it, close other programs or try a smaller --share\n",
+               there / 1e9, needed / 1e9);
+}
+
+// Of tokens, on the command line
+int count_in(const std::string &text) {
+  char *end = nullptr;
+  errno = 0;
+  const long count = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != 0 || errno != 0 || count < 1 || count > kMostTokens) {
+    throw std::runtime_error("\"" + text + "\" is not a number of tokens from 1 to " +
+                             std::to_string(kMostTokens) + "; a question has to be in quotes");
+  }
+  return static_cast<int>(count);
+}
+
+int run(int argc, char **argv) {
   double share = 1;
   const bool single = argc > 1 && std::string(argv[1]) == "--single";
   if (single) argc--, argv++;
   if (argc > 2 && std::string(argv[1]) == "--share") {
-    share = std::stod(argv[2]);
-    if (!(share > 0 && share <= 1)) throw std::runtime_error("a share is between 0 and 1");
+    char *end = nullptr;
+    share = std::strtod(argv[2], &end);
+    if (end == argv[2] || *end != 0 || !(share > 0 && share <= 1)) {
+      throw std::runtime_error("--share needs a number above 0 and up to 1, for example 0.5");
+    }
     argc -= 2, argv += 2;
   }
   const std::string what = argc > 1 ? argv[1] : "";
   const auto has = [&](std::initializer_list<int> counts) {
     return std::find(counts.begin(), counts.end(), argc) != counts.end();
   };
+  if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
   if (!(what == "ask" && has({4, 5})) && !(what == "tokens" && has({4})) &&
       !(what == "scores" && has({6, 7})) && !(what == "write" && has({5, 7})) &&
       !(what == "compare" && argc >= 5) && !(what == "drop" && has({3}))) {
-    std::fprintf(stderr, "usage: rowhide [--share S] ask MODEL QUESTION [COUNT]\n"
+    std::fprintf(stderr, "usage: rowhide [--share S] ask MODEL \"QUESTION\" [COUNT]\n\n"
+                         "MODEL is a GGUF file, and COUNT the most tokens of the answer (1024).\n"
+                         "S is the share of the experts that stays in memory (1, all of them).\n\n"
+                         "For the tests, see src/main.cpp:\n"
                          "       rowhide tokens MODEL TEXT\n"
                          "       rowhide [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
                          "       rowhide [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
@@ -216,11 +260,14 @@ int main(int argc, char **argv) try {
   }
   if (what == "ask") {
     const rowhide::Tokenizer tokenizer(file);
+    if (tokenizer.size() < file.tensor("token_embd.weight").shape[1]) {
+      throw std::runtime_error("the model has more words than its table");
+    }
     const std::vector<int> question = tokenizer.question(argv[3]);
-    const int count = argc == 5 ? std::atoi(argv[4]) : 1024;
-    if (count < 1) throw std::runtime_error("nothing to write");
+    const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
     wait_for_turn();
+    warn_of_memory(file, share);
     const rowhide::Weights weights(gpu, file, share);
     Model model(weights, static_cast<int>(question.size()) + count + 1);
     ask(model, tokenizer, question, count);
@@ -229,11 +276,11 @@ int main(int argc, char **argv) try {
   const std::vector<std::vector<int>> texts = texts_in(argv[3]);
   size_t longest = 0;
   for (const std::vector<int> &text : texts) longest = std::max(longest, text.size());
-  const int count = what == "write" ? std::atoi(argv[4]) : 0;
-  if (what == "write" && count < 1) throw std::runtime_error("nothing to write");
+  const int count = what == "write" ? count_in(argv[4]) : 0;
   Gpu gpu;
   const double start = now_ms();
   wait_for_turn();
+  warn_of_memory(file, share);
   const rowhide::Weights weights(gpu, file, share);
   const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
@@ -269,6 +316,14 @@ int main(int argc, char **argv) try {
   }
   if (!out.flush() || !trace.flush()) throw std::runtime_error("cannot write the scores");
   return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+  const int code = run(argc, argv);
+  if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("cannot print");
+  return code;
 } catch (const std::exception &error) {
   std::fprintf(stderr, "%s\n", error.what());
   return 1;

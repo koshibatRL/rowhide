@@ -80,13 +80,12 @@ struct Model::Inside {
     return found;
   }
   // The sizes have to be those that the settings of the file promise, because the kernels rely on
-  // them. A size of 0 may be any.
+  // them.
   const Tensor &tensor(const std::string &name, int width, int rows, int count = 1) {
     const Tensor *found = find(name);
     if (found == nullptr) throw std::runtime_error(file.path() + ": no tensor " + name);
     const auto &sizes = found->shape;
-    if ((width != 0 && sizes[0] != width) || (rows != 0 && sizes[1] != rows) ||
-        sizes[2] != count || sizes[3] != 1) {
+    if (sizes[0] != width || sizes[1] != rows || sizes[2] != count || sizes[3] != 1) {
       throw std::runtime_error(file.path() + ": " + name + " has an unusual size");
     }
     return *found;

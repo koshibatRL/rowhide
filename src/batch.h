@@ -17,6 +17,7 @@ struct Batch {
   static constexpr int kMost = 4096;  // tokens at once
   static constexpr int kChunk = 512;  // of them, in the stages that need much memory for each
 
+  static bool can(const Shape &shape);  // whether there are kernels for such a model
   explicit Batch(Model::Inside &model);
 
   // The model reads the tokens, up to kMost of them. The scores are those after the last one.
@@ -36,6 +37,7 @@ struct Batch {
     float weight;
   };
 
+  static int16_t together(int shared_by, int head_width);
   Step make(const std::string &name, std::vector<Constant> constants,
             std::initializer_list<Place> places);
   void push(Step step, bool waits);

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <stdexcept>
 #include <string_view>
 
 #include "reader.h"
@@ -14,7 +16,8 @@ Shape shape_of(const Gguf &file) {
   if (name != "lfm2moe" && name != "minicpm5_moe") {
     throw std::runtime_error("we do not know models of the kind " + name);
   }
-  const auto key = [&](const char *what) { return name + "." + what; };
+  std::set<std::string> known;  // settings
+  const auto key = [&](const char *what) { return *known.insert(name + "." + what).first; };
   const auto fail = [&](const std::string &what) {
     throw std::runtime_error(file.path() + ": the setting " + what + " has an unusual value");
   };
@@ -57,6 +60,13 @@ Shape shape_of(const Gguf &file) {
     s.heads_kv.push_back(static_cast<int>(each));
   }
   if (s.heads_kv.size() == 1) s.heads_kv.resize(static_cast<size_t>(s.layers), s.heads_kv[0]);
+  // The kernels take a vector of up to 8192 numbers for a norm. The other limits only keep the
+  // products of these numbers small enough for an int.
+  constexpr int kWidest = 8192, kMost = 1 << 20;
+  if (s.width > kWidest || int64_t{s.heads} * s.head_width > kMost || s.hidden > kMost ||
+      s.expert_hidden > kMost) {
+    throw std::runtime_error(file.path() + ": the model is too wide");
+  }
   if (static_cast<int>(s.heads_kv.size()) != s.layers || s.experts > MOST_EXPERTS ||
       s.used < 1 || s.used > s.experts || s.used + s.shared_expert > MOST_CHOSEN ||
       s.dense_layers < 0 || s.dense_layers > s.layers || s.width < 1 || s.words < 1) {
@@ -68,6 +78,12 @@ Shape shape_of(const Gguf &file) {
   must_be("vocab_size", s.words);
   must_be("shortconv.l_cache", 3);
   must_be("expert_weights_norm", 1);
+  // Another setting may change the calculation, for example one that stretches the positions.
+  for (const std::string &each : file.settings()) {
+    if (each.rfind(name + ".", 0) == 0 && known.count(each) == 0) {
+      throw std::runtime_error(file.path() + ": we do not know the setting " + each);
+    }
+  }
   return s;
 }
 
@@ -78,6 +94,12 @@ const char *suffix(Format format) {
     case Format::kF32: return "_f32";
     default: throw std::runtime_error("there is no kernel for the format of a matrix");
   }
+}
+
+std::string gigabytes(size_t bytes) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(bytes) / 1e9);
+  return text;
 }
 
 uint32_t groups(int64_t rows, int per_group) {
@@ -395,7 +417,12 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   // and in 2 of 3 trials a token took almost twice as long.
   drop_from_cache(file.path());
   store_start = blocks(used_bytes);
-  memory = gpu.allocate(store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup)));
+  const size_t bytes = store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup));
+  if (bytes > gpu.most_memory()) {
+    throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
+                             gigabytes(gpu.most_memory()) + "; try a smaller --share");
+  }
+  memory = gpu.allocate(bytes);
 
   reader = std::make_unique<Reader>(file.path(), Reader::Setup{});
   Pending pending;  // stays until nothing is on its way any more
@@ -474,7 +501,7 @@ void Model::read(int token) {
 
 void Model::read(std::span<const int> tokens, std::vector<std::vector<char>> *traces) {
   Inside &in = *inside_;
-  if (tokens.size() < 2) {
+  if (tokens.size() < 2 || !Batch::can(in.shape)) {
     for (const int token : tokens) {
       read(token), wait();
       if (traces) traces->push_back(trace());

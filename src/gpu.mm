@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <deque>
@@ -126,6 +127,11 @@ Memory Gpu::allocate(size_t bytes) {
   }
 }
 
+size_t Gpu::most_memory() const {
+  const id<MTLDevice> device = inside_->device;
+  return std::min<size_t>(device.maxBufferLength, device.recommendedMaxWorkingSetSize);
+}
+
 Kernel Gpu::kernel(const std::string &name, const std::vector<Constant> &constants, int library) {
   Inside &in = *inside_;
   std::string key = std::to_string(library) + ' ' + name;
@@ -198,12 +204,13 @@ uint64_t Gpu::submit(std::span<const Step> steps) {
     [commands encodeSignalEvent:in.done value:in.count + 1];
     [commands commit];
     in.sent.push_back(commands);
+    in.count++;
     if (in.sent.size() > kKept) {
-      in.check(in.count + 1 - kKept, true);
+      in.check(in.count - kKept, true);
       in.sent.pop_front();
     }
   }
-  return ++in.count;
+  return in.count;
 }
 
 void Gpu::wait(uint64_t number) {

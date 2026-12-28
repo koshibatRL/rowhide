@@ -66,7 +66,8 @@ size_t row_bytes(Format format, int64_t weights) {
     case Format::kQ4K: block = 256, bytes = 144; break;
     case Format::kQ6K: block = 256, bytes = 210; break;
     default:
-      throw std::runtime_error("unknown format " + std::to_string(static_cast<uint32_t>(format)));
+      throw std::runtime_error("unknown format " + std::to_string(static_cast<uint32_t>(format)) +
+                               "; only files in Q4_K_M work");
   }
   if (weights < 0 || weights % block != 0) throw std::runtime_error("a row ends within a block");
   if (weights >> 40 != 0) throw std::runtime_error("a row is too long");
@@ -178,6 +179,12 @@ const Tensor &Gguf::tensor(const std::string &name) const {
 }
 
 bool Gguf::has(const std::string &key) const { return settings_.count(key) > 0; }
+
+std::vector<std::string> Gguf::settings() const {
+  std::vector<std::string> names;
+  for (const auto &each : settings_) names.push_back(each.first);
+  return names;
+}
 
 const Gguf::Value &Gguf::value(const std::string &key) const {
   const auto found = settings_.find(key);

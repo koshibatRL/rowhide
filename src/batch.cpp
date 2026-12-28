@@ -112,6 +112,21 @@ void Batch::add(Place to, Place what) {
   push(step, true);
 }
 
+// How many heads a threadgroup calculates. All of them use the same key, and each simdgroup, which
+// has 32 numbers of each head, needs as many of them as the others for the softmax. 0: impossible.
+int16_t Batch::together(int shared_by, int head_width) {
+  for (const int16_t heads : {int16_t{4}, int16_t{2}}) {
+    if (shared_by % heads == 0 && heads % (head_width / 32) == 0) return heads;
+  }
+  return 0;
+}
+
+bool Batch::can(const Shape &s) {
+  return s.experts % 32 == 0 && std::all_of(s.heads_kv.begin(), s.heads_kv.end(), [&](int kv) {
+    return kv == 0 || together(s.heads / kv, s.head_width) > 0;
+  });
+}
+
 void Batch::attention(int layer, Place g) {
   const Shape &s = in.shape;
   const std::string name = "blk." + std::to_string(layer) + ".";
@@ -139,14 +154,13 @@ void Batch::attention(int layer, Place g) {
   turn(0, q, kept.places[0], weights("attn_q_norm.weight"));
   turn(1, k, kept.places[0], weights("attn_k_norm.weight"));
   turn(2, v, kept.places[1], x);
-  constexpr int16_t kHeads = 4;  // in a threadgroup; all use the same key
-  if (numbers.shared_by % kHeads != 0) throw std::runtime_error("too few queries for a key");
-  Step step = make("attend_many_" + std::to_string(width), {{AS_GATE, s.gated}, {AS_BLOCKS, kHeads}},
+  const int16_t blocks = together(s.heads / heads_kv, width);
+  Step step = make("attend_many_" + std::to_string(width), {{AS_GATE, s.gated}, {AS_BLOCKS, blocks}},
                    {q, kept.places[0], kept.places[1], gates, out});
   step.set_numbers(numbers);
-  step.groups_x = static_cast<uint32_t>(s.heads / kHeads), step.groups_y = groups(n, 8);
+  step.groups_x = static_cast<uint32_t>(s.heads / blocks), step.groups_y = groups(n, 8);
   step.threads = static_cast<uint32_t>(width);  // a simdgroup for 32 numbers
-  step.group_memory = static_cast<uint32_t>(kHeads * (width / 32 * 8 * 32 + 64 + 8)) * sizeof(float);
+  step.group_memory = static_cast<uint32_t>(blocks * (width / 32 * 8 * 32 + 64 + 8)) * sizeof(float);
   push(step, true);
   product(in.file.tensor(name + "attn_output.weight"), out, delta, true);
   add(sum, delta);

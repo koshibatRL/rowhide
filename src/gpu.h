@@ -64,6 +64,7 @@ class Gpu {
   Gpu &operator=(const Gpu &) = delete;
 
   Memory allocate(size_t bytes);
+  size_t most_memory() const;  // bytes that one call of allocate can give at most
 
   // A set of kernels from other source code than that of the program, for comparisons. Returns a
   // number for kernel(); 0 are the kernels of the program.
