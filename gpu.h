@@ -38,7 +38,7 @@ struct Constant {
 
 // A kernel together with everything it needs. Buffer 0 holds the numbers, then follow the places.
 struct Step {
-  static constexpr size_t kMostNumbers = 48, kMostPlaces = 8;
+  static constexpr size_t kMostNumbers = 48, kMostPlaces = 9;
 
   Kernel kernel;
   bool waits = true;  // for all steps before this one
@@ -74,7 +74,11 @@ class Gpu {
   uint64_t submit(std::span<const Step> steps);
 
   // Until the GPU has finished. The CPU core stays awake, because the GPU is faster meanwhile.
+  // Throws std::runtime_error if the GPU has failed, but may notice it only at the next call.
   void wait(uint64_t number);
+
+  // Until the GPU has finished everything. Throws std::runtime_error if any of it has failed.
+  void finish();
 
   double seconds(uint64_t number) const;  // that the GPU took; only of the last few
 

@@ -1,41 +1,40 @@
 """Does the engine still calculate what the model says? No change goes in that does not pass this.
 
-The engine reads texts one token at a time. A slow program (tests/reference.cpp) does the same in
-double precision, with the experts that the engine chose, and compares. The engine passes if
-  - the scores of all words differ by at most ERROR (sum of squared differences over the squares),
-  - no expert that it left out is better than one that it chose by more than CHOICE,
-  - it writes, several tokens ahead of the CPU, the same tokens that it finds best one by one, and
-  - it finds the same numbers again, bit for bit, when it runs twice.
-With --mutants, it breaks the kernels in many small ways instead, and each of them has to fail.
+    python gate.py [--all | --mutants [--file FILE]] [MODEL.gguf ...]
 
-    python engine/gate.py [--mutants] [MODEL.gguf ...]
+Without models, it takes those in the folder models/. The engine reads texts one token at a time.
+For some of the tokens (with --all, for each), a slow program in double precision checks the
+result, see tests/reference.cpp. Then the engine goes on writing. It passes if
+  - the errors of the scores and of what it keeps for later tokens are below LIMITS,
+  - it never leaves an expert out that is better than a chosen one by more than the limit,
+  - it writes, several tokens ahead of the CPU, the same tokens that it finds best one by one, and
+    ends with the same numbers, bit for bit, and
+  - it finds the same numbers, bit for bit, when the texts come in another order, only a part of the
+    experts fits into memory, and the SSD has to bring the others.
+With --mutants, it breaks the engine in many small ways instead, and each of them has to fail.
 """
 
 import argparse
-import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from array import array
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import BinaryIO
 
 HERE = Path(__file__).resolve().parent
-BUILD = HERE.parent / "build" / "engine"
-ENGINE, REFERENCE = BUILD / "engine", BUILD / "reference"
-KNOWN = BUILD / "known"  # what the reference found, for the choices of experts that it was given
-MODELS = [
-    HERE.parent / "build" / "models" / name / f"{name}-Q4_K_M.gguf"
-    for name in ("LFM2.5-8B-A1B", "MiniCPM5-15B-A2.5B")
-]
-TEXTS = sorted((HERE / "tests" / "texts").glob("*.txt"))
+REFERENCE = HERE / "build" / "reference"
+TEXTS = sorted((HERE / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest error of the first version was 1.4e-6, and its worst choice 1.4e-5.
-ERROR, CHOICE = 1e-5, 1e-4
-WRITTEN = 100  # tokens
+# The largest values of a good engine so far are 3e-11, 0 and 5e-11.
+LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
+AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
+WRITTEN = 50  # tokens
+SHARE = 0.25  # of the experts in memory
 
 
 @dataclass(frozen=True)
@@ -43,6 +42,8 @@ class Mutant:
     name: str
     old: str
     new: str
+    file: str = "kernels.metal"
+    writes: bool = False  # it only shows when the engine writes ahead or needs the SSD
 
 
 MUTANTS = [
@@ -56,7 +57,7 @@ MUTANTS = [
     Mutant("one expert missing", "i < n_chosen*n", "i < (n_chosen - 1)*n"),
     Mutant("no bias", "left[i] + p[i] : NEVER", "p[i] : NEVER"),
     Mutant("SiLU without its gate", "/(1 + exp(-sums[0][i]))", ""),
-    Mutant("a wrong rotation", "-1.0f/D*(2*n)", "-1.0f/D*(2*n + 1)"),
+    Mutant("a wrong rotation", "turns[args.at*(D/2) + n]", "turns[args.at*(D/2) + (n ^ 1)]"),
     Mutant("the key is not kept", "[lane] = new_k;", "[lane] = 0;"),
     Mutant("the value is not kept", "[lane] = new_v;", "[lane] = 0;"),
     Mutant("only 64 rows of the cache", "while (j0 < rows)", "while (j0 < min(rows, 64))"),
@@ -67,163 +68,247 @@ MUTANTS = [
     Mutant("the state stays", "state[j] = float2(s[1], now);", ""),
     Mutant("the state is mixed up", "s[0]*t[0] + s[1]*t[1]", "s[1]*t[0] + s[0]*t[1]"),
     Mutant("a gate that is always open", "if (gated) t *= 1/(1 + exp(-gate));", ""),
+    Mutant("no fence", "[encoder waitForFence:in.fence];", "", "gpu.mm", True),
+    Mutant("no barriers", "if (step.waits) [encoder", "if (false) [encoder", "gpu.mm"),
+    Mutant(
+        "the angles drift",
+        "static_cast<double>(at) * step",
+        "static_cast<double>(at) * step * 1.0000003",
+        "model.cpp",
+    ),
+    Mutant("the position is late", "numbers.at = length;", "numbers.at = length / 2;", "model.cpp"),
+    Mutant(
+        "a text keeps the old state",
+        "if (!each.per_token) std::memset",
+        "if (false) std::memset",
+        "model.cpp",
+        True,
+    ),
+    Mutant(
+        "the old places of experts",
+        "chosen[i].down = unit(2);",
+        "chosen[i].down = unit(1);",
+        "model.cpp",
+        True,
+    ),
+    Mutant(
+        "no waiting for the SSD",
+        "if (Reader::wait(slot.pending",
+        "if (true || Reader::wait(slot.pending",
+        "store.cpp",
+        True,
+    ),
+    Mutant("the wrong expert goes", "= experts[i];", "= experts[0];", "store.cpp", True),
 ]
 
 
-def tokens_of(model: Path) -> list[str]:
-    """One line of ids for each text."""
-    lines = [
-        subprocess.run(
-            [ENGINE, "tokens", model, text], check=True, capture_output=True, text=True
-        ).stdout.strip()
-        for text in TEXTS
-    ]
-    if not lines:
+@dataclass(frozen=True)
+class Version:
+    """An engine, and other kernels than its own, if any."""
+
+    program: Path = HERE / "build" / "engine"
+    kernels: Path | None = None
+
+
+def make(folder: Path, *targets: str) -> None:
+    """Brings programs up to date with their sources."""
+    jobs = f"-j{os.cpu_count() or 1}"
+    done = subprocess.run(
+        ["make", "-s", jobs, *targets], cwd=folder, capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"make failed: {done.stderr}")
+
+
+def broken(mutant: Mutant, folder: Path) -> Version:
+    source = (HERE / mutant.file).read_text()
+    if source.count(mutant.old) == 0:
+        raise RuntimeError(f"nothing to break for: {mutant.name}")
+    changed = source.replace(mutant.old, mutant.new)
+    if mutant.file == "kernels.metal":
+        kernels = folder / "kernels"
+        kernels.write_text((HERE / "shared.h").read_text() + changed)
+        return Version(kernels=kernels)
+    copy = folder / "copy"  # with what is already built, so that only the changed file is new
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(HERE, copy, ignore=shutil.ignore_patterns("models", ".git", "o", "known"))
+    (copy / mutant.file).write_text(changed)
+    make(copy, "build/engine")
+    return Version(copy / "build" / "engine")
+
+
+class EngineError(Exception):
+    pass
+
+
+def engine(version: Version, *arguments: str | Path) -> str:
+    environment = {name: value for name, value in os.environ.items() if name != "ENGINE_KERNELS"}
+    if version.kernels:
+        environment["ENGINE_KERNELS"] = str(version.kernels)
+    done = subprocess.run(
+        [version.program, *arguments], capture_output=True, text=True, env=environment
+    )
+    if done.returncode != 0:
+        raise EngineError(f"the engine failed: {done.stderr}")
+    return done.stdout
+
+
+def tokens_of(model: Path) -> list[list[int]]:
+    texts = [engine(Version(), "tokens", model, text) for text in TEXTS]
+    if not texts:
         raise RuntimeError("no texts")
-    return lines
+    return [[int(token) for token in text.split()] for text in texts]
 
 
 def run(
-    model: Path, texts: list[str], folder: Path, kernels: str | None
-) -> tuple[bytes, list[str]]:
-    """The scores for all tokens of all texts, and the experts, one item for each text."""
-    tokens, scores, experts = (folder / name for name in ("tokens", "scores", "experts"))
-    tokens.write_text("\n".join(texts) + "\n")
-    environment = dict(os.environ)
-    if kernels is not None:
-        (folder / "kernels").write_text(kernels)
-        environment["ENGINE_KERNELS"] = str(folder / "kernels")
-    subprocess.run(
-        [ENGINE, "scores", model, tokens, scores, experts],
-        check=True,
-        capture_output=True,
-        env=environment,
-    )
-    lines = experts.read_text().splitlines()
-    counts = [len(text.split()) for text in texts]
-    layers = len(lines) // sum(counts)
-    each, at = [], 0
-    for count in counts:
-        each.append("\n".join(lines[at : at + count * layers]) + "\n")
-        at += count * layers
-    return scores.read_bytes(), each
+    version: Version,
+    model: Path,
+    texts: list[list[int]],
+    folder: Path,
+    wanted: list[list[int]] | None = None,
+    share: float = 1,
+) -> list[tuple[bytes, bytes]]:
+    """For each text, the scores of the engine at the positions wanted (or all), and the trace."""
+    tokens, places, scores, trace = (folder / name for name in ("tokens", "places", "s", "t"))
+    write_lines(tokens, texts)
+    write_lines(places, wanted or [list(range(len(text))) for text in texts])
+    engine(version, "--share", str(share), "scores", model, tokens, scores, trace, places)
+    with scores.open("rb") as a, trace.open("rb") as b:
+        return list(zip(pieces(a, wanted or texts), pieces(b, texts), strict=True))
 
 
-def errors(ours: bytes, theirs: bytes, count: int) -> list[float]:
-    a, b = array("f", ours), array("f", theirs)
-    words = len(b) // count
-    found = []
-    for i in range(count):
-        x, y = a[i * words : (i + 1) * words], b[i * words : (i + 1) * words]
-        apart = sum((p - q) ** 2 for p, q in zip(x, y, strict=True))
-        found.append(apart / sum(q * q for q in y))
-    return found
+def write_lines(path: Path, lines: list[list[int]]) -> None:
+    path.write_text("".join(" ".join(map(str, line)) + "\n" for line in lines))
 
 
-def judge(model: Path, text: str, ours: bytes, experts: str, folder: Path) -> dict[str, Any]:
-    """The verdict of the reference, from its memory if it has seen these choices before."""
-    key = hashlib.sha256(
-        json.dumps([model.name, model.stat().st_size, text, experts]).encode()
-        + REFERENCE.read_bytes()
-    ).hexdigest()[:24]
-    known, verdict = KNOWN / f"{key}.f32", KNOWN / f"{key}.json"
-    if verdict.exists():
-        found: dict[str, Any] = json.loads(verdict.read_text())
-        found["errors"] = errors(ours, known.read_bytes(), len(text.split()))
-    else:
-        (folder / "text").write_text(text)
-        (folder / "ours").write_bytes(ours)
-        (folder / "chosen").write_text(experts)
-        files = [folder / name for name in ("text", "ours", "chosen", "theirs")]
-        out = subprocess.run(
-            [REFERENCE, model, *files, str(ERROR), str(CHOICE)],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        found = json.loads(out)
-        if found["good"]:
-            KNOWN.mkdir(parents=True, exist_ok=True)
-            known.write_bytes((folder / "theirs").read_bytes())
-            verdict.write_text(out)
-    found["good"] = max(found["errors"]) <= ERROR and found["worst"] <= CHOICE
-    return found
+def pieces(file: BinaryIO, lines: list[list[int]]) -> list[bytes]:
+    """The parts of a file that belong to each line, if every item has the same size."""
+    size = Path(file.name).stat().st_size // sum(map(len, lines))
+    return [file.read(size * len(line)) for line in lines]
 
 
-def check(model: Path, texts: list[str], folder: Path, kernels: str | None = None) -> bool:
-    scores, experts = run(model, texts, folder, kernels)
-    size = len(scores) // sum(len(text.split()) for text in texts)
-    at, good = 0, True
-    for number, (text, chosen) in enumerate(zip(texts, experts, strict=True)):
-        count = len(text.split())
-        found = judge(model, text, scores[at : at + count * size], chosen, folder)
-        at += count * size
-        good = good and found["good"]
+def positions(length: int, everything: bool) -> list[int]:
+    if everything:
+        return list(range(length))
+    near = {at + step for at in AROUND for step in (-1, 0, 1)} | {2, length - 1}
+    return sorted(at for at in near if 0 <= at < length)
+
+
+def check(
+    version: Version, model: Path, texts: list[list[int]], folder: Path, everything: bool
+) -> bool:
+    """Lets the reference check the engine. Stops at the first token that is wrong."""
+    good = True
+    for path, text in zip(TEXTS, texts, strict=True):  # a broken engine fails at a short one
+        wanted = positions(len(text), everything)
+        [ours] = run(version, model, [text], folder, [wanted])
+        files = [folder / name for name in ("text", "ours", "did")]
+        files[0].write_text(" ".join(map(str, text)))
+        files[1].write_bytes(ours[0])
+        files[2].write_bytes(ours[1])
+        worst = dict.fromkeys(LIMITS, 0.0)
+        count = 0
+        with subprocess.Popen(
+            [REFERENCE, model, *files, *map(str, wanted)], stdout=subprocess.PIPE, text=True
+        ) as program:
+            assert program.stdout is not None
+            for line in program.stdout:
+                row = json.loads(line)
+                count += 1
+                worst = {name: max(value, row[name]) for name, value in worst.items()}
+                good = all(row[name] <= limit for name, limit in LIMITS.items())
+                if not good:
+                    program.kill()
+                    break
+        good = good and count == len(wanted) and program.returncode == 0
         print(
-            f"    {TEXTS[number].stem}: {len(found['errors'])} of {count} tokens, error"
-            f" {max(found['errors']):.1e}, worst choice {found['worst']:.1e}",
-            "ok" if found["good"] else "WRONG",
+            f"    {path.stem}: {count} of {len(text)} tokens checked,",
+            ", ".join(f"{name} {value:.1e}" for name, value in worst.items()),
+            "ok" if good else "WRONG",
             flush=True,
         )
         if not good:
-            return False
+            break
     return good
 
 
-def check_writing(model: Path, texts: list[str], folder: Path) -> bool:
-    """Writes ahead of the CPU, then reads what it wrote one by one, twice."""
-    (folder / "tokens").write_text("\n".join(texts) + "\n")
-    out = subprocess.run(
-        [ENGINE, "write", model, folder / "tokens", str(WRITTEN)],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+def check_writing(version: Version, model: Path, texts: list[list[int]], folder: Path) -> bool:
+    """Writes ahead of the CPU, then reads that one by one, then in another way with less memory."""
+    files = [folder / name for name in ("tokens", "scores", "trace")]
+    write_lines(files[0], texts)
+    out = engine(version, "write", model, files[0], str(WRITTEN), *files[1:])
     written = [json.loads(line)["tokens"] for line in out.splitlines()]
-    longer = [
-        f"{text} {' '.join(map(str, more))}" for text, more in zip(texts, written, strict=True)
-    ]
-    first, chosen = run(model, longer, folder, None)
-    again, chosen_again = run(model, longer, folder, None)
-    twice = first == again and chosen == chosen_again
-    scores = array("f", first)
-    words = len(scores) // sum(len(text.split()) for text in longer)
-    same = at = 0
-    for text, more in zip(texts, written, strict=True):
-        at += len(text.split())
-        for i, token in enumerate(more):
-            row = scores[(at + i - 1) * words : (at + i) * words]
-            same += row[token] == max(row)
-        at += len(more)
+    longer = [text + more for text, more in zip(texts, written, strict=True)]
+    ends = [path.read_bytes() for path in files[1:]]
+    first = run(version, model, longer, folder)
+    best = 0
+    for text, more, (raw, _) in zip(texts, written, first, strict=True):
+        scores = array("f", raw)
+        words = len(scores) // (len(text) + len(more))
+        for i, token in enumerate(more, len(text) - 1):
+            row = scores[i * words : (i + 1) * words]
+            best += row[token] == max(row)
     total = WRITTEN * len(texts)
-    print(f"    writes the best token {same} of {total} times;", end="")
-    print(" the same numbers twice" if twice else " OTHER NUMBERS the second time", flush=True)
-    return same == total and twice
+    parts = [
+        b"".join(
+            each[-(len(each) // len(text)) :] for each, text in zip(all_of, longer, strict=True)
+        )
+        for all_of in zip(*first, strict=True)
+    ]
+    good = best == total and parts == ends
+    print(f"    writes the best token {best} of {total} times,", end=" ")
+    print("ends with the same bits" if parts == ends else "ENDS WITH OTHER NUMBERS", end=" ")
+    print("ok" if good else "WRONG", flush=True)
+    if not good:
+        return False
+    good = run(version, model, longer[::-1], folder, share=SHARE)[::-1] == first
+    print(f"    {SHARE:.0%} of the experts in memory, texts in another order:", end=" ")
+    print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
+    return good
+
+
+def passes(
+    version: Version, model: Path, texts: list[list[int]], folder: Path, only: str, everything: bool
+) -> bool:
+    short = [text[:60] for text in texts]
+    try:
+        good = only == "writing" or check(version, model, texts, folder, everything)
+        return good and (only == "reading" or check_writing(version, model, short, folder))
+    except EngineError as error:
+        print("   ", str(error).strip(), "WRONG", flush=True)
+        return False
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
     parser.add_argument("--mutants", action="store_true")
-    parser.add_argument("models", nargs="*", type=Path, default=MODELS)
+    parser.add_argument("--file", help="only the mutants of this file; several with commas")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("models", nargs="*", type=Path)
     options = parser.parse_args()
-    source = "".join((HERE / name).read_text() for name in ("shared.h", "kernels.metal"))
+    models = options.models or sorted(HERE.glob("models/*/*-Q4_K_M.gguf"))
+    if not models:
+        parser.error("no models")
+    make(HERE, "build/engine", "build/reference")
     good = True
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         caught: dict[str, bool] = {}
-        for model in options.models:
+        for model in models:
             texts = tokens_of(model)
             if not options.mutants:
-                print(f"== {model.name}")
-                good = check(model, texts, folder) and check_writing(model, texts, folder) and good
+                print(f"== {model.name}", flush=True)
+                good = passes(Version(), model, texts, folder, "", options.all) and good
                 continue
             for mutant in MUTANTS:
-                if source.count(mutant.old) == 0:
-                    raise RuntimeError(f"nothing to break for: {mutant.name}")
-                print(f"== {model.name}, {mutant.name}")
-                broken = source.replace(mutant.old, mutant.new)
-                found = not check(model, texts, folder, broken)
-                caught[mutant.name] = caught.get(mutant.name, False) or found
+                if options.file and mutant.file not in options.file.split(","):
+                    continue
+                if caught.get(mutant.name):
+                    continue  # one model is enough
+                print(f"== {model.name}, {mutant.name}", flush=True)
+                only = "writing" if mutant.writes else "reading"
+                version = broken(mutant, folder)
+                caught[mutant.name] = not passes(version, model, texts, folder, only, False)
         if options.mutants:
             missed = [name for name, found in caught.items() if not found]
             print(f"{len(caught) - len(missed)} of {len(caught)} mutants caught; missed:", missed)

@@ -389,6 +389,7 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
                    device half *keys [[buffer(4)]], device half *values [[buffer(5)]],
                    device const float *gq [[buffer(6)]],  // weights of the norm, or the gate
                    device const float *gk [[buffer(7)]], device float *to [[buffer(8)]],
+                   device const float2 *turns [[buffer(9)]],  // cosines and sines for each position
                    threadgroup float *shared [[threadgroup(0)]],
                    uint group [[threadgroup_position_in_grid]],
                    ushort lane [[thread_index_in_simdgroup]],
@@ -426,9 +427,8 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
     const short n = lane + 32*j;
     if (which <= NQ) {
       y[j] *= scale*w[j]*(which < NQ ? args.scale : 1.0f);
-      float c;
-      const float s = sincos((float)args.at*pow(args.base, -1.0f/D*(2*n)), c);
-      y[j] = float2(y[j][0]*c - y[j][1]*s, y[j][0]*s + y[j][1]*c);
+      const float2 t = turns[args.at*(D/2) + n];
+      y[j] = float2(y[j][0]*t[0] - y[j][1]*t[1], y[j][0]*t[1] + y[j][1]*t[0]);
     }
     if (sg < NQ + 2) shared[which*D + n] = y[j][0], shared[which*D + n + D/2] = y[j][1];
   }

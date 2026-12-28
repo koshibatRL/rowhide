@@ -1,15 +1,21 @@
 // The engine on the command line.
 //   engine tokens MODEL TEXT                 prints the tokens of a file with a text
-//   engine scores MODEL TOKENS OUT EXPERTS   reads the tokens one at a time, writes the scores of
-//                                            all words after each of them as floats, and the experts
-//                                            that each layer chose
-//   engine write MODEL TOKENS COUNT          goes on with the most likely tokens, prints them and
-//                                            the time
+//   engine scores MODEL TOKENS SCORES TRACE [POSITIONS]   reads the tokens one at a time, writes
+//                                            the scores of all words after each of them as floats,
+//                                            and what else is needed to check them (Model::trace).
+//                                            Positions: a file like TOKENS, for fewer scores
+//   engine write MODEL TOKENS COUNT [SCORES TRACE]   goes on with the most likely tokens, prints
+//                                            them and the time, and writes the same as above, but
+//                                            only for the last token
 //   engine compare MODEL TOKENS ROUNDS [KERNELS ...]   which kernels are the fastest? The first are
 //                                            those of the program, the others are source files; the
 //                                            text is the first one in TOKENS
+// With --share S before all that, only a share S of the experts stays in memory (0 to 1).
 // TOKENS is a file with the ids of the tokens, separated by spaces, one text per line.
 #include <mach/mach_time.h>
+
+#include <fcntl.h>
+#include <sys/file.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -51,19 +57,28 @@ std::vector<std::vector<int>> texts_in(const std::string &path) {
   return texts;
 }
 
-void scores(Model &model, const std::vector<int> &tokens, std::ofstream &out,
-            std::ofstream &chosen) {
+// The scores of all words, and what the last token did.
+void put_scores(const Model &model, std::ofstream &out) {
+  out.write(reinterpret_cast<const char *>(model.scores()),
+            static_cast<std::streamsize>(sizeof(float)) * model.words());
+}
+void put_trace(const Model &model, std::ofstream &out) {
+  const std::vector<char> did = model.trace();
+  out.write(did.data(), static_cast<std::streamsize>(did.size()));
+}
+
+// Only the scores after the tokens at some positions; none named: after all.
+void scores(Model &model, const std::vector<int> &tokens, const std::vector<int> &positions,
+            std::ofstream &out, std::ofstream &trace) {
   model.forget();
   for (const int token : tokens) {
     model.read(token);
     model.wait();
-    out.write(reinterpret_cast<const char *>(model.scores()),
-              static_cast<std::streamsize>(sizeof(float)) * model.words());
-    for (int layer = 0; layer < model.layers(); layer++) {
-      for (const int expert : model.experts(layer)) chosen << expert << ' ';
-      chosen << '\n';
-    }
+    const auto here = std::find(positions.begin(), positions.end(), model.length() - 1);
+    if (positions.empty() || here != positions.end()) put_scores(model, out);
+    put_trace(model, trace);
   }
+  model.finish();
 }
 
 void write(Model &model, const std::vector<int> &tokens, int count) {
@@ -78,6 +93,7 @@ void write(Model &model, const std::vector<int> &tokens, int count) {
   }
   model.wait();
   const double end = now_ms();
+  model.finish();
   std::printf("{\"read_ms\": %.3f, \"write_ms\": %.3f, \"gpu_ms\": %.3f, \"tokens\": [",
               (read - start) / static_cast<double>(tokens.size()), (end - read) / count,
               model.gpu_seconds() * 1e3);
@@ -87,13 +103,29 @@ void write(Model &model, const std::vector<int> &tokens, int count) {
 
 }  // namespace
 
+// Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
+// So each program that loads one waits here for the others. The lock ends with the program.
+void wait_for_turn() {
+  const int file = open("/tmp/one-model-at-a-time.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
+}
+
 int main(int argc, char **argv) try {
+  double share = 1;
+  if (argc > 2 && std::string(argv[1]) == "--share") {
+    share = std::stod(argv[2]);
+    if (!(share > 0 && share <= 1)) throw std::runtime_error("a share is between 0 and 1");
+    argc -= 2, argv += 2;
+  }
   const std::string what = argc > 1 ? argv[1] : "";
-  const int wanted = what == "tokens" ? 4 : what == "write" ? 5 : what == "scores" ? 6 : 0;
-  if (what == "compare" ? argc < 5 : argc != wanted) {
+  const auto has = [&](std::initializer_list<int> counts) {
+    return std::find(counts.begin(), counts.end(), argc) != counts.end();
+  };
+  if (!(what == "tokens" && has({4})) && !(what == "write" && has({5, 7})) &&
+      !(what == "scores" && has({6, 7})) && !(what == "compare" && argc >= 5)) {
     std::fprintf(stderr, "usage: engine tokens MODEL TEXT\n"
-                         "       engine scores MODEL TOKENS OUT EXPERTS\n"
-                         "       engine write MODEL TOKENS COUNT\n"
+                         "       engine [--share S] scores MODEL TOKENS SCORES TRACE [POSITIONS]\n"
+                         "       engine [--share S] write MODEL TOKENS COUNT [SCORES TRACE]\n"
                          "       engine compare MODEL TOKENS ROUNDS [KERNELS ...]\n");
     return 2;
   }
@@ -115,7 +147,8 @@ int main(int argc, char **argv) try {
   if (what == "write" && count < 1) throw std::runtime_error("nothing to write");
   Gpu gpu;
   const double start = now_ms();
-  const engine::Weights weights(gpu, file);
+  wait_for_turn();
+  const engine::Weights weights(gpu, file, share);
   std::fprintf(stderr, "loaded in %.2f s\n", (now_ms() - start) / 1e3);
   if (what == "compare") {
     std::vector<engine::Contender> contenders{{"now", ""}};
@@ -129,13 +162,24 @@ int main(int argc, char **argv) try {
     return engine::compare(weights, contenders, texts[0], std::max(1, std::atoi(argv[4]))) ? 0 : 3;
   }
   Model model(weights, static_cast<int>(longest) + count + 1);
-  if (what == "scores") {
-    std::ofstream out(argv[4], std::ios::binary), chosen(argv[5]);
-    for (const std::vector<int> &text : texts) scores(model, text, out, chosen);
-    if (!out.flush() || !chosen.flush()) throw std::runtime_error("cannot write the scores");
-  } else {
-    for (const std::vector<int> &text : texts) write(model, text, count);
+  std::ofstream out, trace;
+  if (what == "scores" || argc == 7) {
+    const int first = what == "scores" ? 4 : 5;
+    out.open(argv[first], std::ios::binary), trace.open(argv[first + 1], std::ios::binary);
   }
+  if (what == "scores") {
+    const auto positions = argc == 7 ? texts_in(argv[6]) : std::vector<std::vector<int>>();
+    if (argc == 7 && positions.size() != texts.size()) throw std::runtime_error("other positions");
+    for (size_t t = 0; t < texts.size(); t++) {
+      scores(model, texts[t], argc == 7 ? positions[t] : std::vector<int>(), out, trace);
+    }
+  } else {
+    for (const std::vector<int> &text : texts) {
+      write(model, text, count);
+      if (out.is_open()) put_scores(model, out), put_trace(model, trace);
+    }
+  }
+  if (!out.flush() || !trace.flush()) throw std::runtime_error("cannot write the scores");
   return 0;
 } catch (const std::exception &error) {
   std::fprintf(stderr, "%s\n", error.what());

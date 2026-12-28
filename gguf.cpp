@@ -67,6 +67,7 @@ size_t row_bytes(Format format, int64_t weights) {
       throw std::runtime_error("unknown format " + std::to_string(static_cast<uint32_t>(format)));
   }
   if (weights < 0 || weights % block != 0) throw std::runtime_error("a row ends within a block");
+  if (weights >> 40 != 0) throw std::runtime_error("a row is too long");
   return static_cast<size_t>(weights / block) * bytes;
 }
 
