@@ -11,7 +11,8 @@ These changes are missing on purpose, because the model is as good as before:
     the engine calculates the angles for any position
   - a matrix that really is in Q6_K instead of Q4_K, or the other way round: the engine knows both.
     So here the file only claims the other format
-  - an LFM2.5 with an output.weight of its own: without one, it uses the embeddings again
+  - a model without an output.weight, or an LFM2.5 that has one: a model without it uses the
+    embeddings again, by the custom of GGUF
   - an empty table of words, when the engine only writes: it takes and prints numbers of tokens.
     So here it has to turn a text into tokens
   - square matrices with width and rows swapped
@@ -355,7 +356,9 @@ def lfm_ways() -> Iterator[Way]:
             "embedding_length": [0, -1, 255, 512, 1 << 20],
             "feed_forward_length": [0, HIDDEN // 2],
             "expert_feed_forward_length": [0, HIDDEN // 2],
-            "context_length": [0, -1],
+            "shortconv.l_cache": [0, 4],
+            "vocab_size": [0, 1000],
+            "context_length": [0, -1, 3],
         },
     )
     yield from missing(
@@ -417,12 +420,16 @@ def minicpm_ways() -> Iterator[Way]:
             "attention.head_count_kv": [0, -1, 2, 3, 1000],
             "attention.key_length": [0, -1, 64, 127, 1000000],
             "attention.value_length": [0, 64],
-            "context_length": [0, -1],
+            "rope.dimension_count": [0, 64],
+            "rope.freq_base": [0.0, -1.0, math.inf],
+            "attention.layer_norm_rms_epsilon": [0.0, -1.0, math.nan],
+            "expert_weights_scale": [0.0, -1.0, math.nan],
+            "expert_weights_norm": [False],
+            "context_length": [0, -1, 3],
         },
     )
     yield from missing(
         model,
-        "output.weight",
         "output_norm.weight",
         "blk.1.attn_gate.weight",
         "blk.1.ffn_up_shexp.weight",

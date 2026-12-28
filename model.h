@@ -57,7 +57,7 @@ class Model {
 
   // Until the GPU has finished all that was asked for, except for the last few tokens.
   void wait(int except = 0);
-  void finish();  // the same for all, and makes sure that the GPU has not failed
+  void finish();  // the same for all, and makes sure that nothing has failed
   const float *scores() const;  // after the last token
   int written(int at) const;   // the token at a position of the text; wait() first
 

@@ -21,9 +21,10 @@ struct Shape {
   int layers, width, heads, head_width, words;
   double base;  // of the rotation
   int experts = 0, used = 0, dense_layers = 0;
+  int hidden, expert_hidden, longest;  // the last: tokens that the model was made for
   float eps, weight_scale = 1;
   std::vector<int> heads_kv;  // of each layer; 0: a short convolution
-  bool shared_expert = false;
+  bool shared_expert = false, gated = false;
 };
 
 Shape shape_of(const Gguf &file) {
@@ -32,34 +33,59 @@ Shape shape_of(const Gguf &file) {
     throw std::runtime_error("we do not know models of the kind " + name);
   }
   const auto key = [&](const char *what) { return name + "." + what; };
-  const auto number = [&](const char *what) { return static_cast<int>(file.integer(key(what))); };
+  const auto fail = [&](const std::string &what) {
+    throw std::runtime_error(file.path() + ": the setting " + what + " has an unusual value");
+  };
+  const auto number = [&](const char *what, int least = 1) {
+    const int64_t value = file.integer(key(what));
+    if (value < least || value > 1 << 30) fail(what);
+    return static_cast<int>(value);
+  };
+  const auto positive = [&](const char *what) {
+    const double value = file.real(key(what));
+    if (!std::isfinite(value) || value <= 0) fail(what);
+    return value;
+  };
+  const auto must_be = [&](const char *what, int64_t value) {  // if the file says anything
+    if (file.has(key(what)) && file.integer(key(what)) != value) fail(what);
+  };
   Shape s;
   s.layers = number("block_count");
   s.width = number("embedding_length");
   s.heads = number("attention.head_count");
-  if (s.heads < 1) throw std::runtime_error("a model without heads");
   s.head_width = file.has(key("attention.key_length")) ? number("attention.key_length")
                                                        : s.width / s.heads;
   s.words = static_cast<int>(file.tensor("token_embd.weight").shape[1]);
-  s.eps = static_cast<float>(file.real(key("attention.layer_norm_rms_epsilon")));
-  s.base = file.real(key("rope.freq_base"));
+  s.eps = static_cast<float>(positive("attention.layer_norm_rms_epsilon"));
+  s.base = positive("rope.freq_base");
+  s.longest = number("context_length");
+  s.hidden = number("feed_forward_length");
+  s.expert_hidden = number("expert_feed_forward_length");
   s.experts = number("expert_count");
   s.used = number("expert_used_count");
-  s.dense_layers = number("leading_dense_block_count");
+  s.dense_layers = number("leading_dense_block_count", 0);
   if (number("expert_gating_func") != 2) throw std::runtime_error("the router is no sigmoid");
   if (file.has(key("expert_weights_scale"))) {
-    s.weight_scale = static_cast<float>(file.real(key("expert_weights_scale")));
+    s.weight_scale = static_cast<float>(positive("expert_weights_scale"));
   }
-  s.shared_expert = file.has(key("expert_shared_count")) && number("expert_shared_count") > 0;
+  s.shared_expert = file.has(key("expert_shared_count")) && number("expert_shared_count", 0) > 0;
+  s.gated = name == "minicpm5_moe";
   for (const int64_t each : file.integers(key("attention.head_count_kv"))) {
+    if (each < 0 || each > s.heads) fail("attention.head_count_kv");
     s.heads_kv.push_back(static_cast<int>(each));
   }
   if (s.heads_kv.size() == 1) s.heads_kv.resize(static_cast<size_t>(s.layers), s.heads_kv[0]);
   if (static_cast<int>(s.heads_kv.size()) != s.layers || s.experts > MOST_EXPERTS ||
       s.used < 1 || s.used > s.experts || s.used + s.shared_expert > MOST_CHOSEN ||
       s.dense_layers < 0 || s.dense_layers > s.layers || s.width < 1 || s.words < 1) {
-    throw std::runtime_error("the model has an unusual shape");
+    throw std::runtime_error(file.path() + ": the model has an unusual shape");
   }
+  // what the kernels do anyway
+  must_be("attention.value_length", s.head_width);
+  must_be("rope.dimension_count", s.head_width);
+  must_be("vocab_size", s.words);
+  must_be("shortconv.l_cache", 3);
+  must_be("expert_weights_norm", 1);
   return s;
 }
 
@@ -187,8 +213,7 @@ struct Model::Inside {
     if (width != 64 && width != 128) throw std::runtime_error("heads of an unusual width");
     if (shape.heads % (2 * heads_kv) != 0) throw std::runtime_error("an odd number of queries");
     const int all = shape.heads * width, all_kv = heads_kv * width;
-    const bool gate = find(layer + "attn_gate.weight"), q_norm = find(layer + "attn_q_norm.weight");
-    if (gate && q_norm) throw std::runtime_error("a gate and a norm in one attention");
+    const bool gate = shape.gated;
     const Place q = vector(all), k = vector(all_kv), v = vector(all_kv), out = vector(all);
     const Place gates = gate ? vector(all) : q;
     push(product(tensor(layer + "attn_q.weight", shape.width, all), x, true, nullptr, nullptr, q), true);
@@ -204,9 +229,9 @@ struct Model::Inside {
     kept.push_back({{keys, values}, 2, true, static_cast<size_t>(all_kv) * 2});
     constexpr int16_t kNsg = 16;
     Step step = make("attend_" + std::to_string(width),
-                     {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, q_norm}},
-                     {q, k, v, keys, values, gate ? gates : q_norm ? at(layer + "attn_q_norm.weight", width) : q,
-                      q_norm ? at(layer + "attn_k_norm.weight", width) : q, out, turns});
+                     {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, !gate}},
+                     {q, k, v, keys, values, gate ? gates : at(layer + "attn_q_norm.weight", width),
+                      gate ? q : at(layer + "attn_k_norm.weight", width), out, turns});
     step.set_numbers(Attend{shape.heads, shape.heads / heads_kv, 0, all_kv,
                             1 / std::sqrt(static_cast<float>(width)), shape.eps});
     step.groups_x = static_cast<uint32_t>(shape.heads / 2);
@@ -250,11 +275,10 @@ struct Model::Inside {
   }
 
   void feed_forward(const std::string &layer, bool dense, Place x, Place r, Place g, Place to) {
-    int hidden = 0;
+    const int hidden = dense ? shape.hidden : shape.expert_hidden;
     const auto matrices = [&](const std::string &end, int count) {
-      const Tensor &first = tensor(layer + "ffn_gate" + end, shape.width, hidden, count);
-      hidden = static_cast<int>(first.shape[1]);
-      return std::array{&first, &tensor(layer + "ffn_up" + end, shape.width, hidden, count),
+      return std::array{&tensor(layer + "ffn_gate" + end, shape.width, hidden, count),
+                        &tensor(layer + "ffn_up" + end, shape.width, hidden, count),
                         &tensor(layer + "ffn_down" + end, hidden, shape.width, count)};
     };
     const std::array all = matrices(dense ? ".weight" : "_exps.weight", dense ? 1 : shape.experts);
@@ -511,6 +535,9 @@ Model::Model(const Weights &weights, int context, int library, const Model *othe
   const Shape &s = in.shape;
   auto caches = static_cast<size_t>(s.head_width) * sizeof(float);  // and the table of the turns
   for (const int heads : s.heads_kv) caches += static_cast<size_t>(heads * s.head_width) * 4;
+  if (context > s.longest) {
+    throw std::runtime_error("the model was made for " + std::to_string(s.longest) + " tokens");
+  }
   constexpr size_t kLayer = 1 << 20;  // more than the vectors of a layer need
   if (other) {
     if (other->context() != context) throw std::runtime_error("models of different sizes");
@@ -587,7 +614,13 @@ std::vector<char> Model::trace() const {
   return out;
 }
 
-void Model::finish() { inside_->gpu.finish(); }
+void Model::finish() {
+  inside_->gpu.finish();
+  // Once something is no number, it stays in the text: all later tokens look at it.
+  if (length() > 0 && !std::all_of(scores(), scores() + words(), [](float x) { return std::isfinite(x); })) {
+    throw std::runtime_error("the scores are no numbers; is the model broken?");
+  }
+}
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }
 

@@ -5,8 +5,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace engine {
 namespace {
@@ -118,7 +120,9 @@ Gguf::Gguf(const std::string &path) : path_(path) {
       }
       tensor.format = static_cast<Format>(cursor.take<uint32_t>());
       tensor.offset = cursor.take<uint64_t>();
-      places_[tensor.name] = tensors_.size();
+      if (!places_.emplace(tensor.name, tensors_.size()).second) {
+        throw std::runtime_error(tensor.name + " is there twice");
+      }
       tensors_.push_back(std::move(tensor));
     }
     const auto align = has("general.alignment")
@@ -139,6 +143,21 @@ Gguf::Gguf(const std::string &path) : path_(path) {
       }
       tensor.offset += start;
     }
+    // They follow each other without gaps, and the last one ends the file. If not, a size or a
+    // format is wrong, and the numbers would mean something else.
+    std::vector<const Tensor *> sorted;
+    for (const Tensor &tensor : tensors_) sorted.push_back(&tensor);
+    std::sort(sorted.begin(), sorted.end(), [](const Tensor *a, const Tensor *b) {
+      return std::pair(a->offset, a->bytes) < std::pair(b->offset, b->bytes);
+    });
+    uint64_t at = start;
+    for (const Tensor *tensor : sorted) {
+      if (tensor->offset != at) {
+        throw std::runtime_error(tensor->name + " does not begin where the one before it ends");
+      }
+      at = (tensor->offset + tensor->bytes + align - 1) / align * align;
+    }
+    if (!sorted.empty() && size_ > at) throw std::runtime_error("there is more after the tensors");
   } catch (const std::exception &error) {
     munmap(const_cast<char *>(head_), size_);
     throw std::runtime_error(path + ": " + error.what());
