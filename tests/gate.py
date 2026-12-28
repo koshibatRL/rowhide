@@ -1,8 +1,9 @@
 """Does the engine still calculate what the model says? No change goes in that does not pass this.
 
-    python3 tests/gate.py [--all | --mutants [--file FILE]] [MODEL.gguf ...]
+    python3 tests/gate.py [--all | --mutants [--only PART_OF_A_NAME]] [MODEL.gguf ...]
 
-Without models, it takes those in the folder models/. The engine reads texts one token at a time.
+Without models, it makes tiny ones with random weights, which takes seconds. A real model takes
+minutes, and shows errors that only large sums have. The engine reads texts one token at a time.
 For some of the tokens (with --all, for each), a slow program in double precision checks the
 result, see tests/reference.cpp. Then the engine goes on writing. It passes if
   - the errors of the scores and of what it keeps for later tokens are below LIMITS,
@@ -11,7 +12,9 @@ result, see tests/reference.cpp. Then the engine goes on writing. It passes if
     ends with the same numbers, bit for bit, and
   - it finds the same numbers, bit for bit, when the texts come in another order, only a part of the
     experts fits into memory, and the SSD has to bring the others.
-With --mutants, it breaks the engine in many small ways instead, and each of them has to fail.
+With --mutants, it breaks the engine in many small ways instead, and the tests have to notice each
+of them: this one, or for some the others next to it. An engine that fails with another reason than
+the expected one, or that does not compile, does not count as noticed.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -29,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from broken import WORDS, gguf, tiny
+
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
@@ -37,6 +43,7 @@ TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.s
 # The largest values of a good engine so far are 3e-11, 0 and 5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
+TINY_TEXTS = (40, 300, 2100)  # tokens
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
 
@@ -47,8 +54,15 @@ class Mutant:
     old: str
     new: str
     file: str = "kernels.metal"
-    writes: bool = False  # it only shows when the engine writes ahead or needs the SSD
+    # The test that has to notice it: "reading" and "writing" are the two parts of this one (the
+    # second is needed if it only shows when the engine writes ahead or needs the SSD), and the
+    # others are programs with arguments.
+    test: str = "reading"
+    says: str = ""  # a part of the message, if the engine notices it by itself
 
+
+# What the engine says if it gets numbers that are none, at the end or when it chooses experts
+NONE, TWICE = "the scores are no numbers", "a step names an expert twice"
 
 MUTANTS = [
     Mutant("no eps", "/width + eps)", "/width)"),
@@ -72,8 +86,8 @@ MUTANTS = [
     Mutant("the state stays", "state[j] = float2(s[1], now);", ""),
     Mutant("the state is mixed up", "s[0]*t[0] + s[1]*t[1]", "s[1]*t[0] + s[0]*t[1]"),
     Mutant("a gate that is always open", "if (gated) t *= 1/(1 + exp(-gate));", ""),
-    Mutant("no fence", "[encoder waitForFence:in.fence];", "", "gpu.mm", True),
-    Mutant("no barriers", "if (step.waits) [encoder", "if (false) [encoder", "gpu.mm"),
+    Mutant("no fence", "[encoder waitForFence:in.fence];", "", "gpu.mm", "writing"),
+    Mutant("no barriers", "if (step.waits) [encoder", "if (false) [encoder", "gpu.mm", says=NONE),
     Mutant(
         "the angles drift",
         "static_cast<double>(at) * step",
@@ -86,23 +100,81 @@ MUTANTS = [
         "if (!each.per_token) std::memset",
         "if (false) std::memset",
         "model.cpp",
-        True,
+        "writing",
     ),
     Mutant(
         "the old places of experts",
         "chosen[i].down = unit(2);",
         "chosen[i].down = unit(1);",
         "model.cpp",
-        True,
+        "writing",
+        TWICE,
     ),
     Mutant(
         "no waiting for the SSD",
+        "while (!weights.store->ready(layer)) gpu.keep_awake();\n    "
+        'if (!weights.store->wait(layer, 0)) throw std::runtime_error("cannot read an expert");',
+        "",
+        "model.cpp",
+        "writing",
+        "a step has to wait for the one before",
+    ),
+    Mutant(
+        "the SSD is not awaited in the store",
         "if (Reader::wait(slot.pending",
         "if (true || Reader::wait(slot.pending",
         "store.cpp",
-        True,
+        "build/test_store",
     ),
-    Mutant("the wrong expert goes", "= experts[i];", "= experts[0];", "store.cpp", True),
+    Mutant(
+        "the wrong expert goes", "= experts[i];", "= experts[0];", "store.cpp", "build/test_store"
+    ),
+    Mutant("a higher floor for the router", "max(sum, 6.103515625e-5f)", "max(sum, 1e-2f)"),
+    Mutant("only 1200 rows of the cache", "while (j0 < rows)", "while (j0 < min(rows, 1200))"),
+    Mutant(
+        "every file has the usual gaps",
+        '? static_cast<uint64_t>(integer("general.alignment")) : 32',
+        "? uint64_t{32} : 32",
+        "gguf.cpp",
+        says="does not begin where the one before it ends",
+    ),
+    Mutant(
+        "too many threads",
+        "static_cast<int>(step.threads) > step.kernel.most_threads",
+        "false",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "numbers that are none",
+        "std::isfinite(x)",
+        "std::isfinite(x) || true",
+        "model.cpp",
+        "broken that is none",
+    ),
+    Mutant(
+        "an expert that cannot be read",
+        "if (!weights.store->wait(layer, 0)) throw",
+        "if (!weights.store->wait(layer, 0) && false) throw",
+        "model.cpp",
+        "broken lost_ends",
+    ),
+    Mutant(
+        "a matrix that cannot be read",
+        "if (!Reader::wait(pending, 0)) throw",
+        "if (!Reader::wait(pending, 0) && false) throw",
+        "model.cpp",
+        "broken lost_ends",
+    ),
+    Mutant("any share", "!(share > 0 && share <= 1)", "false", "main.cpp", "broken wrong_commands"),
+    Mutant(
+        "any width",
+        "s.width > kWidest",
+        "s.width > 99 * kWidest",
+        "model.cpp",
+        "broken wide enough",
+    ),
+    Mutant("any setting", "known.count(each) == 0", "false", "model.cpp", "broken nobody knows"),
 ]
 
 
@@ -136,7 +208,7 @@ def broken(mutant: Mutant, folder: Path) -> Version:
     if source.count(mutant.old) == 0:
         raise RuntimeError(f"nothing to break for: {mutant.name}")
     changed = source.replace(mutant.old, mutant.new)
-    if mutant.file == "kernels.metal":
+    if mutant.file == "kernels.metal" and mutant.test in ("reading", "writing"):
         kernels = folder / "kernels"
         kernels.write_text((SOURCE / "shared.h").read_text() + changed)
         return Version(kernels=kernels)
@@ -144,7 +216,7 @@ def broken(mutant: Mutant, folder: Path) -> Version:
     shutil.rmtree(copy, ignore_errors=True)
     shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("models", ".git", "o", "known"))
     (copy / "src" / mutant.file).write_text(changed)
-    make(copy, "build/rowhide")
+    make(copy, *([mutant.test] if mutant.test.startswith("build/") else ["build/rowhide"]))
     return Version(copy / "build" / "rowhide")
 
 
@@ -160,15 +232,44 @@ def engine(version: Version, *arguments: str | Path) -> str:
         [version.program, *arguments], capture_output=True, text=True, env=environment
     )
     if done.returncode != 0:
-        raise EngineError(f"the engine failed: {done.stderr}")
+        raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
     return done.stdout
 
 
-def tokens_of(model: Path) -> list[list[int]]:
-    texts = [engine(Version(), "tokens", model, text) for text in TEXTS]
-    if not texts:
+@dataclass(frozen=True)
+class Case:
+    model: Path
+    texts: dict[str, list[int]]  # tokens; short ones first, where a broken engine fails, too
+
+
+def real_case(model: Path) -> Case:
+    found = {path.stem: engine(Version(), "tokens", model, path).split() for path in TEXTS}
+    if not found:
         raise RuntimeError("no texts")
-    return [[int(token) for token in text.split()] for text in texts]
+    return Case(model, {name: list(map(int, text)) for name, text in found.items()})
+
+
+def tiny_cases(folder: Path) -> list[Case]:
+    """Both kinds of models, with random tokens. In the third one, no expert is good for some of the
+    tokens. The numbers of the first do not lie in the file as usual."""
+    kinds = {
+        "lfm2moe": tiny("lfm2moe", align=4096),
+        "minicpm5_moe": tiny("minicpm5_moe"),
+        "no good expert": tiny("minicpm5_moe"),
+    }
+    for layer in (1, 2):
+        router = f"blk.{layer}.ffn_gate_inp.weight"
+        kinds["no good expert"] = kinds["no good expert"].matrix(router, mean=0.7)
+    rng = random.Random(0)
+    cases = []
+    for name, model in kinds.items():
+        path = folder / f"{name}.gguf"
+        path.write_bytes(gguf(model))
+        texts = {
+            f"{size} tokens": [rng.randrange(WORDS) for _ in range(size)] for size in TINY_TEXTS
+        }
+        cases.append(Case(path, texts))
+    return cases
 
 
 def run(
@@ -205,12 +306,11 @@ def positions(length: int, everything: bool) -> list[int]:
     return sorted(at for at in near if 0 <= at < length)
 
 
-def check(
-    version: Version, model: Path, texts: list[list[int]], folder: Path, everything: bool
-) -> bool:
+def check(version: Version, case: Case, folder: Path, everything: bool) -> bool:
     """Lets the reference check the engine. Stops at the first token that is wrong."""
     good = True
-    for path, text in together(TEXTS, texts):  # a broken engine fails at a short one
+    model = case.model
+    for name, text in case.texts.items():
         wanted = positions(len(text), everything)
         [ours] = run(version, model, [text], folder, [wanted])
         files = [folder / name for name in ("text", "ours", "did")]
@@ -226,15 +326,15 @@ def check(
             for line in program.stdout:
                 row = json.loads(line)
                 count += 1
-                worst = {name: max(value, row[name]) for name, value in worst.items()}
-                good = all(row[name] <= limit for name, limit in LIMITS.items())
+                worst = {what: max(value, row[what]) for what, value in worst.items()}
+                good = all(row[what] <= limit for what, limit in LIMITS.items())
                 if not good:
                     program.kill()
                     break
         good = good and count == len(wanted) and program.returncode == 0
         print(
-            f"    {path.stem}: {count} of {len(text)} tokens checked,",
-            ", ".join(f"{name} {value:.1e}" for name, value in worst.items()),
+            f"    {name}: {count} of {len(text)} tokens checked,",
+            ", ".join(f"{what} {value:.1e}" for what, value in worst.items()),
             "ok" if good else "WRONG",
             flush=True,
         )
@@ -243,8 +343,9 @@ def check(
     return good
 
 
-def check_writing(version: Version, model: Path, texts: list[list[int]], folder: Path) -> bool:
+def check_writing(version: Version, case: Case, folder: Path) -> bool:
     """Writes ahead of the CPU, then reads that one by one, then in another way with less memory."""
+    model, texts = case.model, [text[:60] for text in case.texts.values()]
     files = [folder / name for name in ("tokens", "scores", "trace")]
     write_lines(files[0], texts)
     out = engine(version, "write", model, files[0], str(WRITTEN), *files[1:])
@@ -276,51 +377,65 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
     return good
 
 
-def passes(
-    version: Version, model: Path, texts: list[list[int]], folder: Path, only: str, everything: bool
-) -> bool:
-    short = [text[:60] for text in texts]
+def passes(case: Case, folder: Path, everything: bool) -> bool:
+    print(f"== {case.model.name}", flush=True)
     try:
-        good = only == "writing" or check(version, model, texts, folder, everything)
-        return good and (only == "reading" or check_writing(version, model, short, folder))
+        good = check(Version(), case, folder, everything) and check_writing(Version(), case, folder)
     except EngineError as error:
         print("   ", str(error).strip(), "WRONG", flush=True)
         return False
+    return good
+
+
+def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
+    version = broken(mutant, folder)
+    if mutant.test not in ("reading", "writing"):
+        copy = version.program.parent.parent
+        test, _, rest = mutant.test.partition(" ")
+        command = ["python3", f"tests/{test}.py", rest] if rest else [test]
+        done = subprocess.run(command, cwd=copy, capture_output=True, text=True)
+        said = (done.stdout + done.stderr).strip()
+        print("   ", said.splitlines()[0] if said else "says nothing", flush=True)
+        return done.returncode != 0 and ("Assertion failed" in said or "WRONG" in said)
+    for case in cases:
+        print(f"    in {case.model.name}", flush=True)
+        try:
+            if mutant.test == "reading":
+                good = check(version, case, folder, False)
+            else:
+                good = check_writing(version, case, folder)
+        except EngineError as error:
+            print("   ", str(error).strip()[:300], flush=True)
+            return bool(mutant.says) and mutant.says in str(error)  # else, who knows why
+        if not good:
+            return True
+    return False
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
     parser.add_argument("--mutants", action="store_true")
-    parser.add_argument("--file", help="only the mutants of this file; several with commas")
-    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--only", default="", help="mutants with this in their name or file")
+    parser.add_argument("--all", action="store_true", help="check each token, not only some")
     parser.add_argument("models", nargs="*", type=Path)
     options = parser.parse_args()
-    models = options.models or sorted(ROOT.glob("models/*/*-Q4_K_M.gguf"))
-    if not models:
-        parser.error("no models")
     make(ROOT, "build/rowhide", "build/reference")
-    good = True
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
-        caught: dict[str, bool] = {}
-        for model in models:
-            texts = tokens_of(model)
-            if not options.mutants:
-                print(f"== {model.name}", flush=True)
-                good = passes(Version(), model, texts, folder, "", options.all) and good
-                continue
-            for mutant in MUTANTS:
-                if options.file and mutant.file not in options.file.split(","):
-                    continue
-                if caught.get(mutant.name):
-                    continue  # one model is enough
-                print(f"== {model.name}, {mutant.name}", flush=True)
-                only = "writing" if mutant.writes else "reading"
-                version = broken(mutant, folder)
-                caught[mutant.name] = not passes(version, model, texts, folder, only, False)
-        if options.mutants:
-            missed = [name for name, found in caught.items() if not found]
-            print(f"{len(caught) - len(missed)} of {len(caught)} mutants caught; missed:", missed)
+        cases = [real_case(model) for model in options.models] or tiny_cases(folder)
+        if not options.mutants:
+            good = all([passes(case, folder, options.all) for case in cases])
+        else:
+            missed = []
+            mutants = [m for m in MUTANTS if options.only in m.name or options.only in m.file]
+            for mutant in mutants:
+                print(f"== {mutant.name}", flush=True)
+                if not is_noticed(mutant, cases, folder):
+                    print("    NOT NOTICED", flush=True)
+                    missed.append(mutant.name)
+            print(
+                f"{len(mutants) - len(missed)} of {len(mutants)} mutants noticed; missed:", missed
+            )
             good = not missed
     print("PASSED" if good else "FAILED")
     return 0 if good else 1

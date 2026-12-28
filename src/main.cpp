@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -33,6 +34,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "compare.h"
@@ -57,9 +59,14 @@ std::vector<std::vector<int>> texts_in(const std::string &path) {
   std::ifstream file(path);
   std::vector<std::vector<int>> texts;
   for (std::string line; std::getline(file, line);) {
-    std::istringstream ids(line);
-    texts.emplace_back(std::istream_iterator<int>(ids), std::istream_iterator<int>());
-    if (texts.back().empty() || !ids.eof()) throw std::runtime_error(path + ": not a list of ids");
+    std::istringstream words(line);
+    std::vector<int> &ids = texts.emplace_back();
+    for (std::string word; words >> word;) {
+      const char *const end = word.data() + word.size();
+      const auto [stop, error] = std::from_chars(word.data(), end, ids.emplace_back());
+      if (stop != end || error != std::errc()) throw std::runtime_error(path + ": no id: " + word);
+    }
+    if (ids.empty()) throw std::runtime_error(path + ": an empty line");
   }
   if (texts.empty()) throw std::runtime_error("no texts in " + path);
   return texts;
@@ -146,15 +153,28 @@ void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<in
                (end - read) / steps);
 }
 
-}  // namespace
-
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
 // So each program that loads one waits here for the others. The lock ends with the program.
 void wait_for_turn() {
-  const int file = open("/tmp/one-model-at-a-time.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  // only to read, because it may belong to another user
+  const int file = open("/tmp/one-model-at-a-time.lock", O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
   if (file >= 0 && flock(file, LOCK_EX | LOCK_NB) == 0) return;
   std::fprintf(stderr, "waiting until another program has finished with its model\n");
   if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
+}
+
+// macOS stops a program without a word when the memory runs out.
+void warn_of_memory(const Gguf &file, double share) {
+  double needed = 0;
+  for (const rowhide::Tensor &each : file.tensors()) {
+    const bool expert = each.name.find("_exps.") != std::string::npos;
+    needed += static_cast<double>(each.bytes) * (expert ? share : 1);
+  }
+  const auto there = static_cast<double>(rowhide::take_note().free_bytes);
+  if (there <= 0 || needed < there) return;
+  std::fprintf(stderr, "only %.1f GB of memory are free now, and this needs %.1f GB; if macOS stops "
+                       "it, close other programs or try a smaller --share\n",
+               there / 1e9, needed / 1e9);
 }
 
 // Of tokens, on the command line
@@ -169,7 +189,7 @@ int count_in(const std::string &text) {
   return static_cast<int>(count);
 }
 
-int main(int argc, char **argv) try {
+int run(int argc, char **argv) {
   double share = 1;
   if (argc > 2 && std::string(argv[1]) == "--share") {
     char *end = nullptr;
@@ -215,10 +235,14 @@ int main(int argc, char **argv) try {
   }
   if (what == "ask") {
     const rowhide::Tokenizer tokenizer(file);
+    if (tokenizer.size() < file.tensor("token_embd.weight").shape[1]) {
+      throw std::runtime_error("the model has more words than its table");
+    }
     const std::vector<int> question = tokenizer.question(argv[3]);
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
     wait_for_turn();
+    warn_of_memory(file, share);
     const rowhide::Weights weights(gpu, file, share);
     Model model(weights, static_cast<int>(question.size()) + count + 1);
     ask(model, tokenizer, question, count);
@@ -231,6 +255,7 @@ int main(int argc, char **argv) try {
   Gpu gpu;
   const double start = now_ms();
   wait_for_turn();
+  warn_of_memory(file, share);
   const rowhide::Weights weights(gpu, file, share);
   const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
@@ -266,6 +291,14 @@ int main(int argc, char **argv) try {
   }
   if (!out.flush() || !trace.flush()) throw std::runtime_error("cannot write the scores");
   return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) try {
+  const int code = run(argc, argv);
+  if (std::fflush(stdout) != 0 || std::ferror(stdout)) throw std::runtime_error("cannot print");
+  return code;
 } catch (const std::exception &error) {
   std::fprintf(stderr, "%s\n", error.what());
   return 1;

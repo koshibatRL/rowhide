@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "tokenizer.h"
+#include "unicode.h"
 
 using namespace std::string_view_literals;
 
@@ -93,6 +95,41 @@ const Example kExamples[] = {
   {"https://example.com/a?b=c&d=1%20"sv, false, false,
    {6351, 1928, 11230, 1949, 32298, 39, 74, 93356, 67275, 37, 25, 13, 397},
    {5490, 2280, 25237, 2563, 13179, 115807, 10584, 27, 89, 50, 38, 26, 491}},
+  {"안녕하세요, 오늘 날씨가 좋네요 123"sv, false, false,
+   {13111, 109500, 20, 69745, 45539, 43467, 2950, 23151, 69307, 229, 9792},
+   {14925, 100149, 67885, 33, 75514, 49109, 47296, 3886, 24703, 64135, 242, 5645}},
+  {"Привет, мир! Ёлка и щука"sv, false, false,
+   {6744, 12827, 20, 48681, 9, 306, 232, 409, 1253, 755, 6566, 46571},
+   {8418, 41092, 1740, 33, 78687, 22, 403, 245, 717, 3616, 1443, 64211, 102968}},
+  {"مرحبا بالعالم ١٢٣"sv, false, false,
+   {17880, 2262, 68059, 103296, 19557, 229, 71062, 71727, 101606},
+   {36367, 37101, 118797, 79922, 20541, 87435, 47801, 84439, 47801, 36367, 242, 171, 116, 171, 117,
+    171, 118}},
+  {"नमस्ते दुनिया १२३"sv, false, false,
+   {79861, 72929, 73086, 49507, 72979, 73522, 73016, 29669, 229, 84312, 84378, 85888},
+   {24143, 30954, 28420, 53188, 19662, 66369, 34091, 24143, 18358, 42607, 9325, 242, 43980, 62522,
+    87858}},
+  {"שלום עולם"sv, false, false,
+   {87294, 83860, 83220, 87003},
+   {89512, 78399, 67672, 273, 32972, 117, 67672, 272, 169, 273}},
+  {"สวัสดีชาวโลก ๑๒"sv, false, false,
+   {72913, 72902, 111165, 75417, 73300, 74237, 229, 48687, 248, 48687, 249},
+   {85099, 76245, 46581, 10556, 29464, 242, 398, 261, 123736}},
+  {"Γειά σου Κόσμε ΑΩ"sv, false, false,
+   {94439, 83155, 46373, 55568, 83019, 84371, 48621, 26942, 83683, 84096, 115510},
+   {104950, 51886, 42571, 32002, 38859, 5001, 270, 33752, 19153, 119185, 5001, 261, 57740}},
+  {"你好，世界！三十二"sv, false, false,
+   {11253, 5899, 697, 10869, 8167, 6721, 110516},
+   {75828, 68572, 1398, 1867, 17478}},
+  {"ｶﾀｶﾅ々〆ヶ ゛"sv, false, false,
+   {11991, 123, 56673, 231, 11991, 123, 56673, 236, 9873, 434, 237, 36216, 229, 350, 258},
+   {16690, 136, 193, 144, 244, 16690, 136, 193, 144, 249, 25320, 362, 250, 79893, 242, 572, 271}},
+  {"∑x² ≤ ∞ ⅔ №5"sv, false, false,
+   {16754, 248, 96, 8387, 47229, 93455, 229, 46236, 251, 14219, 29},
+   {104910, 109, 14034, 37045, 73489, 242, 28197, 264, 62706, 42}},
+  {"𝒜𝔅 𠮷野家"sv, false, false,
+   {49270, 249, 259, 49270, 251, 236, 229, 181, 263, 115, 124, 12507, 3557},
+   {23289, 262, 272, 23289, 264, 249, 242, 194, 276, 128, 137, 8941, 1319}},
 };
 
 struct Model {
@@ -126,6 +163,15 @@ std::string refusal(const std::string &model, const std::string &split) {
   }
   std::remove(path);
   return message;
+}
+
+// All code points at once. If this table changes, compare many texts with llama.cpp again.
+uint64_t sum_of_kinds() {
+  uint64_t sum = 14695981039346656037u;  // FNV-1a
+  for (uint32_t code = 0; code < 0x110000; code++) {
+    sum = (sum ^ static_cast<uint64_t>(rowhide::char_kind(code))) * 1099511628211u;
+  }
+  return sum;
 }
 
 bool check(const Model &model) {
@@ -180,6 +226,10 @@ int main(int count, char **arguments) {
     {count == 3 ? arguments[2] : models + "MiniCPM5-15B-A2.5B/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
      130560, 0, {1, 130073}, &Example::minicpm},
   };
+  if (sum_of_kinds() != 5498449009186198819u) {
+    std::printf("tokenizer: other kinds of characters, %" PRIu64 "\n", sum_of_kinds());
+    return 1;
+  }
   assert(refusal("llama", "lfm2").find("tokenizer.ggml.model llama") != std::string::npos);
   assert(refusal("gpt2", "qwen2").find("tokenizer.ggml.pre qwen2") != std::string::npos);
   size_t checked = 0;

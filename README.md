@@ -32,7 +32,7 @@ build/rowhide ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 
 That's a 5.2 GB download, and the model has its own license. The other one that works is [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF), also as Q4_K_M.
 
-Rowhide keeps all experts in memory unless you tell it to keep fewer. It doesn't yet look at how much memory you have. This keeps half of them:
+Rowhide keeps all experts in memory unless you tell it to keep fewer. It warns you if there isn't enough memory left, but it doesn't choose the share for you yet. This keeps half of them:
 
 ```bash
 build/rowhide --share 0.5 ask MiniCPM5-15B-A2.5B-Q4_K_M.gguf "Why is the sky blue?"
@@ -58,9 +58,9 @@ The name comes from the rows of DRAM, and from an idea that isn't built yet: hid
 
 ## Can I trust the answers?
 
-The numbers are checked against a slow second program that calculates the same model in double precision. With a part of the experts on the SSD, the results have to be the same down to the last bit. To see whether these tests would notice a mistake, I put 29 mistakes into the engine on purpose, and they found all of them.
+The numbers are checked against a slow second program that calculates the same model in double precision. With a part of the experts on the SSD, the results have to be the same down to the last bit. To see whether the tests would notice a mistake, I put 40 mistakes into the engine on purpose, one at a time, and they noticed each of them. (An earlier version of this page said so about 29. A review then showed that one of them got through, and that others were missing.)
 
-`make check` runs the short tests. `python3 tests/gate.py MODEL.gguf` compares a real model with the second program, which takes a few minutes.
+`make check` runs the tests with tiny models that it makes itself, in about a minute. `python3 tests/gate.py MODEL.gguf` does the comparison with a real one, which takes a few minutes.
 
 The measurements in the table come from `bench/speed.py`: 12 questions, 128 tokens each, both programs in turn. The llama.cpp is b13728 from December 27, 2026, with its cache for experts set to the same size and reading directly from the SSD.
 

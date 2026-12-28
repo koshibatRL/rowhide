@@ -39,6 +39,7 @@ class Gguf {
 
   // Settings. These throw if there is none, or one of another kind.
   bool has(const std::string &key) const;
+  std::vector<std::string> settings() const;  // the names of all
   int64_t integer(const std::string &key) const;  // booleans too
   double real(const std::string &key) const;
   std::string_view text(const std::string &key) const;

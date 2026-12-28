@@ -32,6 +32,7 @@ $(OUT)/test_tokenizer: $(OUT)/tokenizer.o $(OUT)/unicode.o $(OUT)/gguf.o
 $(OUT)/test_reader: $(OUT)/reader.o
 $(OUT)/test_store: $(OUT)/store.o $(OUT)/reader.o
 $(OUT)/test_watch: $(OUT)/watch.o
+$(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_%: tests/test_%.cpp
 	clang++ $(FLAGS) $^ $(LINK) -o $@
 
@@ -39,9 +40,10 @@ TESTS = $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/test_*.cpp))
 check: $(TESTS) $(OUT)/rowhide
 	for t in $(TESTS); do $$t || exit 1; done
 	python3 tests/broken.py
-
-# with the real models in models/, a few minutes
-gate: $(OUT)/rowhide
 	python3 tests/gate.py
+
+# with the real models in models/NAME/, a few minutes
+gate: $(OUT)/rowhide
+	python3 tests/gate.py models/*/*-Q4_K_M.gguf
 
 .PHONY: all check gate

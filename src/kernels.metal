@@ -148,7 +148,7 @@ struct Q6K {
   }
 };
 
-// F32 comes 64 at a time; only the routers of the experts use it.
+// F32 comes 32 at a time; only the routers of the experts use it.
 struct F32 {
   template <int nr>
   static void piece(device const char *w, long stride, int i, device const float4 *y, float weight,

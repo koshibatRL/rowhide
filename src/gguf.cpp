@@ -180,6 +180,12 @@ const Tensor &Gguf::tensor(const std::string &name) const {
 
 bool Gguf::has(const std::string &key) const { return settings_.count(key) > 0; }
 
+std::vector<std::string> Gguf::settings() const {
+  std::vector<std::string> names;
+  for (const auto &each : settings_) names.push_back(each.first);
+  return names;
+}
+
 const Gguf::Value &Gguf::value(const std::string &key) const {
   const auto found = settings_.find(key);
   if (found == settings_.end()) throw std::runtime_error(path_ + ": no setting " + key);
