@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <array>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
@@ -38,6 +39,14 @@ struct Gpu::Inside {
   std::deque<id<MTLCommandBuffer>> sent;
   uint64_t count = 0;
   uint64_t checked = 0;  // so many have not failed
+
+  // For keep_awake: a queue of its own, so that the real steps need not wait for these, and two
+  // command buffers in turn, so that one follows the other without a gap.
+  id<MTLCommandQueue> idle_queue;
+  id<MTLBuffer> idle_result;
+  Kernel idle;
+  std::array<id<MTLCommandBuffer>, 2> idling = {nil, nil};
+  size_t turn = 0;
 
   // Null for those that are forgotten; the GPU has finished these.
   id<MTLCommandBuffer> find(uint64_t number) const {
@@ -77,7 +86,11 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
                                                      error:&error];
     if (in.resident == nil) fail("no residency set", error);
     [in.queue addResidencySet:in.resident];
+    in.idle_queue = [in.device newCommandQueue];
+    in.idle_result = [in.device newBufferWithLength:sizeof(uint32_t)
+                                            options:MTLResourceStorageModePrivate];
   }
+  in.idle = kernel("turn_over", {});
 }
 
 Gpu::~Gpu() {
@@ -201,6 +214,29 @@ void Gpu::wait(uint64_t number) {
     __asm__ volatile("wfe");  // rest until the next event, about a microsecond
   }
   inside_->check(number, false);
+}
+
+void Gpu::keep_awake() {
+  constexpr int32_t kTurns = 5000;
+  Inside &in = *inside_;
+  @autoreleasepool {
+    id<MTLCommandBuffer> before = in.idling[in.turn];
+    if (before != nil && before.status < MTLCommandBufferStatusCompleted) {
+      __asm__ volatile("wfe");
+      return;
+    }
+    id<MTLCommandBuffer> commands = [in.idle_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:in.kernels[static_cast<size_t>(in.idle.id)]];
+    [encoder setBytes:&kTurns length:sizeof(kTurns) atIndex:0];
+    [encoder setBuffer:in.idle_result offset:0 atIndex:1];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [encoder endEncoding];
+    [commands commit];
+    in.idling[in.turn] = commands;
+    in.turn = 1 - in.turn;
+  }
 }
 
 void Gpu::finish() { inside_->check(inside_->count, true); }

@@ -492,6 +492,13 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
 template [[host_name("attend_64")]] kernel decltype(attend<float2, half2, 64>) attend<float2, half2, 64>;
 template [[host_name("attend_128")]] kernel decltype(attend<float4, half4, 128>) attend<float4, half4, 128>;
 
+// Does nothing of use, but keeps the GPU from slowing down, see Gpu::keep_awake.
+kernel void turn_over(constant int &turns [[buffer(0)]], device uint *to [[buffer(1)]]) {
+  uint x = 1;
+  for (int i = 0; i < turns; i++) x = x*1664525u + 1013904223u;
+  to[0] = x;  // or else the compiler would leave out the loop
+}
+
 // The most likely token: first the best of each part, then the best of those.
 #define PART 4096
 kernel void best_of_part(constant int &words [[buffer(0)]], device const float *scores [[buffer(1)]],

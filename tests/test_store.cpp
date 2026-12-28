@@ -187,6 +187,7 @@ class Checked {
     };
     const bool good = std::none_of(asked_[layer].begin(), asked_[layer].end(), lost);
     assert(store_->wait(layer, spin_us) == good);
+    assert(store_->ready(layer));
     assert(store_->wait(layer, spin_us) == good);  // says the same again
     for (const int each : asked_[layer]) {
       if (lost(each)) rule(layer).in.erase(each);
@@ -308,8 +309,10 @@ void expect(int slots, double half_life, const std::vector<Names> &steps, int ne
   const auto missing = [&](const Names &named) {
     const uint64_t before = store.counts().missing;
     store.take(0, named, std::span(places).first(named.size()));
-    assert(store.wait(0, 0));
+    while (!store.ready(0)) {
+    }
     for (size_t i = 0; i < named.size(); i++) assert(arena.holds(places[i], 0, named[i]));
+    assert(store.wait(0, 0));
     return store.counts().missing - before;
   };
   for (const Names &named : steps) missing(named);

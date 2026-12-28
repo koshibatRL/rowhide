@@ -190,6 +190,14 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
   }
 }
 
+bool Store::ready(int number) const {
+  const Work::Layer &layer = work_->layer(number);
+  return std::all_of(layer.asked.begin(), layer.asked.end(), [&](int slot) {
+    const Pending &pending = layer.slots[static_cast<size_t>(slot)].pending;
+    return pending.left.load(std::memory_order_acquire) == 0;
+  });
+}
+
 bool Store::wait(int number, int spin_us) {
   using std::chrono::steady_clock, std::chrono::microseconds;
   Work::Layer &layer = work_->layer(number);

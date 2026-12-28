@@ -9,6 +9,7 @@
 
 #include "reader.h"
 #include "shared.h"
+#include "watch.h"
 
 namespace engine {
 namespace {
@@ -379,12 +380,12 @@ struct Model::Inside {
   }
 
   void bring(int layer, const Meeting &meeting) {
-    constexpr int kSpin = 1'000'000;  // us; the GPU is faster if this core does not sleep
     const auto count = static_cast<size_t>(shape.used);
     const std::span needed(reinterpret_cast<const int *>(work.data + meeting.ids.offset), count);
     std::array<Store::Place, MOST_CHOSEN> places;
     weights.store->take(layer, needed, std::span(places).first(count));
-    if (!weights.store->wait(layer, kSpin)) throw std::runtime_error("cannot read an expert");
+    while (!weights.store->ready(layer)) gpu.keep_awake();
+    if (!weights.store->wait(layer, 0)) throw std::runtime_error("cannot read an expert");
     auto *chosen = reinterpret_cast<Chosen *>(work.data + meeting.chosen.offset);
     for (size_t i = 0; i < count; i++) {
       const auto unit = [&](size_t m) {
@@ -470,6 +471,10 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   }
   const Store::Setup setup{shape.experts, std::max(shape.used, static_cast<int>(
                                               std::lround(share * shape.experts)))};
+  // We hold the weights ourselves. If the system kept its own copy, because another program has
+  // read the file, both would not fit. It would rather compress our memory than let the copy go,
+  // and in 2 of 3 trials a token took almost twice as long.
+  drop_from_cache(file.path());
   store_start = blocks(used_bytes);
   memory = gpu.allocate(store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup)));
 
