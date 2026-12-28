@@ -17,7 +17,8 @@ int whole(int count) { return (count + kStep - 1) / kStep * kStep; }
 
 Batch::Batch(Model::Inside &model) : in(model) {
   const Shape &s = in.shape;
-  const auto all_tokens = static_cast<size_t>(std::min(kMost, in.context));
+  // The kernels write whole blocks of tokens, also after the last one.
+  const auto all_tokens = static_cast<size_t>(whole(std::min(kMost, in.context)));
   const auto most = std::min(all_tokens, static_cast<size_t>(kChunk));
   const auto width = static_cast<size_t>(s.width);
   const auto heads = static_cast<size_t>(s.heads * s.head_width);

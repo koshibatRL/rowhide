@@ -47,7 +47,7 @@ LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
 PARTS = (1024, 100, 7)  # tokens at once
-TINY_TEXTS = (40, 300, 2100)  # tokens
+TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
 
@@ -118,7 +118,7 @@ MUTANTS = [
     ),
     Mutant(
         "no waiting for the SSD",
-        "while (!weights.store->ready(layer)) gpu.keep_awake();\n    "
+        "while (!weights.store->ready(layer)) gpu.keep_awake();\n  "
         'if (!weights.store->wait(layer, 0)) throw std::runtime_error("cannot read an expert");',
         "",
         "model.cpp",
@@ -242,6 +242,13 @@ MUTANTS = [
     ),
     Mutant(
         "chunks at the same place", "in.length + first, n,", "in.length, n,", "batch.cpp", "many"
+    ),
+    Mutant(
+        "no room for whole blocks of tokens",
+        "static_cast<size_t>(whole(std::min(kMost, in.context)))",
+        "static_cast<size_t>(std::min(kMost, in.context))",
+        "batch.cpp",
+        "many",
     ),
     Mutant(
         "the first chunk again",
@@ -493,7 +500,7 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
 
 def check_parts(version: Version, case: Case, folder: Path) -> bool:
     """Reads the texts in parts of different sizes, also with experts on the SSD. The last token
-    always ends one."""
+    always ends one. And reads each text alone, so that there is no more memory than it needs."""
     model, texts = case.model, list(case.texts.values())
     parts = [
         [sorted({*range(size - 1, len(text), size), len(text) - 1}) for text in texts]
@@ -505,11 +512,13 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
         for wanted in parts
         for all_of in [run(version, model, texts, folder, wanted, single=False, share=share)]
     ]
+    alone = [run(version, model, [text], folder, [[len(text) - 1]], single=False) for text in texts]
+    ends.append([its for [its] in alone])
     good = all(each == ends[0] for each in ends)
     print(
         f"    in parts of {', '.join(map(str, PARTS))} tokens, all or {SHARE:.0%} of the", end=" "
     )
-    print("experts in memory:", end=" ")
+    print("experts in memory, or alone:", end=" ")
     print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
     return good
 
