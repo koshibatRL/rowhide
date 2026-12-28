@@ -27,6 +27,7 @@ class Store {
     int experts;            // of a layer
     int slots;              // of a layer; at least as many as a step needs
     double half_life = 16;  // steps after which a use counts half
+    int spares = 0;         // slots for a sweep that belong to no layer
   };
   // The same three matrices in memory, in bytes from its beginning. Multiples of 32.
   using Place = std::array<size_t, 3>;
@@ -54,8 +55,32 @@ class Store {
   // not be read, returns false and forgets that it is there, so that the next take() reads again.
   bool wait(int layer, int spin_us);
 
+  // A sweep: many steps at once, which go through each layer together. All experts of a layer that
+  // one of them needs come by, in the order of their numbers, those that are missing in the spare
+  // slots. In the end, the layer keeps those with the highest scores. The layers may overlap: while
+  // the last experts of one are in use, those of the next can be on their way.
+
+  // The next layer to begin() will be this one, and it will need most of its experts. Reads them
+  // ahead as far as there is room, after those of the layers before.
+  void expect(int layer);
+
+  // The next steps of a layer: uses[e] says which of them name expert e, in rising order, from 0 on.
+  void begin(int layer, int steps, std::span<const std::vector<int>> uses);
+
+  // Whether an expert that begin() named is there. If so, tells where; it stays until leave().
+  // Throws std::runtime_error if it could not be read. Then only stop() may follow.
+  bool there(int layer, int expert, Place &place);
+
+  // Nobody needs the expert any more in this sweep. When all have left, the layer is done.
+  void leave(int layer, int expert);
+
+  size_t spares() const;
+
+  // Ends the sweep, wherever it is. The store forgets what is not in the slot of a layer.
+  void stop();
+
   struct Counts {
-    uint64_t taken = 0, missing = 0;  // experts
+    uint64_t taken = 0, missing = 0;  // experts; a sweep takes each only once
   };
   Counts counts() const;
 

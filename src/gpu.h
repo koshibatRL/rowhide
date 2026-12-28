@@ -77,6 +77,8 @@ class Gpu {
   // Throws std::runtime_error if the GPU has failed, but may notice it only at the next call.
   void wait(uint64_t number);
 
+  bool done(uint64_t number) const;  // whether wait() would return at once
+
   // For a loop that waits for something else, such as the SSD, before it can submit more. A GPU
   // without work slows down within a fraction of a millisecond, and then needs twice as long for
   // the next steps. This gives it a little work that changes nothing, unless it still has some.

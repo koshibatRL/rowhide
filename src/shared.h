@@ -45,3 +45,39 @@ struct Best {
   float score;
   int token;
 };
+
+// ------------------------------------------------- for many tokens at once, see batch.metal
+
+#define AS_BLOCKS 8  // tokens in a tile, divided by 16
+#define AS_GLU 9     // two matrices, and SiLU(first)*second as the result
+#define AS_LISTED 10 // the tokens of a tile are named in a list
+#define AS_WHAT 11   // what to turn: 0 queries, 1 keys; 2 only keeps values
+#define TILE 64      // tokens and rows
+
+// Up to 64 tokens that need the same matrices. The places are in units, as in Chosen.
+struct Tile {
+  unsigned int gate, up, down;
+  int first, count;  // of the inputs and results
+};
+
+struct Many {
+  int width, rows, row_bytes;
+};
+
+struct Norms {
+  int width;
+  float eps;
+};
+
+// The result of an expert for a token: where it is, and its weight.
+struct Item {
+  int entry;
+  float weight;
+};
+
+struct AttendMany {
+  int heads, shared_by;
+  int at, tokens;  // the position of the first token, and how many there are
+  int row;         // numbers in a row of the cache
+  float scale, eps;
+};

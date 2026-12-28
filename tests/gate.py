@@ -2,13 +2,15 @@
 
     python3 tests/gate.py [--all | --mutants [--file FILE]] [MODEL.gguf ...]
 
-Without models, it takes those in the folder models/. The engine reads texts one token at a time.
-For some of the tokens (with --all, for each), a slow program in double precision checks the
-result, see tests/reference.cpp. Then the engine goes on writing. It passes if
+Without models, it takes those in the folder models/. The engine reads texts one token at a time,
+and then again with many at once. For some of the tokens (with --all, for each), a slow program in
+double precision checks the result, see tests/reference.cpp. Then the engine goes on writing. It
+passes if
   - the errors of the scores and of what it keeps for later tokens are below LIMITS,
   - it never leaves an expert out that is better than a chosen one by more than the limit,
   - it writes, several tokens ahead of the CPU, the same tokens that it finds best one by one, and
-    ends with the same numbers, bit for bit, and
+    ends with the same numbers, bit for bit,
+  - it does not matter, bit for bit, how a text is divided when the engine reads many at once, and
   - it finds the same numbers, bit for bit, when the texts come in another order, only a part of the
     experts fits into memory, and the SSD has to bring the others.
 With --mutants, it breaks the engine in many small ways instead, and each of them has to fail.
@@ -29,6 +31,7 @@ from typing import BinaryIO
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
+KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
 # The largest values of a good engine so far are 3e-11, 0 and 5e-11.
@@ -36,6 +39,7 @@ LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
+PARTS = (1024, 100, 7)  # tokens at once
 
 
 @dataclass(frozen=True)
@@ -126,9 +130,13 @@ def broken(mutant: Mutant, folder: Path) -> Version:
     if source.count(mutant.old) == 0:
         raise RuntimeError(f"nothing to break for: {mutant.name}")
     changed = source.replace(mutant.old, mutant.new)
-    if mutant.file == "kernels.metal":
+    if mutant.file in KERNELS:
         kernels = folder / "kernels"
-        kernels.write_text((SOURCE / "shared.h").read_text() + changed)
+        kernels.write_text(
+            "".join(
+                changed if name == mutant.file else (SOURCE / name).read_text() for name in KERNELS
+            )
+        )
         return Version(kernels=kernels)
     copy = folder / "copy"  # with what is already built, so that only the changed file is new
     shutil.rmtree(copy, ignore_errors=True)
@@ -168,12 +176,17 @@ def run(
     folder: Path,
     wanted: list[list[int]] | None = None,
     share: float = 1,
+    single: bool = True,
 ) -> list[tuple[bytes, bytes]]:
-    """For each text, the scores of the engine at the positions wanted (or all), and the trace."""
+    """For each text, the scores of the engine at the positions wanted (or all), and the trace.
+
+    If it may read many tokens at once, each of the positions wanted ends such a part.
+    """
     tokens, places, scores, trace = (folder / name for name in ("tokens", "places", "s", "t"))
     write_lines(tokens, texts)
     write_lines(places, wanted or [list(range(len(text))) for text in texts])
-    engine(version, "--share", str(share), "scores", model, tokens, scores, trace, places)
+    how = ["--single"] if single else []
+    engine(version, *how, "--share", str(share), "scores", model, tokens, scores, trace, places)
     with scores.open("rb") as a, trace.open("rb") as b:
         return list(zip(pieces(a, wanted or texts), pieces(b, texts), strict=True))
 
@@ -196,13 +209,18 @@ def positions(length: int, everything: bool) -> list[int]:
 
 
 def check(
-    version: Version, model: Path, texts: list[list[int]], folder: Path, everything: bool
+    version: Version,
+    model: Path,
+    texts: list[list[int]],
+    folder: Path,
+    everything: bool,
+    single: bool,
 ) -> bool:
     """Lets the reference check the engine. Stops at the first token that is wrong."""
     good = True
     for path, text in zip(TEXTS, texts, strict=True):  # a broken engine fails at a short one
         wanted = positions(len(text), everything)
-        [ours] = run(version, model, [text], folder, [wanted])
+        [ours] = run(version, model, [text], folder, [wanted], single=single)
         files = [folder / name for name in ("text", "ours", "did")]
         files[0].write_text(" ".join(map(str, text)))
         files[1].write_bytes(ours[0])
@@ -223,7 +241,8 @@ def check(
                     break
         good = good and count == len(wanted) and program.returncode == 0
         print(
-            f"    {path.stem}: {count} of {len(text)} tokens checked,",
+            f"    {path.stem}, {'one by one' if single else 'many at once'}:",
+            f"{count} of {len(text)} tokens checked,",
             ", ".join(f"{name} {value:.1e}" for name, value in worst.items()),
             "ok" if good else "WRONG",
             flush=True,
@@ -237,7 +256,7 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
     """Writes ahead of the CPU, then reads that one by one, then in another way with less memory."""
     files = [folder / name for name in ("tokens", "scores", "trace")]
     write_lines(files[0], texts)
-    out = engine(version, "write", model, files[0], str(WRITTEN), *files[1:])
+    out = engine(version, "--single", "write", model, files[0], str(WRITTEN), *files[1:])
     written = [json.loads(line)["tokens"] for line in out.splitlines()]
     longer = [text + more for text, more in zip(texts, written, strict=True)]
     ends = [path.read_bytes() for path in files[1:]]
@@ -268,13 +287,36 @@ def check_writing(version: Version, model: Path, texts: list[list[int]], folder:
     return good
 
 
+def check_parts(version: Version, model: Path, texts: list[list[int]], folder: Path) -> bool:
+    """Reads the texts in parts of different sizes. The last token always ends one."""
+    parts = [
+        [sorted({*range(size - 1, len(text), size), len(text) - 1}) for text in texts]
+        for size in PARTS
+    ]
+    ends = [
+        [(raw[-(len(raw) // len(at)) :], trace) for at, (raw, trace) in zip(wanted, all_of, strict=True)]
+        for wanted in parts
+        for all_of in [run(version, model, texts, folder, wanted, single=False)]
+    ]
+    good = all(each == ends[0] for each in ends)
+    print(f"    in parts of {', '.join(map(str, PARTS))} tokens:", end=" ")
+    print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
+    return good
+
+
 def passes(
     version: Version, model: Path, texts: list[list[int]], folder: Path, only: str, everything: bool
 ) -> bool:
     short = [text[:60] for text in texts]
     try:
-        good = only == "writing" or check(version, model, texts, folder, everything)
-        return good and (only == "reading" or check_writing(version, model, short, folder))
+        for single in (True, False):
+            if only == "writing" or (single and only == "batch"):
+                continue
+            if not check(version, model, texts, folder, everything, single):
+                return False
+        if only != "writing" and not check_parts(version, model, texts, folder):
+            return False
+        return only in ("reading", "batch") or check_writing(version, model, short, folder)
     except EngineError as error:
         print("   ", str(error).strip(), "WRONG", flush=True)
         return False
@@ -307,7 +349,7 @@ def main() -> int:
                 if caught.get(mutant.name):
                     continue  # one model is enough
                 print(f"== {model.name}, {mutant.name}", flush=True)
-                only = "writing" if mutant.writes else "reading"
+                only = "writing" if mutant.writes else "batch" if "batch" in mutant.file else "reading"
                 version = broken(mutant, folder)
                 caught[mutant.name] = not passes(version, model, texts, folder, only, False)
         if options.mutants:

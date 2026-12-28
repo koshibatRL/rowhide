@@ -246,11 +246,13 @@ template [[host_name("product_q4k")]] kernel decltype(product<Q4K, 2, 4>) produc
 template [[host_name("product_q6k")]] kernel decltype(product<Q6K, 2, 4>) product<Q6K, 2, 4>;
 template [[host_name("product_f32")]] kernel decltype(product<F32, 1, 1>) product<F32, 1, 1>;
 
-// Which experts take part, from the scores that the router gave them.
+// Which experts take part, from the scores that the router gave them. For one token or more.
 kernel void pick(constant Pick &args [[buffer(0)]], device const float *scores [[buffer(1)]],
                  device const float *bias [[buffer(2)]], device const packed_uint3 *places [[buffer(3)]],
                  device Chosen *chosen [[buffer(4)]], device int *ids [[buffer(5)]],
+                 uint token [[threadgroup_position_in_grid]],
                  ushort lane [[thread_index_in_simdgroup]]) {
+  scores += token*args.experts, chosen += token*MOST_CHOSEN, ids += token*MOST_CHOSEN;
   enum { N = MOST_EXPERTS/32 };
   float p[N], left[N];
   uint3 place[N];

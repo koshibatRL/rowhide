@@ -216,6 +216,12 @@ void Gpu::wait(uint64_t number) {
   inside_->check(number, false);
 }
 
+bool Gpu::done(uint64_t number) const {
+  id<MTLCommandBuffer> commands = inside_->find(number);
+  return commands == nil || inside_->done.signaledValue >= number ||
+         commands.status == MTLCommandBufferStatusError;
+}
+
 void Gpu::keep_awake() {
   constexpr int32_t kTurns = 5000;
   Inside &in = *inside_;

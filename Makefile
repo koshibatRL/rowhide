@@ -2,7 +2,7 @@
 OUT = build
 FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
 LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics
-PARTS = $(patsubst %,$(OUT)/%.o,gguf unicode tokenizer reader store watch gpu kernels model compare)
+PARTS = $(patsubst %,$(OUT)/%.o,gguf unicode tokenizer reader store watch gpu kernels model batch compare)
 
 all: $(OUT)/rowhide
 
@@ -15,9 +15,9 @@ $(OUT)/%.o: src/%.mm $(wildcard src/*.h)
 	clang++ $(FLAGS) -fobjc-arc -c $< -o $@
 
 # the source of the kernels becomes a part of the program, which compiles it when it starts
-$(OUT)/kernels.o: src/kernels.metal src/shared.h
+$(OUT)/kernels.o: src/shared.h src/kernels.metal src/batch.metal
 	@mkdir -p $(OUT)
-	(echo 'extern const char kKernels[] = {'; cat src/shared.h src/kernels.metal | xxd -i; echo ', 0};') > $(OUT)/kernels.cpp
+	(echo 'extern const char kKernels[] = {'; cat $^ | xxd -i; echo ', 0};') > $(OUT)/kernels.cpp
 	clang++ -std=c++20 -c $(OUT)/kernels.cpp -o $@
 
 $(OUT)/rowhide: $(OUT)/main.o $(PARTS)

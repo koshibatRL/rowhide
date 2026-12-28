@@ -75,8 +75,25 @@ void put_trace(const Model &model, std::ofstream &out) {
 
 // Only the scores after the tokens at some positions; none named: after all.
 void scores(Model &model, const std::vector<int> &tokens, const std::vector<int> &positions,
-            std::ofstream &out, std::ofstream &trace) {
+            bool single, std::ofstream &out, std::ofstream &trace) {
   model.forget();
+  if (!single && !positions.empty()) {  // reads as much at once as the positions allow
+    const std::span all(tokens);
+    std::vector<std::vector<char>> did;
+    int at = 0;
+    for (const int position : positions) {
+      model.read(all.subspan(static_cast<size_t>(at), static_cast<size_t>(position + 1 - at)), &did);
+      at = position + 1;
+      model.wait();
+      put_scores(model, out);
+    }
+    model.read(all.subspan(static_cast<size_t>(at)), &did);
+    for (const std::vector<char> &each : did) {
+      trace.write(each.data(), static_cast<std::streamsize>(each.size()));
+    }
+    model.finish();
+    return;
+  }
   for (const int token : tokens) {
     model.read(token);
     model.wait();
@@ -87,10 +104,15 @@ void scores(Model &model, const std::vector<int> &tokens, const std::vector<int>
   model.finish();
 }
 
-void write(Model &model, const std::vector<int> &tokens, int count) {
+void write(Model &model, const std::vector<int> &tokens, bool single, int count) {
   model.forget();
   const double start = now_ms();
-  for (const int token : tokens) model.read(token), model.wait();
+  if (single) {
+    for (const int token : tokens) model.read(token), model.wait();
+  } else {
+    model.read(tokens);
+  }
+  model.wait();
   const double read = now_ms();
   const int from = model.length();
   for (int i = 0; i < count; i++) {
@@ -112,7 +134,7 @@ void write(Model &model, const std::vector<int> &tokens, int count) {
 void ask(Model &model, const rowhide::Tokenizer &tokenizer, const std::vector<int> &question,
          int count) {
   const double start = now_ms();
-  for (const int token : question) model.read(token), model.wait(kAhead);
+  model.read(question);
   model.wait();
   const double read = now_ms();
   const int from = model.length();
@@ -155,6 +177,8 @@ void wait_for_turn() {
 
 int main(int argc, char **argv) try {
   double share = 1;
+  const bool single = argc > 1 && std::string(argv[1]) == "--single";
+  if (single) argc--, argv++;
   if (argc > 2 && std::string(argv[1]) == "--share") {
     share = std::stod(argv[2]);
     if (!(share > 0 && share <= 1)) throw std::runtime_error("a share is between 0 and 1");
@@ -235,11 +259,11 @@ int main(int argc, char **argv) try {
     const auto positions = argc == 7 ? texts_in(argv[6]) : std::vector<std::vector<int>>();
     if (argc == 7 && positions.size() != texts.size()) throw std::runtime_error("other positions");
     for (size_t t = 0; t < texts.size(); t++) {
-      scores(model, texts[t], argc == 7 ? positions[t] : std::vector<int>(), out, trace);
+      scores(model, texts[t], argc == 7 ? positions[t] : std::vector<int>(), single, out, trace);
     }
   } else {
     for (const std::vector<int> &text : texts) {
-      write(model, text, count);
+      write(model, text, single, count);
       if (out.is_open()) put_scores(model, out), put_trace(model, trace);
     }
   }

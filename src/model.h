@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,8 @@ class Model {
 
   // Lets the model read a token. The scores of all words for the next one are there after wait().
   void read(int token);
+  // The same for many, and much faster. For tests, it also keeps what trace() says of each token.
+  void read(std::span<const int> tokens, std::vector<std::vector<char>> *traces = nullptr);
   // The same, with the most likely token after all that it has read or written so far.
   // Both return at once if all experts are in memory. If not, they need the CPU to bring them.
   void write();
@@ -68,8 +71,9 @@ class Model {
 
   double gpu_seconds() const;  // for the last token; only if all experts are in memory
 
+  struct Inside;  // see inside.h
+
  private:
-  struct Inside;
   std::unique_ptr<Inside> inside_;
 };
 
