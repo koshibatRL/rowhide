@@ -36,7 +36,8 @@ $(OUT)/test_%: tests/test_%.cpp
 	clang++ $(FLAGS) $^ $(LINK) -o $@
 
 TESTS = $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/test_*.cpp))
-check: $(TESTS)
+check: $(TESTS) $(OUT)/engine
 	for t in $(TESTS); do $$t || exit 1; done
+	python3 tests/broken.py
 
 .PHONY: all check
