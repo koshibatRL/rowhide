@@ -11,7 +11,8 @@ passes if
   - it never leaves an expert out that is better than a chosen one by more than the limit,
   - it writes, several tokens ahead of the CPU, the same tokens that it finds best one by one, and
     ends with the same numbers, bit for bit,
-  - it does not matter, bit for bit, how a text is divided when the engine reads many at once, and
+  - it does not matter, bit for bit, how a text is divided when the engine reads many at once (in
+    parts of two tokens or more, as other kernels read a single one), and
   - it finds the same numbers, bit for bit, when the texts come in another order, only a part of the
     experts fits into memory, and the SSD has to bring the others.
 With --mutants, it breaks the engine in many small ways instead, and the tests have to notice each
@@ -46,8 +47,9 @@ TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.s
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
-PARTS = (1024, 100, 7)  # tokens at once
+PARTS = (1024, 513, 100, 7)  # tokens at once, at most 40 times and then the rest
 TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
+LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
 
@@ -294,6 +296,65 @@ MUTANTS = [
         "many",
         "the scores are no numbers",
     ),
+    Mutant(
+        "more experts than there are spare slots",
+        " || group.size() == store.spares() / 2",
+        "",
+        "batch.cpp",
+        "many",
+        "the engine hangs",
+    ),
+    Mutant(
+        "a long text loses its end",
+        "tokens = tokens.subspan(some);",
+        "tokens = tokens.subspan(some - 1);",
+        "model.cpp",
+        "many",
+    ),
+    Mutant(
+        "a single token at the end of a chunk",
+        "in.at(args[1] - 2, j)",
+        "in.at(max(args[1] - 2, 0), j)",
+        "batch.metal",
+        "many",
+    ),
+    Mutant("only 1024 numbers", "256*group.x + lane", "0*group.x + lane", "batch.metal", "many"),
+    Mutant(
+        "no eps for queries",
+        "simd_sum(squares)/D + args.eps",
+        "simd_sum(squares)/D",
+        "batch.metal",
+        "many",
+    ),
+    Mutant(
+        "no expert is any good",
+        "left[i] + p[i] : NEVER",
+        "NEVER : NEVER",
+        "kernels.metal",
+        "many",
+        TWICE,
+    ),
+    Mutant(
+        "read ahead for nothing",
+        "slot >= 0 && layer.slots[static_cast<size_t>(slot)].good()",
+        "slot >= 0",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "a slot that the SSD still fills",
+        "if (slot.expert < 0) Reader::wait(slot.pending, 0);",
+        "if (slot.expert < -1) Reader::wait(slot.pending, 0);",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "an expert stays that could not be read",
+        "slot.expert >= 0) work.release(layer, slot.expert);",
+        "slot.expert >= 0) slot.pending.failed = false;",
+        "store.cpp",
+        "build/test_store",
+    ),
 ]
 
 
@@ -351,9 +412,19 @@ def engine(version: Version, *arguments: str | Path) -> str:
     environment = {name: value for name, value in os.environ.items() if name != "ROWHIDE_KERNELS"}
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
-    done = subprocess.run(
-        [version.program, *arguments], capture_output=True, text=True, env=environment
-    )
+    patience = None if version == Version() else 60  # a broken one may never end
+    try:
+        done = subprocess.run(
+            [version.program, *arguments],
+            capture_output=True,
+            text=True,
+            env=environment,
+            timeout=patience,
+        )
+    except subprocess.TimeoutExpired as late:
+        if b"waiting until another program" in (late.stderr or b""):
+            raise RuntimeError("another program uses the GPU, so this says nothing") from None
+        raise EngineError("the engine hangs") from None
     if done.returncode != 0:
         raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
     return done.stdout
@@ -373,14 +444,18 @@ def real_case(model: Path) -> Case:
 
 
 def tiny_cases(folder: Path) -> list[Case]:
-    """Both kinds of models, with random tokens. In the third one, no expert is good for some of the
-    tokens, and it cannot read many at once. The numbers of the first do not lie in the file as
-    usual."""
+    """Both kinds of models, with random tokens. The numbers of the first do not lie in the file as
+    usual. The second has more experts than the store has spare slots. In the third, no expert is
+    good for some of the tokens, and it cannot read many at once. The last one is wider, and its
+    queries and keys are so small that the smallest numbers in a formula matter."""
     kinds = {
         "lfm2moe": tiny("lfm2moe", align=4096),
-        "minicpm5_moe": tiny("minicpm5_moe"),
+        "minicpm5_moe": tiny("minicpm5_moe", experts=160),
         "no good expert": tiny("minicpm5_moe", experts=24),
+        "wide": tiny("lfm2moe", width=1280),
     }
+    for name in ("q", "k"):
+        kinds["wide"] = kinds["wide"].matrix(f"blk.1.attn_{name}.weight", spread=0.003)
     for layer in (1, 2):
         router = f"blk.{layer}.ffn_gate_inp.weight"
         kinds["no good expert"] = kinds["no good expert"].matrix(router, mean=0.7)
@@ -389,8 +464,11 @@ def tiny_cases(folder: Path) -> list[Case]:
     for name, model in kinds.items():
         path = folder / f"{name}.gguf"
         path.write_bytes(gguf(model))
+        few = TINY_TEXTS[:-1]
+        sizes = {"lfm2moe": (*TINY_TEXTS, LONG_TEXT), "no good expert": few, "wide": few}
         texts = {
-            f"{size} tokens": [rng.randrange(WORDS) for _ in range(size)] for size in TINY_TEXTS
+            f"{size} tokens": [rng.randrange(WORDS) for _ in range(size)]
+            for size in sizes.get(name, TINY_TEXTS)
         }
         cases.append(Case(path, texts))
     return cases
@@ -512,7 +590,10 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
     always ends one. And reads each text alone, so that there is no more memory than it needs."""
     model, texts = case.model, list(case.texts.values())
     parts = [
-        [sorted({*range(size - 1, len(text), size), len(text) - 1}) for text in texts]
+        [
+            sorted({*range(size - 1, min(len(text), 40 * size), size), len(text) - 1})
+            for text in texts
+        ]
         for size in PARTS
     ]
     ends = [

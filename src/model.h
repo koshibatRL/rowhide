@@ -50,6 +50,8 @@ class Model {
 
   void forget();  // begins a new text
 
+  // If one of the following throws std::runtime_error, nothing but forget() makes sense after it.
+
   // Lets the model read a token. The scores of all words for the next one are there after wait().
   void read(int token);
   // The same for many, and much faster. For tests, it also keeps what trace() says of each token.
@@ -64,7 +66,7 @@ class Model {
   const float *scores() const;  // after the last token
   int written(int at) const;   // the token at a position of the text; wait() first
 
-  // What the last token did, for tests. For every layer: the experts that it chose as ints, without
+  // What the last token did if it came alone, for tests. For every layer: the experts that it chose as ints, without
   // the shared one, and what it left behind. This is its key and value in the cache (halves), or
   // the numbers that a convolution needs for the next two (floats).
   std::vector<char> trace() const;

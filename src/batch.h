@@ -47,7 +47,7 @@ struct Batch {
   void attention(int layer, Place g);
   void convolution(int layer, Place g);
   void route(int layer);
-  void count_uses(int layer);
+  void count_uses();
   void feed(int layer);
   void feed_from_ssd(int layer, Matrices m);
   void experts(size_t from, size_t to, const Matrices &m);

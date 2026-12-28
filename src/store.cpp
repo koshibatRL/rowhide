@@ -55,7 +55,9 @@ struct Store::Work {
     int expert = -1;
     Pending pending;
     int layer = -1;  // of a spare one
-    bool open() const { return expert < 0 && pending.left.load(std::memory_order_acquire) == 0; }
+    bool quiet() const { return pending.left.load(std::memory_order_acquire) == 0; }
+    bool open() const { return expert < 0 && quiet(); }
+    bool good() const { return expert >= 0 && quiet() && !pending.failed.load(std::memory_order_relaxed); }
   };
   // What a layer has to do in a sweep
   struct Sweep {
@@ -91,6 +93,7 @@ struct Store::Work {
   // Moves experts to keep from spare slots into those of the layer. Returns how many still wait.
   int settle(Layer &layer);
   bool make_room(Layer &layer);
+  void finish(int number);  // the sweep of a layer
 
   Reader &reader;
   char *memory;
@@ -335,9 +338,21 @@ int Store::Work::settle(Layer &layer) {
     }
     Expert &expert = layer.experts[static_cast<size_t>(spare.expert)];
     to->expert = spare.expert, spare.expert = -1;
+    to->pending.failed.store(false, std::memory_order_relaxed);  // that was another one
     expert.slot = static_cast<int>(index), expert.spare = -1;
   }
   return waiting;
+}
+
+// The reader may still write into slots of experts that had to go. Once it does not, there is one
+// for each expert that waits in a spare slot, and take() can use the others.
+void Store::Work::finish(int number) {
+  Layer &layer = layers[static_cast<size_t>(number)];
+  for (Slot &slot : layer.slots) {
+    if (slot.expert < 0) Reader::wait(slot.pending, 0);
+  }
+  settle(layer);
+  sweeps.erase(std::find(sweeps.begin(), sweeps.end(), number));
 }
 
 void Store::expect(int number) {
@@ -361,14 +376,19 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   if (sweep.begun) throw std::runtime_error("a step has to wait for the one before");
   sweep.begun = true;
   sweep.needed.assign(uses.size(), 0), sweep.keep = sweep.in_use = sweep.needed;
-  std::vector<int> known;  // those that could stay
+  // Those that could stay. What was read ahead for nothing has to go, unless it is there already:
+  // nobody would look again whether it arrives.
+  std::vector<int> known;
   for (size_t e = 0; e < uses.size(); e++) {
     for (const int step : uses[e]) {
       Work::use(layer.experts[e], layer.step + 1 + static_cast<uint64_t>(step), work.half_life);
     }
     sweep.needed[e] = !uses[e].empty();
     sweep.open += sweep.needed[e];
-    if (sweep.needed[e] || layer.experts[e].slot >= 0) known.push_back(static_cast<int>(e));
+    const int slot = layer.experts[e].slot;
+    if (sweep.needed[e] || (slot >= 0 && layer.slots[static_cast<size_t>(slot)].good())) {
+      known.push_back(static_cast<int>(e));
+    }
   }
   layer.step += static_cast<uint64_t>(steps);
   work.counts.taken += static_cast<uint64_t>(sweep.open);
@@ -379,7 +399,7 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   for (size_t e = 0; e < uses.size(); e++) {
     if (!sweep.needed[e] && !sweep.keep[e]) work.release(layer, static_cast<int>(e));
   }
-  if (sweep.open == 0) work.sweeps.erase(std::find(work.sweeps.begin(), work.sweeps.end(), number));
+  if (sweep.open == 0) work.finish(number);
   work.read_on();
 }
 
@@ -410,19 +430,11 @@ void Store::leave(int number, int each) {
   if (!work.swept(number) || !sweep.begun || e >= layer.experts.size() || !sweep.needed[e]) {
     throw std::runtime_error("the sweep does not need this expert");
   }
+  if (!sweep.in_use[e]) throw std::runtime_error("an expert cannot leave before it is there");
   sweep.needed[e] = 0;
   if (!sweep.keep[e]) work.release(layer, each);
-  int waiting = work.settle(layer);
-  if (--sweep.open == 0) {
-    // Now there is a slot for each, but the reader may still write into some of them.
-    while (waiting > 0) {
-      for (Work::Slot &slot : layer.slots) {
-        if (slot.expert < 0) Reader::wait(slot.pending, 0);
-      }
-      waiting = work.settle(layer);
-    }
-    work.sweeps.erase(std::find(work.sweeps.begin(), work.sweeps.end(), number));
-  }
+  work.settle(layer);
+  if (--sweep.open == 0) work.finish(number);
   work.read_on();
 }
 
@@ -430,9 +442,7 @@ void Store::stop() {
   Work &work = *work_;
   for (Work::Layer &layer : work.layers) {
     for (Work::Slot &slot : layer.slots) {
-      if (Reader::wait(slot.pending, 0) || slot.expert < 0) continue;
-      work.release(layer, slot.expert);
-      slot.pending.failed.store(false, std::memory_order_relaxed);
+      if (!Reader::wait(slot.pending, 0) && slot.expert >= 0) work.release(layer, slot.expert);
     }
     layer.asked.clear();
   }

@@ -71,7 +71,8 @@ class Store {
   // Throws std::runtime_error if it could not be read. Then only stop() may follow.
   bool there(int layer, int expert, Place &place);
 
-  // Nobody needs the expert any more in this sweep. When all have left, the layer is done.
+  // Nobody needs the expert any more in this sweep. When all have left, the layer is done. (Then
+  // this may wait for the SSD, if it still reads something that turned out to be of no use.)
   void leave(int layer, int expert);
 
   size_t spares() const;
