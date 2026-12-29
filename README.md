@@ -40,7 +40,7 @@ curl -L -O https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.
 build/rowhide ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 ```
 
-All experts stay in memory unless you say otherwise, and Rowhide then needs 5.2&nbsp;GB of it. If there isn't enough, it warns you, but macOS may still stop it. So choose a smaller share then. This keeps half of the experts in memory and needs 2.9&nbsp;GB:
+All experts stay in memory unless you say otherwise. With this model, Rowhide then needs 5.2&nbsp;GB. If there isn't enough, it warns you, but macOS may still stop it. So choose a smaller share then. This keeps half of the experts in memory and needs 2.9&nbsp;GB:
 
 ```bash
 build/rowhide --share 0.5 ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
