@@ -2,7 +2,7 @@
 
     make build/rowhide && python3 tests/broken.py [PART_OF_A_NAME]
 
-Makes two tiny models with random weights, one of each kind that the engine knows, and makes sure
+Makes five tiny models with random weights, one of each kind that the engine knows, and makes sure
 that it runs them, and prints what it writes as text. Then it breaks them, in one place at a time.
 The engine passes if it refuses each of these with a reason, in time. A GPU that fails is no
 refusal, and "vector" is no reason. It also tries wrong commands, and a file that loses its end
@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -205,6 +206,8 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
             "expert_weights_norm": True,
             "expert_weights_scale": 3.66,
         }
+    if kind == "qwen3moe":
+        settings["expert_shared_feed_forward_length"] = 0
     pairs = [a + b for a in string.ascii_letters for b in string.ascii_letters]
     words = [*MARKS, *(chr(code) for code in range(33, 127)), *pairs]
     table: dict[str, Value] = {
@@ -505,6 +508,7 @@ def qwen3moe_ways() -> Iterator[Way]:
         model, "blk.1.exp_probs_b.bias", "blk.0.ffn_gate.weight", "blk.0.attn_gate.weight"
     )
     yield from settings(model, {"expert_used_count": [0, 33], "attention.key_length": [0, 64]})
+    yield from settings(model, {"expert_shared_feed_forward_length": [HIDDEN]})
     yield Way("another router", model.new_setting("expert_gating_func", 2))
     yield Way("a layer without experts", model.new_setting("leading_dense_block_count", 1))
 
@@ -533,6 +537,12 @@ def llama_ways() -> Iterator[Way]:
             f"turns {bad} times slower", model.matrix("rope_freqs.weight", mean=bad, spread=0)
         )
     yield Way("stretched positions", model.new_setting("rope.scaling.factor", 8.0))
+    words = model.settings["tokenizer.ggml.tokens"]
+    assert isinstance(words, list)
+    for mark in ("<|im_start|>", "<|im_end|>"):
+        others = ["<|other|>" if word == mark else str(word) for word in words]
+        changed = model.setting("tokenizer.ggml.tokens", others)
+        yield Way(f"another form of conversation, no {mark}", changed, command="ask")
 
 
 def share_ways() -> Iterator[Way]:
@@ -773,7 +783,11 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
                 with path.open("r+b") as file:
                     file.truncate(len(data) // 2)
                 fcntl.flock(lock, fcntl.LOCK_UN)
+                # Once it has loaded the model it has the GPU for itself, and has no excuse.
+                watch = threading.Timer(60 if sign == "loaded in" else 900, p.kill)
+                watch.start()
                 said = p.stderr.read().replace(str(path), "MODEL").strip()
+                watch.cancel()
         if p.returncode != 1 or reason not in said:
             yield (
                 f'the file loses its end after "{sign}", while the engine {name}',

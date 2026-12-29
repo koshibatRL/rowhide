@@ -219,6 +219,22 @@ def report(share: float, rows: list[dict[str, Any]]) -> None:
     print(f"  other programs needed at most {busy:.0f}% of a core before a run")
 
 
+def versions(program: str) -> dict[str, str]:
+    """When, where, and with which programs"""
+    told = subprocess.run([program, "--version"], check=True, capture_output=True, text=True)
+    llama = re.search(r"version: (.+)", told.stdout + told.stderr)
+    changed = say("git", "-C", HERE, "status", "--porcelain", "--", "../src")
+    return {
+        "measured": time.strftime("%Y-%m-%d %H:%M"),
+        "machine": f"{say('sysctl', '-n', 'machdep.cpu.brand_string').strip()}, "
+        f"{int(say('sysctl', '-n', 'hw.memsize')) >> 30} GB, "
+        f"macOS {say('sw_vers', '-productVersion').strip()}",
+        "rowhide": say("git", "-C", HERE, "rev-parse", "--short", "HEAD").strip()
+        + (" with changes" if changed else ""),
+        "llama.cpp": llama[1] if llama else "unknown",
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=Raw)
     parser.add_argument("--read", type=int, metavar="TOKENS", help="measure reading, not writing")
@@ -238,7 +254,7 @@ def main() -> None:
     count = 1 if length else COUNT
     out = HERE / f"{Path(model).stem}{f'-read-{length}' if length else ''}.json"
     rng = random.Random(0)
-    saved: dict[str, Any] = {"model": Path(model).name, "shares": {}}
+    saved: dict[str, Any] = {"model": Path(model).name} | versions(program) | {"shares": {}}
     for share in options.shares:
         rows: list[dict[str, Any]] = []
         # MiB; llama.cpp gets as much

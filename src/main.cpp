@@ -268,7 +268,7 @@ int run(int argc, char **argv) {
     if (tokenizer.size() < file.tensor("token_embd.weight").shape[1]) {
       throw std::runtime_error("the model has more words than its table");
     }
-    std::vector<int> question;
+    std::vector<int> question = tokenizer.conversation({});  // or an error, before it takes long
     if (what == "ask") question = tokenizer.conversation(std::vector<rowhide::Message>{{"user", argv[3]}});
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;

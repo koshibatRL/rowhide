@@ -45,10 +45,9 @@ SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest values of a good engine so far are 3e-11, 0 and 5e-11.
+# The largest values of a good engine so far are 5.5e-11, 0 and 5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 TALKS = 100  # conversations
-APART = 1e-3  # between two honest ways to read a text; the scores of all words spread by about 1
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
 PARTS = (1024, 513, 100, 7)  # tokens at once, at most 40 times and then the rest
@@ -203,6 +202,13 @@ MUTANTS = [
         "s.width > 99 * kWidest",
         "model.cpp",
         "broken wide enough",
+    ),
+    Mutant(
+        "any form of conversation",
+        "if (encode(mark, false, true).size() == 1) continue;",
+        "if (mark) continue;",
+        "tokenizer.cpp",
+        "broken another form",
     ),
     Mutant("any setting", "known.count(each) == 0", "false", "model.cpp", "broken nobody knows"),
     # these only show when many tokens are read at once
@@ -806,8 +812,10 @@ def engine(version: Version, *arguments: str | Path) -> str:
             # not if it was busy for half of the time: it does not rest while it waits for the GPU.
             busy = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
             waited = b"waiting until another program" in (late.stderr or b"")
-            if not waited or busy > 30 or more_tries == 0:
+            if not waited or busy > 30:
                 raise EngineError("the engine hangs") from None
+            if more_tries == 0:
+                sys.exit("other programs use the GPU all the time, so this says nothing")
     if done.returncode != 0:
         raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
     return done.stdout
@@ -1039,17 +1047,16 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
 
 def check_talks(version: Version, case: Case, folder: Path) -> bool:
     """Random conversations that go on, go back, start again and use the SSD, against a model that
-    reads each of them anew. The same text in other parts gives other rounding, so the scores can
-    be a little apart."""
+    reads each of them anew."""
     tokens = folder / "tokens"
     write_lines(tokens, [[1]])
     with tempfile.TemporaryDirectory(dir=folder) as place:
         out = engine(version, "talks", case.model, tokens, place, str(TALKS))
     found = json.loads(out)
-    good = bool(found["apart"] <= APART and found["kept"] > 0.2)
+    good = bool(found["same"] == TALKS and found["kept"] > 0.2)
     print(
         f"    {TALKS} random conversations, {found['kept']:.0%} of the tokens known already:",
-        f"the scores are {found['apart']:.1e} apart,",
+        f"{found['same']} with the same bits",
         "ok" if good else "WRONG",
         flush=True,
     )
