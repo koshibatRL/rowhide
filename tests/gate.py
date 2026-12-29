@@ -145,11 +145,11 @@ MUTANTS = [
     ),
     Mutant(
         "what was calculated without an expert stays",
-        "chosen[i].down == unit(i, 2);",
-        "chosen[i].down == unit(i, 2), right[i] = true;",
+        "if (!bring(m, part)) prepare(m + 1), submit(end(m) + 1, end(m + 1));",
+        "bring(m, part), part.clear();",
         "model.cpp",
         "writing",
-        (*NONE, "a step has to wait for the one before"),
+        NONE,
     ),
     Mutant(
         "the layer is not finished again",
@@ -166,6 +166,14 @@ MUTANTS = [
         "model.cpp",
         "writing",
         NONE,
+    ),
+    Mutant("the GPU does not run ahead", "kAhead = 6;", "kAhead = 0;", "model.cpp", "writing"),
+    Mutant(
+        "guesses for the wrong layer",
+        "store.prepare(static_cast<int>(next), chosen_ones(next));",
+        "store.prepare(static_cast<int>(next), chosen_ones(which));",
+        "model.cpp",
+        "writing",
     ),
     Mutant(
         "old rows that are infinite",
@@ -568,8 +576,8 @@ MUTANTS = [
     ),
     Mutant(
         "an error harms the next text",
-        "each.inputs || !inside_->doubtful",
-        "each.inputs || inside_->doubtful",
+        "if (each.inputs || !inside_->doubtful) continue;",
+        "continue;",
         "model.cpp",
         "server broken_token",
     ),
@@ -1043,7 +1051,8 @@ def tiny_cases(folder: Path) -> list[Case]:
         "minicpm5_moe": tiny("minicpm5_moe", experts=160),
         "no good expert": tiny("minicpm5_moe", experts=24),
         "wide": tiny("lfm2moe", width=1280),
-        "qwen3moe": tiny("qwen3moe", layers=10),  # more than the GPU runs ahead
+        # with layers for the GPU to run ahead, and with room in memory for the experts it guesses
+        "qwen3moe": tiny("qwen3moe", experts=64, layers=10),
         "qwen3": tiny("qwen3"),
         "llama": tiny("llama"),
     }
@@ -1179,6 +1188,19 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     good = run(version, model, longer[::-1], folder, share=SHARE)[::-1] == first
     print(f"    {SHARE:.0%} of the experts in memory, texts in another order:", end=" ")
     print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
+    if not good:
+        return False
+    # Does the GPU run ahead while it waits, and is that of any use? The numbers do not show it.
+    less = engine(version, "--share", str(SHARE), "write", model, files[0], str(WRITTEN))
+    rows = [json.loads(line) for line in less.splitlines()]
+    missing, guessed, right = (
+        sum(row[name] for row in rows) for name in ("missing", "guessed", "right")
+    )
+    if missing == 0 or model.stem == "no good expert":  # it has no room for guesses
+        return True
+    good = guessed > missing / 10 and right > guessed / 2
+    print(f"    {missing} experts from the SSD, {guessed} of them guessed, {right} right:", end=" ")
+    print("ok" if good else "WRONG", flush=True)
     return good
 
 

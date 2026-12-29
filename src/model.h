@@ -105,6 +105,7 @@ class Model {
   std::vector<char> trace() const;
 
   double gpu_seconds() const;  // for the last token; only if all experts are in memory
+  Store::Counts experts() const;  // since the start; zeros if all are in memory
 
   struct Inside;  // see inside.h
 

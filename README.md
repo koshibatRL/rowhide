@@ -99,7 +99,7 @@ The times after 8,000 tokens come from a separate trial with a slightly older ve
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 159 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 161 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which can take half an hour.
 

@@ -775,5 +775,8 @@ void Model::finish() {
 }
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }
+Store::Counts Model::experts() const {
+  return inside_->weights.store ? inside_->weights.store->counts() : Store::Counts{};
+}
 
 }  // namespace rowhide

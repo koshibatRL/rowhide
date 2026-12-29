@@ -388,11 +388,13 @@ def test_connections(port: int) -> None:
 
 def test_broken_token(port: int) -> None:
     """A text that the model cannot calculate must not harm the ones after it."""
-    good = [user("Why is the sky blue?")]
-    text = said(ask(port, good))
-    code, body = ask(port, [user("Why is ~ the sky blue? " * 40)])
-    assert code == 500 and "no numbers" in body["error"]["message"], (code, body)
-    assert said(ask(port, good)) == text
+    # The engine reads 32 rows of the cache at once, also those after the text. So one of the good
+    # texts has to end within them, and the bad one must leave no numbers in any row.
+    for good in ([user("Why is the sky blue")], [user("Why is the sky blue?")]):
+        text = said(ask(port, good))
+        code, body = ask(port, [user("~" * 300)])
+        assert code == 500 and "no numbers" in body["error"]["message"], (code, body)
+        assert said(ask(port, good)) == text
     path, head = "/v1/chat/completions", {"Content-Type": "application/json"}
     request = json.dumps({"messages": [user("Why is ~ the sky blue?")], "stream": True})
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
@@ -490,7 +492,10 @@ def test_lost_end(model: Model) -> None:
                 head = {"Content-Type": "application/json"}
                 connection.request("POST", "/v1/chat/completions", json.dumps(body), head)
                 answer = connection.getresponse()
-                assert b'"delta"' in answer.readline()  # it has begun
+                line = b""
+                while b'"content": "' not in line or b'"content": ""' in line:
+                    line = answer.readline()  # until it has read the question
+                    assert line, "no answer"
                 with path.open("r+b") as file:
                     file.truncate(len(data) // 3)
                 lost += b"cannot read" in answer.read()
@@ -498,7 +503,7 @@ def test_lost_end(model: Model) -> None:
                 with path.open("r+b") as file:
                     file.write(data)
                 assert said(ask(port, good, max_tokens=5)) == text
-            assert lost > 10, lost  # an answer may end before
+            assert lost > 10, lost  # some answers may end before
 
 
 def test_shelf(model: Model) -> None:

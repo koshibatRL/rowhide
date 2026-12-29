@@ -87,6 +87,7 @@ void write(Model &model, const std::vector<int> &tokens, bool single, int count)
   model.wait();
   const double read = now_ms();
   const int from = model.length();
+  const Store::Counts before = model.experts();
   for (int i = 0; i < count; i++) {
     model.write();
     model.wait(kAhead);
@@ -94,9 +95,12 @@ void write(Model &model, const std::vector<int> &tokens, bool single, int count)
   model.wait();
   const double end = now_ms();
   model.finish();
-  std::printf("{\"read_ms\": %.3f, \"write_ms\": %.3f, \"gpu_ms\": %.3f, \"tokens\": [",
+  std::printf("{\"read_ms\": %.3f, \"write_ms\": %.3f, \"gpu_ms\": %.3f, ",
               (read - start) / static_cast<double>(tokens.size()), (end - read) / count,
               model.gpu_seconds() * 1e3);
+  const Store::Counts after = model.experts();
+  std::printf("\"missing\": %llu, \"guessed\": %llu, \"right\": %llu, \"tokens\": [",
+              after.missing - before.missing, after.guessed - before.guessed, after.right - before.right);
   for (int i = 0; i < count; i++) std::printf(i ? ", %d" : "%d", model.written(from + i));
   std::printf("]}\n");
 }

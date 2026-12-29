@@ -564,6 +564,30 @@ void test_slots_in_use() {
   }
 }
 
+// The same with fewer slots than experts. All that the sweep needs are in spare ones, and have to get
+// those of the layer when they are free, also if the SSD fills them last with what nobody needs.
+void test_slots_that_come_late() {
+  const Store::Setup setup{kExperts, 3, 16, kExperts};
+  const int layer = kLayers - 1;
+  std::vector<Names> uses(kExperts);
+  const Names needed = {2, 3, kExperts - 1};
+  for (const int each : needed) uses[static_cast<size_t>(each)] = {0};
+  const Arena arena(setup);
+  Reader reader(path, {12, kBlock, 12});
+  for (int i = 0; i < 300; i++) {
+    Store store(reader, layers, setup, arena.begin());
+    Store::Place place;
+    store.expect(layer);  // 0, 1 and 2 in the slots of the layer, and the others in spare ones
+    store.begin(layer, 1, uses);
+    for (const int each : needed) {
+      while (!store.there(layer, each, place)) {
+      }
+      store.leave(layer, each);
+    }
+    for (const int each : needed) assert(store.has(layer, each, place) && arena.holds(place, layer, each));
+  }
+}
+
 // Guesses that are right cost no second read, wrong ones never touch what a step needs or has, and
 // a step finds a slot for each of its experts whatever has been guessed before.
 void test_guesses() {
@@ -941,6 +965,7 @@ int main() {
   test_stop();
   test_ahead();
   test_slots_in_use();
+  test_slots_that_come_late();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();
