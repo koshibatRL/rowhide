@@ -381,7 +381,9 @@ int context_for(const std::string &what, const std::vector<std::vector<int>> &te
   if (what == "talks") return kContext;
   size_t longest = 0;
   for (const std::vector<int> &text : texts) longest = std::max(longest, text.size());
-  return static_cast<int>(longest) + (what == "write" ? count_in(others[0]) : 64) + 1;
+  // For scores no more than needed, so that a step that writes behind the last token has no room.
+  const int more = what == "write" ? count_in(others[0]) : what == "scores" ? 0 : 64;
+  return static_cast<int>(longest) + more + 1;
 }
 
 int try_out(const Weights &weights, const Gguf &file, const std::string &what,
