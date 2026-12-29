@@ -285,7 +285,7 @@ MUTANTS = [
         *CORES,
     ),
     Mutant("high bits of the neighbor", "int8_t>(-2 * part)", "int8_t>(-2 * (part ^ 1))", *CORES),
-    Mutant("SiLU of little precision", "1.6666665459e-1f", "1.666e-1f", *CORES),
+    Mutant("SiLU of little precision", "1.6666665459e-1f", "1.66e-1f", *CORES),
     Mutant(
         "the old sum stays",
         "there ? vld1q_f32(to + j) : vdupq_n_f32(0)",
@@ -302,6 +302,7 @@ MUTANTS = [
         "[](const auto &each) { return each->done; });",
         *CORES,
     ),
+    Mutant("named for each part", "--parts[name] == 0", "--parts[name] >= 0", *CORES),
     Mutant("named twice", "std::exchange(inside_->finished, {})", "inside_->finished", *CORES),
     Mutant("does not wait for the sum", "return false;\n  }\n", "return true;\n  }\n", *CORES),
     Mutant(
@@ -332,6 +333,7 @@ MUTANTS = [
         "      give(e, &locations[3 * e]), store.leave(l, static_cast<int>(e));\n",
         "batch.cpp",
         "many",
+        ("the sweep does not need this expert",),
     ),
     Mutant(
         "chunks at the same place", "in.length + first, n,", "in.length, n,", "batch.cpp", "many"

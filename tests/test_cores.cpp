@@ -170,12 +170,12 @@ double error_of(const Model &m, const std::vector<float> &sum) {
   for (size_t t = 0; t < kTokens; t++) {
     double square = 0, wrong = 0;
     for (size_t i = t * width; i < (t + 1) * width; i++) {
+      assert(!std::isnan(sum[i]));
       square += right[i] * right[i];
       wrong = std::max(wrong, std::abs(static_cast<double>(sum[i]) - right[i]));
     }
     if (square == 0) assert(wrong == 0);  // no expert: exactly nothing
     if (square > 0) worst = std::max(worst, wrong / std::sqrt(square / static_cast<double>(width)));
-    if (std::isnan(wrong)) return wrong;
   }
   return worst;
 }
@@ -196,7 +196,7 @@ int main() {
   for (const Model &m : models) {
     const std::vector<float> sum = m.run(five, all, false);
     const double error = error_of(m, sum);
-    assert(error < 1.5e-5);  // so far up to 5.8e-6; also false for no number
+    assert(error < 1.5e-5);  // so far up to 5.9e-6
     worst = std::max(worst, error);
     const auto width = static_cast<size_t>(m.sizes.width);
     for (int round = 0; round < 12; round++) {  // some of the tokens, down to a single one
