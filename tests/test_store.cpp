@@ -1099,14 +1099,12 @@ void test_guesses_wait() {
   assert(take(2, {4, 5, 6, 7}) == 4 && take(2, {1, 2}) == 2);
   assert(holds(0, {0}) && holds(1, {0, 8, 9}) && holds(2, {0, 1, 2, 3, 4, 5, 6, 7}));
   assert(take(1, {8, 9}) == 0 && store.counts().right == 2);
-  assert(take(1, {0}) == 0);
-  for (int i = 0; i < 9; i++) take(2, {4 + i % 4});  // now they may go
-  store.prepare(1, Names{1, 2, 3, 10}), store.stop();
-  for (int i = 0; i < 40; i++) {
-    const int first = i % 2 * 4;
-    take(2, {first, first + 1, first + 2, first + 3}), take(0, {4, 5, 6, 7});
-  }
-  assert(count(0) >= 4 && count(1) >= 1 && count(2) >= 4 && count(0) + count(1) + count(2) == 12);
+  // One layer gets nearly all slots, and then guesses keep them.
+  take(0, {0}), take(2, {0});
+  for (int i = 0; i < 9; i++) take(1, {1, 2, 3, 4}), take(1, {5, 6, 7, 8}), take(1, {9, 10});
+  store.prepare(1, Names{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  assert(count(1) == 10 && holds(0, {0}) && holds(2, {0}));
+  assert(take(2, {4, 5, 6, 7}) == 4 && holds(0, {0}) && holds(2, {4, 5, 6, 7}) && count(1) == 7);
 }
 
 void test_setups() {

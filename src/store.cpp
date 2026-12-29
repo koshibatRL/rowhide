@@ -359,6 +359,7 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
         work.wait_for_slots(layer.group);
         slot = work.free_slot(layer, false);
       }
+      if (slot == nullptr) throw std::runtime_error("no slot is free");  // cannot happen
       work.put(layer, experts[i], *slot, true);
     } else if (!expert.slot->good()) {
       there = false;  // a guess is still on its way, or could not be read and gets another try
