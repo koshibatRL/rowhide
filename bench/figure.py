@@ -41,7 +41,7 @@ def rows() -> list[Row]:
         for name in ("llama.cpp", "rowhide"):
             times = [a["ms"] for a in answers if a["program"] == name]
             speeds[name] = 1e3 * len(times) / sum(times)
-        memory = max(a["memory"] for a in answers if "memory" in a)
+        memory = max(a["memory"] for a in answers if a["program"] == "rowhide")
         found.append(Row(title, what, float(share), memory / 1e9, speeds))
     return found
 

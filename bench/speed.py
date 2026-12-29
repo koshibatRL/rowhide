@@ -6,7 +6,7 @@ Both write 128 tokens after each of the questions next to this file, always the 
 do not stop at the end of an answer. They take turns, in a random order, and all of it runs twice.
 With --read, it is the time until the first token of an answer that counts: both read the first
 TOKENS tokens of each file in long/, all at once. For llama.cpp that is not the default, but it was
-the fastest way in trials.
+the fastest way in trials. In the second round, another text comes first.
 With a share below 1, only that share of the experts fits into memory, and llama.cpp gets the same
 number of bytes for its cache of experts (--moe-cache-mib). Neither of them may use the copies of
 the file that macOS keeps in memory, because then the SSD would not matter. LLAMA_SERVER is the
@@ -72,7 +72,7 @@ def call(path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 @contextmanager
-def server(program: str, model: str, cache: int, longest: int) -> Iterator[None]:
+def server(program: str, model: str, cache: int, longest: int) -> Iterator[int]:
     size, at_once = str(max(1024, longest + 64)), str(max(512, longest))
     how = [program, "-m", model, "--port", str(PORT), "-np", "1", "-ngl", "99"]
     how += ["-c", size, "-b", at_once, "-ub", at_once]
@@ -92,7 +92,7 @@ def server(program: str, model: str, cache: int, longest: int) -> Iterator[None]
                     except OSError:
                         if running.poll() is not None:
                             sys.exit(f"{program} does not start")
-                yield
+                yield running.pid
             finally:
                 running.terminate()
 
@@ -101,7 +101,7 @@ def llama(
     program: str, model: str, cache: int, texts: list[list[int]], count: int
 ) -> list[dict[str, Any]]:
     rows = []
-    with server(program, model, cache, max(map(len, texts))):
+    with server(program, model, cache, max(map(len, texts))) as running:
         for text in texts:
             kept = float(say(ROWHIDE, "drop", model)) if cache else 1
             how = {"prompt": text, "n_predict": count, "temperature": 0, "ignore_eos": True}
@@ -110,7 +110,11 @@ def llama(
             assert times["predicted_n"] == count and times["prompt_n"] == len(text)
             ms = times["prompt_ms"] if count == 1 else times["predicted_ms"] / COUNT
             rows.append({"ms": ms, "tokens": got["tokens"], "kept": kept})
-    return rows
+        peak = re.search(
+            r"phys_footprint_peak: (\d+) B", say("footprint", "-f", "bytes", str(running))
+        )
+        assert peak
+    return [row | {"memory": int(peak[1])} for row in rows]
 
 
 def tokens_of(model: str, text: str) -> list[int]:
@@ -138,6 +142,9 @@ def rowhide(model: str, share: float, texts: list[list[int]], count: int) -> lis
         | {
             "ms": row["read_ms"] * len(text) if count == 1 else row["write_ms"],
             "tokens": row["tokens"],
+            "experts_read": row["missing"],  # while writing; of these ...
+            "read_ahead": row["guessed"],  # ... and of these ...
+            "needed": row["right"],
         }
         for row, text in zip(rows, texts)
     ]
@@ -148,7 +155,7 @@ def mean(values: list[float]) -> float:
 
 
 def report_reading(share: float, rows: list[dict[str, Any]], length: int) -> None:
-    memory = max(r["memory"] for r in rows if "memory" in r) / 1e9
+    memory = max(r["memory"] for r in rows if r["program"] == "rowhide") / 1e9
     print(f"{length} tokens, {share:.0%} of the experts in memory, {memory:.1f} GB in all:")
     ms: dict[str, dict[int, list[float]]] = {}
     for r in rows:
@@ -157,6 +164,10 @@ def report_reading(share: float, rows: list[dict[str, Any]], length: int) -> Non
         each = ", ".join(f"{LONG[q].stem} {mean(t):.0f}" for q, t in sorted(texts.items()))
         all_of = mean([mean(t) for t in texts.values()])
         print(f"  {name}: {all_of:.0f} ms, {1e3 * length / all_of:.0f} tokens per second ({each})")
+    for name in ms:
+        firsts = mean([r["ms"] for r in rows if r["program"] == name and r["first"]])
+        others = mean([r["ms"] for r in rows if r["program"] == name and not r["first"]])
+        print(f"  {name}: the first text after a start {firsts:.0f} ms, others {others:.0f} ms")
     ratios = [mean(ms["llama.cpp"][q]) / mean(ms["rowhide"][q]) for q in sorted(ms["rowhide"])]
     whole = [mean([mean(t) for t in ms[name].values()]) for name in ("llama.cpp", "rowhide")]
     print(f"  Rowhide is {whole[0] / whole[1]:.2f} times as fast", end=" ")
@@ -187,7 +198,7 @@ def report(share: float, rows: list[dict[str, Any]]) -> None:
     drawn.sort()
     low, high = drawn[round(0.025 * DRAWS)], drawn[round(0.975 * DRAWS)]
     before, now = mean(of["llama.cpp"]), mean(of["rowhide"])
-    memory = max(r["memory"] for r in rows if "memory" in r) / 1e9
+    memory = max(r["memory"] for r in rows if r["program"] == "rowhide") / 1e9
     print(
         f"{share:.0%} of the experts in memory, {memory:.1f} GB in all: llama.cpp {before:.1f} ms"
     )
@@ -217,6 +228,8 @@ def report(share: float, rows: list[dict[str, Any]]) -> None:
         )
     busy = max(r["busy"] for r in rows)
     print(f"  other programs needed at most {busy:.0f}% of a core before a run")
+    needed = [r["memory"] / 1e9 for r in rows if r["program"] == "llama.cpp"]
+    print(f"  llama.cpp needed at most {max(needed):.1f} GB")
 
 
 def versions(program: str) -> dict[str, str]:
@@ -255,6 +268,7 @@ def main() -> None:
     out = HERE / f"{Path(model).stem}{f'-read-{length}' if length else ''}.json"
     rng = random.Random(0)
     saved: dict[str, Any] = {"model": Path(model).name} | versions(program) | {"shares": {}}
+    everything = range(len(texts))
     for share in options.shares:
         rows: list[dict[str, Any]] = []
         # MiB; llama.cpp gets as much
@@ -262,12 +276,18 @@ def main() -> None:
         for turn in range(ROUNDS):
             for name in rng.sample(["llama.cpp", "rowhide"], 2):
                 busy = wait_until_quiet()
+                begin = turn * len(texts) // ROUNDS if length else 0
+                order = [*everything[begin:], *everything[:begin]]
+                ordered = [texts[q] for q in order]
                 if name == "rowhide":
-                    found = rowhide(model, share, texts, count)
+                    found = rowhide(model, share, ordered, count)
                 else:
-                    found = llama(program, model, cache, texts, count)
+                    found = llama(program, model, cache, ordered, count)
                 about = {"program": name, "round": turn, "busy": busy}
-                rows += [about | {"question": q} | row for q, row in enumerate(found)]
+                rows += [
+                    about | {"question": q, "first": q == begin} | row
+                    for q, row in zip(order, found)
+                ]
                 saved["shares"][str(share)] = rows
                 out.write_text(json.dumps(saved, separators=(",", ":")) + "\n")
         if length:
