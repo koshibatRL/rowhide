@@ -464,6 +464,26 @@ def test_start(path: Path) -> None:
             assert done.returncode == 1 and "another program uses port" in done.stderr, done
 
 
+def test_lost_end(model: Model) -> None:
+    """The SSD fails while the model reads a question. The next question must not notice it."""
+    many = tiny(model.kind, experts=160)
+    with tempfile.TemporaryDirectory() as place:
+        path = Path(place) / "shorter.gguf"
+        data = gguf(many)
+        path.write_bytes(data)
+        with server(path, "--share", "0.25", "--cpu", "0.5") as port:
+            good = [user("Tell me about the rain. " * 20)]
+            text = said(ask(port, good, max_tokens=5))
+            for i in range(20):
+                with path.open("r+b") as file:
+                    file.truncate(len(data) // 3)
+                code, body = ask(port, [user(f"{i} is a number. " * 20)], max_tokens=5)
+                assert code == 500 and "cannot read" in body["error"]["message"], (code, body)
+                with path.open("r+b") as file:
+                    file.write(data)
+                assert said(ask(port, good, max_tokens=5)) == text
+
+
 def test_shelf(model: Model) -> None:
     """With --keep, a new server goes on with old texts, and the answers stay the same. But it uses
     nothing that another model or other kernels have left."""
@@ -563,6 +583,7 @@ def main() -> int:
             for own, start in (
                 (test_ends, partial(test_ends, model)),
                 (test_start, partial(test_start, path)),
+                (test_lost_end, partial(test_lost_end, model)),
                 (test_shelf, partial(test_shelf, model)),
             ):
                 if not own.__name__.endswith(only):

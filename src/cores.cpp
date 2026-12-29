@@ -103,7 +103,7 @@ void widen(const char *from, Format format, int width, int rows, float *to) {
   std::memcpy(to, from, static_cast<size_t>(rows) * row_bytes(format, width));
 }
 
-// Accelerate calculates small products in another way than large ones, with other bits: a single
+// On an M2 Pro, Accelerate calculates small products in another way, with other bits: a single
 // token always, and several if there are fewer than about 25,000 multiplications. So a product with
 // this matrix gets at least so many tokens. Those that are not needed are zeros.
 int least_tokens(int width, int rows) {

@@ -45,7 +45,7 @@ SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest values of a good engine so far are 1.7e-10, 0 and 5.6e-11.
+# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 TALKS = 100  # conversations
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
@@ -318,6 +318,13 @@ MUTANTS = [
         "cores->wait(1);",
         "batch.cpp",
         "many",
+    ),
+    Mutant(
+        "old names of experts after an error",
+        "cores->wait(), cores->finished();",
+        "cores->wait();",
+        "batch.cpp",
+        "server lost_end",
     ),
     Mutant("nobody adds the sum", "  add(r, aside);\n", "", "batch.cpp", "many"),
     Mutant(

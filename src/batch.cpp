@@ -136,7 +136,8 @@ int16_t Batch::together(int shared_by, int head_width) {
 }
 
 bool Batch::can(const Shape &s) {
-  return s.experts % 32 == 0 && std::all_of(s.heads_kv.begin(), s.heads_kv.end(), [&](int kv) {
+  if (s.experts % 32 != 0 || s.expert_hidden % 32 != 0) return false;
+  return std::all_of(s.heads_kv.begin(), s.heads_kv.end(), [&](int kv) {
     return kv == 0 || together(s.heads / kv, s.head_width) > 0;
   });
 }
@@ -493,7 +494,7 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
     all_layers();
     if (store) wait(in.last);  // until it is ready for other steps
   } catch (...) {
-    if (for_cpu > 0) cores->wait();
+    if (for_cpu > 0) cores->wait(), cores->finished();  // the store forgets these experts, too
     steps.clear(), flights.clear(), inputs.clear();
     if (store) store->stop();
     throw;
