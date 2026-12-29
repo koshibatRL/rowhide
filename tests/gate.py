@@ -218,8 +218,8 @@ MUTANTS = [
     ),
     Mutant(
         "no guess ever goes to another layer",
-        "if (slot == nullptr) slot = work.free_slot(layer, false);",
-        "",
+        "slot = work.free_slot(layer, false);",
+        "slot = work.free_slot(layer, true);",
         "store.cpp",
         "build/test_store",
     ),
