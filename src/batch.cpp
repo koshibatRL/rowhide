@@ -101,8 +101,8 @@ void Batch::product(const Tensor &w, Place from, Place to, bool waits) {
     const Place its{all.memory, all.offset + (last ? static_cast<size_t>(full) * sizeof(Tile) : 0)};
     Step step = make(std::string("many") + suffix(w.format),
                      {{AS_NSG, nsg}, {AS_BLOCKS, blocks}, {AS_GLU, false}, {AS_LISTED, false}},
-                     {in.weights.at(w), from, to, its, who});
-    step.set_numbers(Many{width, rows, static_cast<int>(row_bytes(w.format, width))});
+                     {in.weights.at(w), from, to, its, who, in.weights.start()});
+    step.set_numbers(Many{width, rows, static_cast<int>(row_bytes(w.format, width)), UINT32_MAX});
     step.groups_x = groups(rows, nsg * 16), step.groups_y = static_cast<uint32_t>(count);
     step.threads = static_cast<uint32_t>(nsg * kSimd);
     step.group_memory = static_cast<uint32_t>((nsg / 2 * 32 + TILE) * 32) * sizeof(float);
@@ -301,7 +301,7 @@ void Batch::experts(size_t from, size_t to, const Matrices &m) {
     std::copy(each.begin(), each.end(), reinterpret_cast<Tile *>(room.data + tiles.offset) + next_tile);
     next_tile += each.size();
   }
-  const Place base{in.weights.memory.id, 0};
+  const Place base = in.weights.start();
   for (const bool down : {false, true}) {
     size_t at = first_tile;
     bool waits = true;
@@ -314,8 +314,8 @@ void Batch::experts(size_t from, size_t to, const Matrices &m) {
                        {{AS_NSG, static_cast<int16_t>(nsg)}, {AS_BLOCKS, static_cast<int16_t>(i + 1)},
                         {AS_GLU, !down}, {AS_LISTED, !down}},
                        {base, down ? half : x, down ? results : half,
-                        {tiles.memory, tiles.offset + at * sizeof(Tile)}, its});
-      step.set_numbers(Many{width, rows, static_cast<int>(row_bytes(format, width))});
+                        {tiles.memory, tiles.offset + at * sizeof(Tile)}, its, in.weights.second_start()});
+      step.set_numbers(Many{width, rows, static_cast<int>(row_bytes(format, width)), in.weights.second()});
       step.groups_x = groups(rows, down ? nsg * 16 : nsg * 8);
       step.groups_y = static_cast<uint32_t>(sorted[i].size());
       step.threads = static_cast<uint32_t>(nsg * kSimd);
@@ -485,7 +485,7 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   Step embed = make(std::string("embed_many") + suffix(embeddings.format), {},
                     {in.weights.at(embeddings),
                      {in.tokens.id, static_cast<size_t>(in.length) * sizeof(int32_t)}, r});
-  embed.set_numbers(Many{s.width, s.words, static_cast<int>(row_bytes(embeddings.format, s.width))});
+  embed.set_numbers(Many{s.width, s.words, static_cast<int>(row_bytes(embeddings.format, s.width)), 0});
   embed.groups_x = groups(s.width / 4, kSimd), embed.groups_y = static_cast<uint32_t>(n);
   push(embed, true);
   Store *const store = in.weights.store.get();

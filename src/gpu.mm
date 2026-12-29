@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 extern const char kKernels[];
 
@@ -23,6 +25,27 @@ namespace {
 
 constexpr size_t kKept = 64;  // command buffers whose times can still be asked for
 
+// Memory from the system, for more than one buffer
+struct Region {
+  char *data;
+  size_t bytes;
+
+  explicit Region(size_t size) : bytes(size) {
+    void *const place = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (place == MAP_FAILED) throw std::runtime_error("no memory for " + std::to_string(bytes) + " bytes");
+    data = static_cast<char *>(place);
+  }
+  Region(Region &&other) noexcept : data(other.data), bytes(std::exchange(other.bytes, 0)) {}
+  Region(const Region &) = delete;
+  ~Region() { if (bytes > 0) munmap(data, bytes); }
+};
+
+// One allocate(). The second buffer sees the end of the same memory.
+struct Buffers {
+  id<MTLBuffer> first, second;
+  size_t second_begins;
+};
+
 }  // namespace
 
 struct Gpu::Inside {
@@ -33,7 +56,9 @@ struct Gpu::Inside {
   // finished. The fence stops it.
   id<MTLFence> fence;
   id<MTLSharedEvent> done;  // the number of the last steps that the GPU has finished
-  std::vector<id<MTLBuffer>> memories;
+  size_t longest_buffer = 0;
+  std::vector<Region> regions;  // must outlive their buffers
+  std::vector<Buffers> memories;
   std::vector<id<MTLComputePipelineState>> kernels;
   std::map<std::string, Kernel> known;
   std::deque<id<MTLCommandBuffer>> sent;
@@ -79,6 +104,10 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
   @autoreleasepool {
     in.device = MTLCreateSystemDefaultDevice();
     if (in.device == nil) throw std::runtime_error("no GPU");
+    in.longest_buffer = in.device.maxBufferLength;
+    if (const char *const bytes = std::getenv("ROWHIDE_BUFFER")) {  // for tests with small models
+      in.longest_buffer = std::strtoull(bytes, nullptr, 10);
+    }
     in.queue = [in.device newCommandQueue];
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
@@ -107,23 +136,38 @@ int Gpu::add_library(const std::string &source) {
   }
 }
 
-Memory Gpu::allocate(size_t bytes) {
+Memory Gpu::allocate(size_t bytes, size_t longest) {
   Inside &in = *inside_;
   @autoreleasepool {
     // We order the steps ourselves. No residency set: with one on the queue and more than about
     // 5 GB in it, the driver needed up to 0.3 ms more before each command buffer could start.
     const MTLResourceOptions how =
         MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-    id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
-    if (buffer == nil) throw std::runtime_error("no memory for " + std::to_string(bytes) + " bytes");
-    in.memories.push_back(buffer);
-    return {static_cast<char *>(buffer.contents), bytes, static_cast<int>(in.memories.size()) - 1};
+    const auto id_of_next = static_cast<int>(in.memories.size());
+    const std::string none = "no memory for " + std::to_string(bytes) + " bytes";
+    if (bytes <= in.longest_buffer || longest == 0) {
+      id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
+      if (buffer == nil) throw std::runtime_error(none);
+      in.memories.push_back({buffer, nil, SIZE_MAX});
+      return {static_cast<char *>(buffer.contents), bytes, id_of_next};
+    }
+    // Two buffers for the same memory. They overlap, so that whatever a kernel needs lies in one.
+    const size_t page = NSPageSize(), all = (bytes + page - 1) / page * page;
+    const size_t first = in.longest_buffer / page * page, both = (longest + page - 1) / page * page;
+    if (both >= first || all - (first - both) > first) throw std::runtime_error(none);
+    const size_t second = first - both;
+    char *const data = in.regions.emplace_back(all).data;
+    in.memories.push_back(
+        {[in.device newBufferWithBytesNoCopy:data length:first options:how deallocator:nil],
+         [in.device newBufferWithBytesNoCopy:data + second length:all - second options:how deallocator:nil],
+         second});
+    if (in.memories.back().first == nil || in.memories.back().second == nil) throw std::runtime_error(none);
+    return {data, bytes, id_of_next, second};
   }
 }
 
 size_t Gpu::most_memory() const {
-  const id<MTLDevice> device = inside_->device;
-  return std::min<size_t>(device.maxBufferLength, device.recommendedMaxWorkingSetSize);
+  return inside_->device.recommendedMaxWorkingSetSize;
 }
 
 Kernel Gpu::kernel(const std::string &name, const std::vector<Constant> &constants, int library) {
@@ -152,8 +196,19 @@ Kernel Gpu::kernel(const std::string &name, const std::vector<Constant> &constan
              constantValues:values
                       error:&error];
     if (function == nil) fail("no kernel " + name, error);
-    id<MTLComputePipelineState> made = [in.device newComputePipelineStateWithFunction:function
-                                                                                error:&error];
+    // With MTL_SHADER_VALIDATION=1, Metal checks every access, but allows fewer threads by default.
+    MTLComputePipelineDescriptor *how = [MTLComputePipelineDescriptor new];
+    how.computeFunction = function;
+    id<MTLComputePipelineState> made = nil;
+    for (NSUInteger threads = std::getenv("MTL_SHADER_VALIDATION") ? 1024 : 0; made == nil;) {
+      how.maxTotalThreadsPerThreadgroup = threads;
+      made = [in.device newComputePipelineStateWithDescriptor:how
+                                                      options:MTLPipelineOptionNone
+                                                   reflection:nil
+                                                        error:&error];
+      if (threads == 0) break;
+      threads = threads > 32 ? threads / 2 : 0;
+    }
     if (made == nil) fail("cannot make the kernel " + name, error);
     in.kernels.push_back(made);
     return in.known[key] = {static_cast<int>(in.kernels.size()) - 1,
@@ -183,8 +238,10 @@ uint64_t Gpu::submit(std::span<const Step> steps) {
       [encoder setBytes:step.numbers length:step.numbers_bytes atIndex:0];
       for (uint32_t i = 0; i < step.n_places; i++) {
         const Place &place = step.places[i];
-        [encoder setBuffer:in.memories[static_cast<size_t>(place.memory)]
-                    offset:place.offset
+        const Buffers &from = in.memories[static_cast<size_t>(place.memory)];
+        const bool second = place.offset >= from.second_begins;
+        [encoder setBuffer:second ? from.second : from.first
+                    offset:second ? place.offset - from.second_begins : place.offset
                    atIndex:i + 1];
       }
       if (step.group_memory > 0) {

@@ -139,7 +139,7 @@ Step Model::Inside::product(const Tensor &w, Place x, bool norm, const Place *r,
                    {{AS_NSG, nsg}, {AS_NORM, norm}, {AS_ADD, r != nullptr},
                     {AS_READY, r != nullptr}, {AS_WIDTH, width}},
                    {weights.at(w), x, r ? *r : x, g ? *g : x, to});
-  step.set_numbers(Product{width, rows, static_cast<int>(row_bytes(w.format, width)), shape.eps});
+  step.set_numbers(Product{width, rows, static_cast<int>(row_bytes(w.format, width)), shape.eps, 0});
   step.groups_x = groups(rows, nsg * (f32 ? 1 : 8));
   step.threads = static_cast<uint32_t>(nsg * kSimd);
   return step;
@@ -265,9 +265,10 @@ void Model::Inside::feed_forward(const std::string &layer, bool dense, Place x, 
   const Place half = vector(static_cast<int64_t>(hidden) * parts);
   Step glu = make(std::string("glu") + suffix(gate.format),
                   {{AS_NSG, kNsg}, {AS_NORM, true}, {AS_WIDTH, shape.width}},
-                  {Place{weights.memory.id, 0}, x, chosen, half});
+                  {weights.start(), x, chosen, half, weights.second_start()});
   glu.set_numbers(Product{shape.width, hidden,
-                          static_cast<int>(row_bytes(gate.format, shape.width)), shape.eps});
+                          static_cast<int>(row_bytes(gate.format, shape.width)), shape.eps,
+                          weights.second()});
   glu.groups_x = groups(hidden, kNsg * 4);
   glu.groups_y = static_cast<uint32_t>(parts);
   glu.threads = kNsg * kSimd;
@@ -275,9 +276,9 @@ void Model::Inside::feed_forward(const std::string &layer, bool dense, Place x, 
   Step mix = make(std::string("mix") + suffix(down.format),
                   {{AS_NSG, kNsg}, {AS_ADD, true}, {AS_READY, true}, {AS_WIDTH, hidden},
                    {AS_CHOSEN, parts}},
-                  {Place{weights.memory.id, 0}, half, r, g, to, chosen});
+                  {weights.start(), half, r, g, to, chosen, weights.second_start()});
   mix.set_numbers(Product{hidden, shape.width, static_cast<int>(row_bytes(down.format, hidden)),
-                          shape.eps});
+                          shape.eps, weights.second()});
   mix.groups_x = groups(shape.width, kNsg * 8);
   mix.threads = kNsg * kSimd;
   push(mix, true);
@@ -318,7 +319,7 @@ void Model::Inside::make_plan() {
   Step embed = make(std::string("embed") + suffix(embeddings.format), {},
                     {weights.at(embeddings), Place{tokens.id, 0}, at("blk.0.attn_norm.weight", shape.width), now});
   embed.set_numbers(Product{shape.width, shape.words,
-                            static_cast<int>(row_bytes(embeddings.format, shape.width)), shape.eps});
+                            static_cast<int>(row_bytes(embeddings.format, shape.width)), shape.eps, 0});
   embed.groups_x = groups(shape.width / 4, kSimd);
   push(embed, true);
   for (int l = 0; l < shape.layers; l++) {
@@ -564,7 +565,13 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
                              gigabytes(gpu.most_memory()) + "; try a smaller --share");
   }
-  memory = gpu.allocate(bytes);
+  for (const Tensor *tensor : tensors) {  // the kernels get the experts one by one
+    const bool parts = tensor->name.find("_exps.") != std::string::npos;
+    const auto count = static_cast<size_t>(parts ? shape.experts : 1);
+    largest = std::max(largest, static_cast<size_t>(tensor->bytes) / count);
+  }
+  memory = gpu.allocate(bytes, largest);
+  second_ = memory.second == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(memory.second / UNIT);
 
   reader = std::make_unique<Reader>(file.path(), Reader::Setup{});
   Pending pending;  // stays until nothing is on its way any more

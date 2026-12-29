@@ -71,6 +71,7 @@ template <typename M>
 kernel void many(constant Many &args [[buffer(0)]], device const char *w [[buffer(1)]],
                  device const float *x [[buffer(2)]], device float *to [[buffer(3)]],
                  device const Tile *tiles [[buffer(4)]], device const int *list [[buffer(5)]],
+                 device const char *w2 [[buffer(6)]],
                  threadgroup float *shared [[threadgroup(0)]],
                  uint2 group [[threadgroup_position_in_grid]],
                  ushort me [[thread_index_in_threadgroup]],
@@ -81,7 +82,7 @@ kernel void many(constant Many &args [[buffer(0)]], device const char *w [[buffe
   threadgroup float *sw = shared, *sx = shared + sides*32*32;
   const int height = with_glu ? 16*sides : 32*sides, row0 = height*group.x;
   const uint place = !with_glu ? tile.down : r < height ? tile.gate : tile.up;
-  device const char *row = w + (long)place*UNIT + (long)(row0 + r%height)*args.row_bytes;
+  device const char *row = weights_at(w, w2, args.second, place) + (long)(row0 + r%height)*args.row_bytes;
 
   // a thread brings 8 or 16 numbers of a token, or 16 of two, so that all have the same work
   const short each = sides == 1 ? 2 : 1, some4 = sides == 4 ? 2 : 4, token = me*some4/8, from = me*some4%8;

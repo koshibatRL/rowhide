@@ -24,6 +24,10 @@ class Weights {
   ~Weights();
 
   Place at(const Tensor &tensor) const;
+  // Experts are named by numbers, in units. Those from second() on count from the second place.
+  Place start() const { return {memory.id, 0}; }
+  Place second_start() const { return {memory.id, memory.second == SIZE_MAX ? 0 : memory.second}; }
+  uint32_t second() const { return second_; }
 
   Gpu &gpu;
   const Gguf &file;
@@ -37,6 +41,7 @@ class Weights {
 
  private:
   std::map<std::string, size_t> places_;
+  uint32_t second_ = 0;
 };
 
 // How to choose the next token.

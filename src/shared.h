@@ -37,6 +37,7 @@ struct Product {
   int width, rows;  // of the matrix
   int row_bytes;
   float eps;
+  unsigned int second;  // places of experts from here on, in units, count from the second start
 };
 
 struct Convolve {
@@ -90,6 +91,7 @@ struct Tile {
 
 struct Many {
   int width, rows, row_bytes;
+  unsigned int second;  // as in Product
 };
 
 struct Norms {

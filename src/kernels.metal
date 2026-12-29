@@ -311,18 +311,24 @@ kernel void pick(constant Pick &args [[buffer(0)]], device const float *scores [
   if (args.shared) chosen[args.chosen] = {always.x, always.y, always.z, 1.0f};
 }
 
+// A kernel cannot reach all weights from one start if there are too many, see Memory in gpu.h.
+static device const char *weights_at(device const char *w, device const char *w2, uint second, uint place) {
+  return place < second ? w + (long)place*UNIT : w2 + (long)(place - second)*UNIT;
+}
+
 // The first half of the experts: SiLU(gate*x) * (up*x)
 template <typename M, int nr, int lanes>
 kernel void glu(constant Product &args [[buffer(0)]], device const char *w [[buffer(1)]],
                 device const float *x [[buffer(2)]], device const Chosen *chosen [[buffer(3)]],
-                device float *to [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                device float *to [[buffer(4)]], device const char *w2 [[buffer(5)]],
+                uint2 group [[threadgroup_position_in_grid]],
                 ushort lane [[thread_index_in_simdgroup]],
                 ushort sg [[simdgroup_index_in_threadgroup]]) {
   const int first = (group.x*nsg + sg)*nr*lanes, row = first + lane/(32/lanes)*nr;
   if (first >= args.rows) return;
   const uint2 at = *(device const packed_uint2 *)(chosen + group.y);
-  device const char *gate = w + (long)at.x*UNIT + (long)row*args.row_bytes;
-  device const char *up = w + (long)at.y*UNIT + (long)row*args.row_bytes;
+  device const char *gate = weights_at(w, w2, args.second, at.x) + (long)row*args.row_bytes;
+  device const char *up = weights_at(w, w2, args.second, at.y) + (long)row*args.row_bytes;
   float part[2][nr] = {{0}}, sums[2][nr*lanes] = {{0}};
   for (int i = lane%(32/lanes); i < width/32; i += 32/lanes) {
     M::template piece<nr>(gate, args.row_bytes, i, (device const float4 *)x, 1, part[0]);
@@ -344,7 +350,7 @@ template <typename M, int nr, int lanes>
 kernel void mix(constant Product &args [[buffer(0)]], device const char *w [[buffer(1)]],
                 device const float *h [[buffer(2)]], device const float *r [[buffer(3)]],
                 device const float *g [[buffer(4)]], device float *to [[buffer(5)]],
-                device const Chosen *chosen [[buffer(6)]],
+                device const Chosen *chosen [[buffer(6)]], device const char *w2 [[buffer(7)]],
                 uint group [[threadgroup_position_in_grid]],
                 ushort lane [[thread_index_in_simdgroup]],
                 ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -354,8 +360,8 @@ kernel void mix(constant Product &args [[buffer(0)]], device const char *w [[buf
   const int n = width/32;
   for (int i = lane%(32/lanes); i < n_chosen*n; i += 32/lanes) {  // the threads share all pieces
     const int e = i/n;
-    M::template piece<nr>(w + (long)chosen[e].down*UNIT + (long)row*args.row_bytes, args.row_bytes, i%n,
-                          (device const float4 *)(h + e*width), chosen[e].weight, part);
+    M::template piece<nr>(weights_at(w, w2, args.second, chosen[e].down) + (long)row*args.row_bytes,
+                          args.row_bytes, i%n, (device const float4 *)(h + e*width), chosen[e].weight, part);
   }
   gather<nr, lanes>(lane, 1, part, sums);
   store(args.rows, first, nr*lanes, sums, r, g, to, lane);

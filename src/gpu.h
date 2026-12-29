@@ -16,11 +16,13 @@ class Gpu;
 
 std::string source_of_kernels();
 
-// Memory for both processors, filled with zeros.
+// Memory for both processors, filled with zeros. A kernel can reach only so much from the start of a
+// place (on a Mac with 16 GB: 9.5 GB). If there is more, places from `second` on go on to the end.
 struct Memory {
   char *data = nullptr;
   size_t bytes = 0;
   int id = -1;
+  size_t second = SIZE_MAX;
 };
 
 struct Place {
@@ -65,8 +67,10 @@ class Gpu {
   Gpu(const Gpu &) = delete;
   Gpu &operator=(const Gpu &) = delete;
 
-  Memory allocate(size_t bytes);
-  size_t most_memory() const;  // bytes that one call of allocate can give at most
+  // With `longest`, it may be more than a kernel can reach from one start. No kernel must need more
+  // bytes than that from a place.
+  Memory allocate(size_t bytes, size_t longest = 0);
+  size_t most_memory() const;  // bytes that the GPU can use in all
 
   // A set of kernels from other source code than that of the program, for comparisons. Returns a
   // number for kernel(); 0 are the kernels of the program.
