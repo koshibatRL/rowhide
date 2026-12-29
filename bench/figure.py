@@ -10,23 +10,24 @@ from pathlib import Path
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-DATA = HERE / "MiniCPM5-15B-A2.5B-Q4_K_M.json"
 OUT = HERE.parent / "docs"
 FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif'
 COLORS = {  # text, less important text, llama.cpp, Rowhide
     "light": ("#1f2328", "#59636e", "#818b98", "#0969da"),
     "dark": ("#f0f6fc", "#9198a1", "#656c76", "#4493f8"),
 }
-TITLES = {
-    1.0: "All experts in memory",
-    0.5: "Half in memory, half on the SSD",
-    0.25: "A quarter in memory, the rest on the SSD",
-}
+SHOWN = (  # model, share of the experts in memory, title, what that share is
+    ("Qwen3-30B-A3B", "0.45", "Qwen3-30B-A3B, an 18.6 GB file", "45% of the experts"),
+    ("MiniCPM5-15B-A2.5B", "0.5", "MiniCPM5-15B-A2.5B, a 9.1 GB file", "Half of the experts"),
+    ("MiniCPM5-15B-A2.5B", "1.0", "MiniCPM5-15B-A2.5B, a 9.1 GB file", "All experts"),
+)
 COLUMNS, TILE, STEP = 20, 11, 14  # of the squares that stand for the experts
 BAR = 20
 
 
 class Row(NamedTuple):
+    title: str
+    what: str
     share: float
     gigabytes: float
     speeds: dict[str, float]  # tokens per second
@@ -34,15 +35,14 @@ class Row(NamedTuple):
 
 def rows() -> list[Row]:
     found = []
-    for share, answers in json.loads(DATA.read_text())["shares"].items():
-        if float(share) not in TITLES:
-            continue
+    for model, share, title, what in SHOWN:
+        answers = json.loads((HERE / f"{model}-Q4_K_M.json").read_text())["shares"][share]
         speeds = {}
         for name in ("llama.cpp", "rowhide"):
             times = [a["ms"] for a in answers if a["program"] == name]
             speeds[name] = 1e3 * len(times) / sum(times)
         memory = max(a["memory"] for a in answers if "memory" in a)
-        found.append(Row(float(share), memory / 1e9, speeds))
+        found.append(Row(title, what, float(share), memory / 1e9, speeds))
     return found
 
 
@@ -84,17 +84,10 @@ def figure(theme: str, narrow: bool) -> str:
     all_rows = rows()
     scale = max(max(row.speeds.values()) for row in all_rows)
     width, step = (360, 144) if narrow else (830, 84)
-    first = 106 if narrow else 86
+    first = 86
     parts = [text(0, 16, "Tokens per second while writing an answer", "b")]
-    about = "MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro"
-    if narrow:
-        parts += [
-            text(0, 36, about.split(", on")[0], "dim"),
-            text(0, 54, "MacBook Pro, M2 Pro", "dim"),
-        ]
-    else:
-        parts.append(text(0, 36, about, "dim"))
-    line = 76 if narrow else 60  # the key of the squares
+    parts.append(text(0, 36, "On a MacBook Pro with M2 Pro and 16 GB of memory", "dim"))
+    line = 60  # the key of the squares
     parts.append(text(0, line, "Experts:", "dim"))
     for x, there, what in ((60, True, "in memory"), (152, False, "on the SSD")):
         parts += [square(x, line - 11, there), text(x + 16, line, what, "dim")]
@@ -103,9 +96,9 @@ def figure(theme: str, narrow: bool) -> str:
         times = f"{row.speeds['rowhide'] / row.speeds['llama.cpp']:.1f}×"
         parts += [
             f'<path d="M0 {y - 10.5:g}H{width}" class="rule"/>',
-            text(0, y + 15, TITLES[row.share], "b"),
+            text(0, y + 15, row.title, "b"),
             squares(0, y + 46, row.share),
-            text(0, y + 35, f"Rowhide uses {row.gigabytes:.1f} GB", "dim"),
+            text(0, y + 35, f"{row.what} in memory, {row.gigabytes:.1f} GB in all", "dim"),
             text(width, y + (98 if narrow else 31), times, "times", end=True),
             text(width, y + (116 if narrow else 49), "as fast", "dim", end=True),
             bars(0, y + 74, row, 180, scale) if narrow else bars(330, y + 10, row, 320, scale),
