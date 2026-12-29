@@ -45,7 +45,8 @@ SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11.
+# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11, except for a token that
+# makes errors grow. For such ones, the limit is how wrong the reference is with 32 bits.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 TALKS = 100  # conversations
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
@@ -1078,9 +1079,10 @@ def tiny_cases(folder: Path) -> list[Case]:
 
 
 def most(model: Path) -> float:
-    """The share of the experts that this computer has room for, about"""
-    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    return min(1, math.floor(100 * ROOM * memory / model.stat().st_size) / 100)
+    """All of the experts, or as many as this computer has room for, together with long texts"""
+    room = ROOM * os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    size = model.stat().st_size
+    return 1 if size < room else math.floor(80 * room / size) / 100
 
 
 def run(
@@ -1139,7 +1141,7 @@ def check(
         files[1].write_bytes(ours[0])
         files[2].write_bytes(ours[1])
         worst = dict.fromkeys(LIMITS, 0.0)
-        count = 0
+        count = rough = 0
         with subprocess.Popen(
             [REFERENCE, model, *files, *map(str, wanted)], stdout=subprocess.PIPE, text=True
         ) as program:
@@ -1148,7 +1150,9 @@ def check(
                 row = json.loads(line)
                 count += 1
                 worst = {what: max(value, row[what]) for what, value in worst.items()}
-                good = all(row[what] <= limit for what, limit in LIMITS.items())
+                over = [what for what, limit in LIMITS.items() if not row[what] <= limit]
+                good = all(row[what] <= row.get(f"{what}_32", 0) for what in over)
+                rough += bool(over)
                 if not good:
                     program.kill()
                     break
@@ -1157,6 +1161,7 @@ def check(
             f"    {name}, {'one by one' if single else f'many at once, {cpu:.0%} by the CPU'}:",
             f"{count} of {len(text)} checked,",
             ", ".join(f"{what} {value:.1e}" for what, value in worst.items()),
+            *([f"({rough} no worse than with 32 bits)"] if rough and good else []),
             "ok" if good else "WRONG",
             flush=True,
         )

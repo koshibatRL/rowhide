@@ -17,6 +17,9 @@
 //   choice  by how much an expert that was left out was better than one that was chosen, at most
 //   state   the largest error of what a layer has kept, like that of the scores; for halves, only
 //           what is more than rounding
+// A few tokens make every tiny error grow from layer to layer, in any calculation. So if one of the
+// errors is not tiny, it calculates the token again, rounds each number to 32 bits, and prints
+//   error_32, state_32   how wrong that is, or 0 if there was no need
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -128,10 +131,13 @@ class Reference {
 
   struct Verdict {
     double choice = 0, state = 0;
+    std::vector<Vector> kept;  // what each layer should have kept
   };
 
-  // The scores after the token at a position.
-  Vector scores(size_t token, size_t at, Verdict &verdict) const {
+  // The scores after the token at a position. If there is an exact verdict already, it calculates with
+  // 32 bits, and the state is how far it is from that one.
+  Vector scores(size_t token, size_t at, Verdict &verdict, const Verdict *exact = nullptr) const {
+    exact_ = exact;
     Vector x = row(file_.tensor("token_embd.weight"), token);
     for (size_t l = 0; l < layers_; l++) {
       const std::string layer = "blk." + std::to_string(l) + ".";
@@ -175,13 +181,21 @@ class Reference {
     Vector out(rows);
     for (size_t r = 0; r < rows; r++) {
       const Vector weights = row(w, which * rows + r);
-      out[r] = std::inner_product(x.begin(), x.end(), weights.begin(), 0.0);
+      if (!exact_) {
+        out[r] = std::inner_product(x.begin(), x.end(), weights.begin(), 0.0);
+        continue;
+      }
+      float sum = 0;
+      for (size_t i = 0; i < x.size(); i++) sum += static_cast<float>(x[i]) * static_cast<float>(weights[i]);
+      out[r] = static_cast<double>(sum);
     }
     return out;
   }
 
+  static double rounded(double x) { return exact_ ? static_cast<double>(static_cast<float>(x)) : x; }
+
   static void add(Vector &x, const Vector &y) {
-    for (size_t i = 0; i < x.size(); i++) x[i] += y[i];
+    for (size_t i = 0; i < x.size(); i++) x[i] = rounded(x[i] + y[i]);
   }
 
   Vector norm(const Vector &x, const std::string &weights) const {
@@ -190,7 +204,7 @@ class Reference {
     for (const double v : x) squares += v * v;
     const double by = 1 / std::sqrt(squares / static_cast<double>(x.size()) + eps_);
     Vector out(x.size());
-    for (size_t i = 0; i < x.size(); i++) out[i] = x[i] * by * g[i];
+    for (size_t i = 0; i < x.size(); i++) out[i] = rounded(x[i] * by * g[i]);
     return out;
   }
 
@@ -238,10 +252,12 @@ class Reference {
     for (const size_t first : {size_t{0}, k.size()}) {
       double apart = 0, squares = 0;
       for (size_t i = first; i < first + k.size(); i++) {
-        apart += std::pow(beyond_rounding(own[i], kept[at][i]), 2), squares += own[i] * own[i];
+        apart += std::pow(exact_ ? own[i] - exact_->kept[l][i] : beyond_rounding(own[i], kept[at][i]), 2);
+        squares += own[i] * own[i];
       }
       note(verdict.state, apart / squares);
     }
+    verdict.kept.push_back(own);
     Vector out(q.size());
     for (size_t h = 0; h < heads_; h++) {
       const size_t from = h / (heads_ / heads_kv) * width;
@@ -279,17 +295,18 @@ class Reference {
                        : traced<float>(at - back, l, experts_bytes(l) / sizeof(float), n);
     };
     const std::vector<float> older = kept(2), newer = kept(1), newest = kept(0);
-    Vector out(n);
+    Vector out(n), own(n);
     double apart = 0, squares = 0;
     for (size_t i = 0; i < n; i++) {
       const Vector taps = row(file_.tensor(layer + "shortconv.conv.weight"), i);
       const double now = bcx[i] * bcx[2 * n + i];
       out[i] = bcx[n + i] * (static_cast<double>(older[i]) * taps[0] +
                              static_cast<double>(newer[i]) * taps[1] + now * taps[2]);
-      apart += std::pow(static_cast<double>(newest[i]) - now, 2);
-      squares += now * now;
+      apart += std::pow((exact_ ? exact_->kept[l][i] : static_cast<double>(newest[i])) - now, 2);
+      squares += now * now, own[i] = now;
     }
     note(verdict.state, apart / squares);
+    verdict.kept.push_back(own);
     return times(file_.tensor(layer + "shortconv.out_proj.weight"), out);
   }
 
@@ -355,7 +372,18 @@ class Reference {
   std::vector<char> trace_;
   size_t per_token_ = 0;         // bytes of the trace
   std::vector<size_t> starts_;  // of the layers in them
+  static inline thread_local const Verdict *exact_ = nullptr;  // see scores()
 };
+
+// The sum of the squared differences over the sum of the squares
+template <typename Number>
+double error_of(const Number *theirs, const Vector &right) {
+  double apart = 0, squares = 0;
+  for (size_t i = 0; i < right.size(); i++) {
+    apart += std::pow(static_cast<double>(theirs[i]) - right[i], 2), squares += right[i] * right[i];
+  }
+  return std::isfinite(apart / squares) ? apart / squares : 1e99;
+}
 
 template <typename T>
 std::vector<T> all_of(const char *path) {
@@ -390,15 +418,16 @@ int main(int argc, char **argv) try {
       Reference::Verdict verdict;
       const Vector ours = reference.scores(tokens.at(at), at, verdict);
       if (ours.size() != words) throw std::runtime_error("the scores have another length");
-      double apart = 0, squares = 0;
-      for (size_t w = 0; w < words; w++) {
-        apart += std::pow(static_cast<double>(theirs[static_cast<size_t>(i - 5) * words + w]) - ours[w], 2);
-        squares += ours[w] * ours[w];
+      const double error = error_of(theirs.data() + static_cast<size_t>(i - 5) * words, ours);
+      Reference::Verdict rough;
+      double error_32 = 0;
+      constexpr double kTiny = 1e-11;
+      if (error > kTiny || verdict.state > kTiny) {
+        error_32 = error_of(reference.scores(tokens[at], at, rough, &verdict).data(), ours);
       }
-      const double error = std::isfinite(apart / squares) ? apart / squares : 1e99;
       const std::lock_guard lock(printing);
-      std::printf("{\"at\": %zu, \"error\": %.3g, \"choice\": %.3g, \"state\": %.3g}\n", at, error,
-                  verdict.choice, verdict.state);
+      std::printf("{\"at\": %zu, \"error\": %.3g, \"choice\": %.3g, \"state\": %.3g, \"error_32\": %.3g, "
+                  "\"state_32\": %.3g}\n", at, error, verdict.choice, verdict.state, error_32, rough.state);
       std::fflush(stdout);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "%s\n", error.what());
