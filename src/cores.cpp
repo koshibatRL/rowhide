@@ -162,7 +162,7 @@ Chip chip() {
 double best_share(const Chip &chip, int tokens) {
   // The best of some shares on an M2 Pro, with two models. For few tokens, the CPU needs most of its
   // time to turn the weights into 32-bit numbers.
-  const double share = tokens < 64 ? 0.1 : tokens < 512 ? 0.2 : 0.3;
+  const double share = tokens < 64 ? 0.1 : tokens < 512 ? 0.2 : tokens < 1024 ? 0.25 : 0.3;
   // It has 8 GPU cores for each unit. With more of them, the CPU gets less; I couldn't try that.
   const int units = std::max(1, chip.fast_cores / std::max(1, chip.for_each_unit));
   return share * std::min(1.0, 8.0 * units / std::max(1, chip.gpu_cores));
