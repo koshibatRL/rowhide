@@ -98,13 +98,17 @@ std::string all_of_program() {
 }
 
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
-// So each program that loads one waits here for the others. The lock ends with the program.
-void wait_for_turn() {
+// So each program that loads one waits here for the others. Only small ones, as in the tests, may run
+// together. The lock ends with the program.
+void wait_for_turn(const Gguf &model) {
+  uint64_t bytes = 0;
+  for (const rowhide::Tensor &each : model.tensors()) bytes += each.bytes;
+  const int kind = bytes < 100'000'000 ? LOCK_SH : LOCK_EX;
   // only to read, because it may belong to another user
   const int file = open("/tmp/one-model-at-a-time.lock", O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-  if (file >= 0 && flock(file, LOCK_EX | LOCK_NB) == 0) return;
+  if (file >= 0 && flock(file, kind | LOCK_NB) == 0) return;
   std::fprintf(stderr, "waiting until another program has finished with its model\n");
-  if (file < 0 || flock(file, LOCK_EX) != 0) throw std::runtime_error("cannot get the lock");
+  if (file < 0 || flock(file, kind) != 0) throw std::runtime_error("cannot get the lock");
 }
 
 // Bytes that all experts need together, and everything else that belongs to the model and its text.
@@ -278,7 +282,7 @@ int run(int argc, char **argv) {
     if (what == "ask") question = tokenizer.conversation(std::vector<rowhide::Message>{{"user", argv[3]}});
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
-    wait_for_turn();
+    wait_for_turn(file);
     const int size = what == "ask" ? static_cast<int>(question.size()) + count + 1 : options.context;
     const Needs needs(file, size);
     if (options.share == 0) {
@@ -317,7 +321,7 @@ int run(int argc, char **argv) {
   const std::vector<std::string> others(argv + 4, argv + argc);
   Gpu gpu;
   const double start = now_ms();
-  wait_for_turn();
+  wait_for_turn(file);
   warn_of_memory(Needs(file, rowhide::context_for(what, texts, others)), share);
   rowhide::Weights weights(gpu, file, share);
   weights.cpu = options.cpu;
