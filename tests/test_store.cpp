@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "store.h"
+#include "temporary.h"
 
 namespace {
 
@@ -40,7 +41,7 @@ constexpr char kGuard = 0x5a;
 constexpr std::array<size_t, 3> kBytes[kLayers] = {
     {4128, 5152, 4096}, {8224, 8224, 12320}, {4096, 4096, 4096 + 32}, {32, 64, 20000}};
 
-char path[] = "/tmp/test_store.XXXXXX";
+std::string path = temporary("test_store");
 std::vector<Experts> layers;
 std::vector<char> truth;  // what is in the file
 
@@ -57,10 +58,10 @@ void cut(bool now) {
   is_cut = now;
   const auto end = static_cast<off_t>(offset_of(kLayers - 1, kFirstCut, 2) + 12345);
   if (now) {
-    assert(truncate(path, end) == 0);
+    assert(truncate(path.c_str(), end) == 0);
     return;
   }
-  const int file = open(path, O_WRONLY);
+  const int file = open(path.c_str(), O_WRONLY);
   const size_t bytes = truth.size() - static_cast<size_t>(end);
   assert(pwrite(file, &truth[static_cast<size_t>(end)], bytes, end) ==
          static_cast<ssize_t>(bytes));
@@ -76,9 +77,9 @@ void make_file() {
   }
   std::mt19937_64 random(1);
   while (truth.size() < at) truth.push_back(static_cast<char>(random()));
-  const int file = mkstemp(path);
+  const int file = mkstemp(path.data());
   assert(file >= 0);
-  std::signal(SIGABRT, [](int) { unlink(path); });  // also if an assert fails
+  std::signal(SIGABRT, [](int) { unlink(path.c_str()); });  // also if an assert fails
   assert(write(file, truth.data(), truth.size()) == static_cast<ssize_t>(truth.size()));
   assert(fsync(file) == 0);
   close(file);
@@ -680,6 +681,6 @@ int main() {
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();
-  unlink(path);
+  unlink(path.c_str());
   puts("store: ok");
 }

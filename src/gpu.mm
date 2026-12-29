@@ -68,6 +68,13 @@ struct Gpu::Inside {
   }
 };
 
+std::string source_of_kernels() {
+  const char *const path = std::getenv("ROWHIDE_KERNELS");  // for tests that break something
+  if (!path) return kKernels;
+  std::ifstream file(path);
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
 Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
   Inside &in = *inside_;
   @autoreleasepool {
@@ -76,12 +83,7 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
     in.queue = [in.device newCommandQueue];
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
-    std::string source = kKernels;
-    if (const char *path = std::getenv("ROWHIDE_KERNELS")) {  // for tests that break something
-      std::ifstream file(path);
-      source.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-    }
-    add_library(source);
+    add_library(source_of_kernels());
     NSError *error = nil;
     in.resident = [in.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                                      error:&error];

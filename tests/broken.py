@@ -727,7 +727,8 @@ def wrong_shares(folder: Path) -> Iterator[tuple[str, str]]:
             (needed + 1.0 * experts + 9e6, 1, 1),  # 7 MB are for the vectors of the layers
             (needed + 0.5 * experts + 7.4e6, 0.47, 0.53),
             (needed, 0.1, 0.1),
-            (0, 0.1, 0.1),
+            (1, 0.1, 0.1),
+            (0, 1, 1),  # nobody knows how much is free
         ):
             found = share(room, context)
             if not least <= found <= most:

@@ -10,6 +10,7 @@
 #include <string>
 
 #include "gguf.h"
+#include "temporary.h"
 
 namespace {
 
@@ -47,8 +48,8 @@ bool throws(const std::function<void()> &what) {
 }  // namespace
 
 int main() {
-  char path[] = "/tmp/test_gguf.XXXXXX";
-  close(mkstemp(path));
+  std::string path = temporary("test_gguf");
+  close(mkstemp(path.data()));
   const auto save = [&](size_t size) {
     std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(size));
   };
@@ -75,6 +76,6 @@ int main() {
   make(uint64_t{1} << 62);
   save(bytes.size());
   assert(throws([&] { rowhide::Gguf file(path); }));
-  std::remove(path);
+  std::remove(path.c_str());
   std::puts("gguf: ok");
 }

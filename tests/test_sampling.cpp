@@ -110,6 +110,19 @@ std::pair<int, double> expected(const std::vector<float> &scores, int words, con
   return {token, best - second};
 }
 
+// 1 in 2^25 random numbers is so close to 1 that it rounds to it, and its logarithm is infinite. It
+// must not take the chance from the only good token.
+void test_rounding() {
+  Gpu gpu;
+  for (const auto &[seed, token] : {std::pair{4696u, 376}, {13045u, 138}, {22905u, 1611}}) {
+    const auto at = static_cast<size_t>(token);
+    assert(random_bits({static_cast<uint32_t>(at / 4), 0, 0, 0}, {seed, 0})[at % 4] >= 0xFFFFFF80);
+    std::vector<float> scores(2000, 0);
+    scores[at] = 100;
+    assert(draw(gpu, scores, 2000, {1, 0.5, seed}, 1)[0] == token);
+  }
+}
+
 void test_same_tokens() {
   Gpu gpu;
   std::mt19937 random(1);
@@ -173,6 +186,7 @@ void test_probabilities() {
 
 int main() {
   test_random_bits();
+  test_rounding();
   test_same_tokens();
   test_probabilities();
   std::printf("sampling: ok\n");

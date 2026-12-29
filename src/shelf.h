@@ -14,7 +14,7 @@
 
 namespace rowhide {
 
-// What the numbers in the cache depend on, besides the tokens: the file of the model.
+// Changes with the file
 std::string mark_of_file(const std::string &path);  // throws std::runtime_error
 
 class Shelf {
@@ -23,8 +23,9 @@ class Shelf {
   using Memory = std::function<std::vector<std::span<char>>(int block)>;
 
   // Makes the folder if there is none. All its files together get at most so many bytes; those that
-  // nobody has used for the longest time go first. Throws std::runtime_error.
-  Shelf(const std::string &folder, uint64_t most, const std::string &model);
+  // nobody has used for the longest time go first. The mark says what the numbers depend on, besides
+  // the tokens: files with another mark are not found. Throws std::runtime_error.
+  Shelf(const std::string &folder, uint64_t most, const std::string &mark);
 
   // Blocks of the text that are there, from the first on without a gap.
   int find(std::span<const int> tokens) const;

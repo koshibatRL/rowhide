@@ -209,9 +209,10 @@ std::string content_of(const Json &json) {
   return all;
 }
 
+// null, or an empty list, object or text. Not false: some wishes are to turn something off.
 bool says_nothing(const Json &json) {
-  return json.kind != Json::Kind::kNumber && !json.truth && json.list.empty() && json.object.empty() &&
-         json.text.empty();
+  return json.kind != Json::Kind::kNumber && json.kind != Json::Kind::kBool && json.list.empty() &&
+         json.object.empty() && json.text.empty();
 }
 
 Wish wish_of(const std::string &body, const Serving &serving) {
@@ -235,20 +236,34 @@ Wish wish_of(const std::string &body, const Serving &serving) {
   const std::map<std::string, double> neutral = {
       {"n", 1}, {"top_p", 1}, {"typical_p", 1}, {"top_k", 0}, {"top_logprobs", 0},
       {"presence_penalty", 0}, {"frequency_penalty", 0}, {"repeat_penalty", 1},
-      {"repetition_penalty", 1}, {"dry_multiplier", 0}, {"xtc_probability", 0}, {"mirostat", 0}};
+      {"repetition_penalty", 1}, {"dry_multiplier", 0}, {"xtc_probability", 0}, {"mirostat", 0},
+      {"n_probs", 0}, {"min_tokens", 0}, {"length_penalty", 1}, {"best_of", 1}};
+  const std::set<std::string> off = {"logprobs", "echo", "ignore_eos", "use_beam_search",
+                                     "return_tokens", "return_progress", "timings_per_token"};
   const std::set<std::string> known = {
       "messages", "stream", "stream_options", "temperature", "min_p", "seed", "stop", "max_tokens",
-      "max_completion_tokens", "response_format",
+      "max_completion_tokens", "response_format", "modalities",
       // these change nothing in an answer
       "model", "user", "metadata", "store", "service_tier", "safety_identifier", "prompt_cache_key",
       "prompt_cache_retention", "parallel_tool_calls", "cache_prompt", "repeat_last_n"};
+  const Json *const heat = find("temperature");
+  const bool best = heat ? heat->kind == Json::Kind::kNumber && heat->number == 0
+                         : serving.sampling.temperature == 0;
   for (const auto &[name, value] : all.object) {
     if (known.contains(name) || says_nothing(value)) continue;
+    if (off.contains(name) && value.kind == Json::Kind::kBool && !value.truth) continue;
+    // Without tools, no choice between them. And top_p and top_k never leave out the best token.
+    if (name == "tool_choice" && (value.text == "none" || value.text == "auto")) continue;
+    if ((name == "top_p" || name == "top_k") && best) continue;
     const auto found = neutral.find(name);
     if (found == neutral.end()) refuse(name + " is not supported yet");
+    if (name == "top_k" && value.kind == Json::Kind::kNumber && value.number == -1) continue;  // all
     if (number_of(value, name) != found->second) {
       refuse(name + " is not supported yet, except for " + std::to_string(static_cast<int>(found->second)));
     }
+  }
+  if (const Json *kinds = find("modalities")) {
+    if (kinds->list.size() != 1 || kinds->list[0].text != "text") refuse("the answer can only be text");
   }
   if (const Json *format = find("response_format")) {
     const Json *const type = format->find("type");
@@ -262,6 +277,7 @@ Wish wish_of(const std::string &body, const Serving &serving) {
     const Json *const role = each.find("role"), *const content = each.find("content");
     if (!role || !content) refuse("each message needs a role and a content");
     for (const auto &[key, value] : each.object) {
+      // The formats of the models have no place for a name. It is no reason to refuse a conversation.
       if (key != "role" && key != "content" && key != "name" && !says_nothing(value)) {
         refuse(key + " in a message is not supported yet");
       }
@@ -286,13 +302,18 @@ Wish wish_of(const std::string &body, const Serving &serving) {
     }
     return value;
   };
-  if (const Json *json = find("seed")) {
+  // For other servers, -1 is any seed and any number of tokens.
+  const auto given = [&](const char *name) {
+    const Json *const json = find(name);
+    return json && json->kind == Json::Kind::kNumber && json->number == -1 ? nullptr : json;
+  };
+  if (const Json *json = given("seed")) {
     wish.sampling.seed = static_cast<uint64_t>(whole(*json, "seed", 0));
   } else if (!serving.seeded) {
     arc4random_buf(&wish.sampling.seed, sizeof(wish.sampling.seed));
   }
   for (const char *name : {"max_tokens", "max_completion_tokens"}) {
-    if (const Json *json = find(name)) {
+    if (const Json *json = given(name)) {
       wish.most = static_cast<int>(std::min(whole(*json, name, 1), 1e9));
     }
   }
