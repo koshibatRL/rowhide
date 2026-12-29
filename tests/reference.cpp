@@ -144,6 +144,7 @@ class Reference {
   // results, and the state is how wrong that would be for an engine, compared with the exact one.
   Vector scores(size_t token, size_t at, Verdict &verdict, const Verdict *exact = nullptr) const {
     exact_ = exact;
+    if (exact == nullptr) random_.seed(at), normal_.reset();  // so that the next shakes are always the same
     Vector x = row(file_.tensor("token_embd.weight"), token);
     for (size_t l = 0; l < layers_; l++) {
       const std::string layer = "blk." + std::to_string(l) + ".";
@@ -199,9 +200,7 @@ class Reference {
   // The relative error of a number that is rounded to 32 bits, as if it were random. It is at most
   // 2^-24 and evenly spread, and the sum of many of them follows the normal distribution.
   static double rounding() {
-    thread_local std::mt19937_64 random(1);
-    thread_local std::normal_distribution<double> normal(0, std::ldexp(1, -24) / std::sqrt(3));
-    return normal(random);
+    return std::ldexp(1, -24) / std::sqrt(3) * normal_(random_);
   }
   static double rounded(double x) { return exact_ ? x * (1 + rounding()) : x; }
 
@@ -390,6 +389,8 @@ class Reference {
   std::vector<char> trace_;
   size_t per_token_ = 0;         // bytes of the trace
   std::vector<size_t> starts_;  // of the layers in them
+  static inline thread_local std::mt19937_64 random_;
+  static inline thread_local std::normal_distribution<double> normal_;
   static inline thread_local const Verdict *exact_ = nullptr;  // see scores(), which always sets it
 };
 

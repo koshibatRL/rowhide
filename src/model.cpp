@@ -381,7 +381,7 @@ void Model::Inside::update_table(size_t which) {
 // repeated, but almost right: enough to guess which experts the next layers will need, so that the
 // SSD can read them already. Processors do the same while they wait for memory (runahead execution).
 bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
-  constexpr size_t kAhead = 6;  // layers
+  constexpr size_t kLayersAhead = 6;
   Store &store = *weights.store;
   const Meeting &meeting = meetings[which];
   const auto chosen_ones = [&](size_t layer) {
@@ -408,7 +408,7 @@ bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
   while (!store.ready(static_cast<int>(which))) {
     if (!gpu.done(last)) {
       __asm__ volatile("wfe");
-    } else if (next < meetings.size() && next <= which + kAhead) {
+    } else if (next < meetings.size() && next <= which + kLayersAhead) {
       store.prepare(static_cast<int>(next), chosen_ones(next));
       if (++next == meetings.size()) continue;
       const size_t from = meetings[next - 1].after, to = meetings[next].after;
@@ -564,6 +564,10 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   if (bytes > gpu.most_memory()) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
                              gigabytes(gpu.most_memory()) + "; try a smaller --share");
+  }
+  if (bytes / UNIT > UINT32_MAX) {  // the kernels get the places of the weights as such numbers
+    throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and Rowhide can only use " +
+                             gigabytes(size_t{UINT32_MAX} * UNIT) + "; try a smaller --share");
   }
   for (const Tensor *tensor : tensors) {  // the kernels get the experts one by one
     const bool parts = tensor->name.find("_exps.") != std::string::npos;

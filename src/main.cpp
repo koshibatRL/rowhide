@@ -101,15 +101,21 @@ std::string all_of_program() {
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
 // So each program that loads one waits here for the others. Only small ones, as in the tests, may run
 // together, and as long as one of them runs, a large one has to wait. The lock ends with the program.
+// Whoever waits holds the other lock, so that no new program gets ahead: otherwise a large model could
+// wait forever while small ones come and go.
 void wait_for_turn(const Gguf &model) {
   uint64_t bytes = 0;
   for (const rowhide::Tensor &each : model.tensors()) bytes += each.bytes;
-  const int kind = bytes < 100'000'000 ? LOCK_SH : LOCK_EX;
+  const int kind = bytes < 200'000'000 ? LOCK_SH : LOCK_EX;
   // only to read, because it may belong to another user
-  const int file = open("/tmp/one-model-at-a-time.lock", O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-  if (file >= 0 && flock(file, kind | LOCK_NB) == 0) return;
-  std::fprintf(stderr, "waiting until another program has finished with its model\n");
-  if (file < 0 || flock(file, kind) != 0) throw std::runtime_error("cannot get the lock");
+  const auto lock = [](const char *path) { return open(path, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); };
+  const int file = lock("/tmp/one-model-at-a-time.lock"), next = lock("/tmp/one-model-at-a-time.next");
+  if (file < 0 || next < 0) throw std::runtime_error("cannot get the lock");
+  if (flock(next, LOCK_EX | LOCK_NB) != 0 || flock(file, kind | LOCK_NB) != 0) {
+    std::fprintf(stderr, "waiting until another program has finished with its model\n");
+    if (flock(next, LOCK_EX) != 0 || flock(file, kind) != 0) throw std::runtime_error("cannot get the lock");
+  }
+  close(next);
 }
 
 // Bytes that all experts need together, and everything else that belongs to the model and its text.

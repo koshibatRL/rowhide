@@ -344,6 +344,23 @@ void test_patience() {
 
 }  // namespace
 
+// The first part of a long piece is on its way, and the others wait. It cannot be dropped any more.
+void test_dropping_what_has_begun() {
+  for (int tries = 0; tries < 200; tries++) {
+    std::vector<char> room(kSize);
+    Reader reader(path, {1, 4096});
+    Pending pending;
+    reader.read({0, kSize, room.data()}, pending, false);
+    while (reader.bytes_read() == 0) {
+    }
+    const bool dropped = reader.drop(pending);
+    if (pending.left.load(std::memory_order_acquire) == 0 && !dropped) continue;  // it was over already
+    assert(!dropped && Reader::wait(pending, 0) && same(room.data(), 0, kSize));
+    return;
+  }
+  assert(false);
+}
+
 // What nobody has begun can be dropped, and nothing else. The others arrive as if nothing had been.
 void test_dropping() {
   constexpr size_t kBytes = 5000, kPairs = 40;
@@ -387,6 +404,7 @@ int main() {
   test_many_callers();
   test_overtaking();
   test_dropping();
+  test_dropping_what_has_begun();
   test_patience();
   test_destructor();
   assert(refuses(path + ".not", {}) && refuses("/tmp", {}));

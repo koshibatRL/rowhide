@@ -314,13 +314,12 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
         slot = work.free_slot(layer);
       }
       work.put(layer, experts[i], slot, true);
-    } else if (const Work::Slot &slot = layer.slots[static_cast<size_t>(expert.slot)]; !slot.good()) {
-      there = false;  // a guess is still on its way, or could not be read and gets another try
-      if (slot.quiet()) {
-        work.put(layer, experts[i], expert.slot, true);
-      } else {
-        work.hurry(layer, experts[i]);
-      }
+    } else if (const Work::Slot &slot = layer.slots[static_cast<size_t>(expert.slot)]; !slot.quiet()) {
+      there = false;  // a guess is still on its way,
+      work.hurry(layer, experts[i]);
+    } else if (slot.lost()) {
+      there = false;  // or could not be read and gets another try
+      work.put(layer, experts[i], expert.slot, true);
     }
     if (!there) layer.asked.push_back(expert.slot);
     places[i] = Work::places(layer.file, layer.begin + static_cast<size_t>(expert.slot) * slot_bytes(layer.file),
