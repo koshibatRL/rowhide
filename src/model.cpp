@@ -94,6 +94,10 @@ Shape shape_of(const Gguf &file) {
   must_be("attention.value_length", s.head_width);
   must_be("rope.dimension_count", s.head_width);
   must_be("vocab_size", s.words);
+  const std::string table = "tokenizer.ggml.tokens";
+  if (file.has(table) && file.texts(table).size() != static_cast<size_t>(s.words)) {
+    throw std::runtime_error(file.path() + ": the table has another number of words than the matrix");
+  }
   must_be("shortconv.l_cache", 3);
   must_be("expert_weights_norm", 1);
   // Another setting may change the calculation, for example one that stretches the positions.

@@ -342,7 +342,7 @@ int main(int count, char **arguments) {
     return 1;
   }
   assert(refusal("llama", "lfm2").find("tokenizer.ggml.model llama") != std::string::npos);
-  assert(refusal("gpt2", "qwen2").find("tokenizer.ggml.pre qwen2") != std::string::npos);
+  assert(refusal("gpt2", "qwen35").find("tokenizer.ggml.pre qwen35") != std::string::npos);
   size_t checked = 0;
   bool same = true;
   for (const Model &model : known) {

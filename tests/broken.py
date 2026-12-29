@@ -209,10 +209,10 @@ def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -
     words = [*MARKS, *(chr(code) for code in range(33, 127)), *pairs]
     table: dict[str, Value] = {
         "model": "gpt2",
-        "pre": "lfm2" if lfm else "minicpm5",
-        "tokens": words[:WORDS],
+        "pre": "lfm2" if lfm else "minicpm5" if minicpm else "llama-bpe" if llama else "qwen2",
+        "tokens": [*words[: WORDS - 1], "12"],
         "token_type": [3] * len(MARKS) + [1] * (WORDS - len(MARKS)),
-        "merges": ["a b"],
+        "merges": ["a b", "1 2"],
         "bos_token_id": 0,
         "eos_token_id": 1,
     }
@@ -488,6 +488,53 @@ def minicpm_ways() -> Iterator[Way]:
     )
 
 
+def qwen3moe_ways() -> Iterator[Way]:
+    """Only what differs from the kinds above, here and in the next ones"""
+    model = tiny("qwen3moe")
+    for name in ("output.weight", "blk.0.ffn_gate_inp.weight", "blk.1.attn_k_norm.weight"):
+        yield from sizes(model, name)
+    yield from missing(
+        model,
+        "output_norm.weight",
+        "blk.0.ffn_gate_inp.weight",
+        "blk.0.ffn_down_exps.weight",
+        "blk.2.attn_q_norm.weight",
+        "blk.2.attn_k_norm.weight",
+    )
+    yield from extra(
+        model, "blk.1.exp_probs_b.bias", "blk.0.ffn_gate.weight", "blk.0.attn_gate.weight"
+    )
+    yield from settings(model, {"expert_used_count": [0, 33], "attention.key_length": [0, 64]})
+    yield Way("another router", model.new_setting("expert_gating_func", 2))
+    yield Way("a layer without experts", model.new_setting("leading_dense_block_count", 1))
+
+
+def qwen3_ways() -> Iterator[Way]:
+    model = tiny("qwen3")
+    for name in ("token_embd.weight", "blk.0.ffn_gate.weight", "blk.2.ffn_down.weight"):
+        yield from sizes(model, name)
+    yield from settings(model, {"block_count": [0, 2, 4], "feed_forward_length": [0, HIDDEN // 2]})
+    yield from missing(
+        model, "output_norm.weight", "blk.0.ffn_up.weight", "blk.2.attn_q_norm.weight"
+    )
+    yield from extra(model, "blk.1.ffn_gate_exps.weight", "blk.1.attn_q.bias")
+    yield Way("experts in a model without", model.new_setting("expert_count", 32))
+    yield from files(model, "blk.1.ffn_up.weight")
+
+
+def llama_ways() -> Iterator[Way]:
+    model = tiny("llama")
+    for name in ("rope_freqs.weight", "blk.1.attn_v.weight"):
+        yield from sizes(model, name)
+    yield from settings(model, {"rope.dimension_count": [0, 32], "attention.key_length": [0, 128]})
+    yield from extra(model, "blk.1.attn_q_norm.weight", "blk.1.attn_gate.weight")
+    for bad in (0, math.nan):
+        yield Way(
+            f"turns {bad} times slower", model.matrix("rope_freqs.weight", mean=bad, spread=0)
+        )
+    yield Way("stretched positions", model.new_setting("rope.scaling.factor", 8.0))
+
+
 def share_ways() -> Iterator[Way]:
     """While the SSD brings a part of the experts."""
     model = tiny("minicpm5_moe")
@@ -570,10 +617,18 @@ def runs(kind: str, folder: Path) -> bool:
     if len(written) != WRITTEN or not all(0 <= t < WORDS for t in written) or written != again:
         print(f"{kind}: the good model writes {written}, and with the SSD {again}")
         return False
-    if not text.out.split():
-        print(f"{kind}: the good model finds no tokens in a text")
+    words = table_of(model)
+    pieces = ["ab", "c", *(["1", "2"] if kind.startswith("qwen") else ["12"])]
+    if text.out.split()[-len(pieces) :] != [str(words.index(piece)) for piece in pieces]:
+        print(f"{kind}: the good model finds the tokens {text.out.strip()!r} in abc12, WRONG")
         return False
     return True
+
+
+def table_of(model: Model) -> list[str]:
+    words = model.settings["tokenizer.ggml.tokens"]
+    assert isinstance(words, list)
+    return [str(word) for word in words]
 
 
 def answers(kind: str, folder: Path, share: float) -> bool:
@@ -727,7 +782,13 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
 
 def main() -> int:
     some = sys.argv[1] if len(sys.argv) > 1 else ""
-    kinds = {"lfm2moe": lfm_ways, "minicpm5_moe": minicpm_ways}
+    kinds = {
+        "lfm2moe": lfm_ways,
+        "minicpm5_moe": minicpm_ways,
+        "qwen3moe": qwen3moe_ways,
+        "qwen3": qwen3_ways,
+        "llama": llama_ways,
+    }
     ways = [replace(way, name=f"{kind}: {way.name}") for kind in kinds for way in kinds[kind]()]
     ways += [replace(way, name=f"minicpm5_moe: {way.name}") for way in share_ways()]
     assert len({way.name for way in ways}) == len(ways)
@@ -735,7 +796,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
         (folder / "tokens").write_text("1 2 3\n")
-        (folder / "text").write_text("abc")
+        (folder / "text").write_text("abc12")
         if not all([runs(kind, folder) for kind in kinds]):
             return 1
         with ThreadPoolExecutor(AT_ONCE) as pool:

@@ -101,12 +101,18 @@ struct Chars {
   std::vector<CharKind> kinds;
 };
 
-// The end of the word that starts at a character. Both models split a text by
+// How models differ in splitting a text. Some cut the numbers out before the rest, so that spaces
+// before a number are at an end and stay together.
+struct Split {
+  size_t digits = 3;  // in a word, at most
+  bool numbers_first = false;
+};
+
+// The end of the word that starts at a character. All of the models that we know split a text by
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*
 //   |\s*[\r\n]+|\s+(?!\S)|\s+
-// but one of them cuts the numbers out before the rest, so that spaces before a number are at an
-// end and stay together.
-size_t word_end(const Chars &text, size_t at, bool numbers_first) {
+// apart from the Split.
+size_t word_end(const Chars &text, size_t at, Split split) {
   const auto lower = [&](size_t i) {
     const std::string_view letter = i < text.size() ? text.word(i, i + 1) : "";
     if (letter == "\xc5\xbf") return 's';  // U+017F, the only other one that folds to these
@@ -124,7 +130,7 @@ size_t word_end(const Chars &text, size_t at, bool numbers_first) {
     return at;
   }
   if (kind == CharKind::kNumber) {
-    const size_t most = at + 3;
+    const size_t most = at + split.digits;
     while (at < most && text.is(at, CharKind::kNumber)) at++;
     return at;
   }
@@ -139,7 +145,7 @@ size_t word_end(const Chars &text, size_t at, bool numbers_first) {
     if (text.kinds[end] == CharKind::kBreak) after_break = end + 1;
   }
   if (after_break > 0) return after_break;
-  const bool last = end == text.size() || (numbers_first && text.is(end, CharKind::kNumber));
+  const bool last = end == text.size() || (split.numbers_first && text.is(end, CharKind::kNumber));
   return last || end == at + 1 ? end : end - 1;  // the last space belongs to the next word
 }
 
@@ -175,7 +181,7 @@ struct Tokenizer::Tables {
   std::vector<bool> control;        // tokens that count only if the caller wants special ones
 
   std::vector<bool> ends;
-  bool numbers_first = false;
+  Split split;
   bool keeps_thoughts = false;  // of the earlier answers in a conversation
   bool add_first = false, add_last = false;
   int first = -1, last = -1;
@@ -189,7 +195,7 @@ class Tokenizer::Tables::Merger {
   void add(std::string_view text) {
     const Chars chars(text);
     for (size_t at = 0; at < chars.size();) {
-      const size_t end = word_end(chars, at, tables_.numbers_first);
+      const size_t end = word_end(chars, at, tables_.split);
       add_word(chars.word(at, end));
       at = end;
     }
@@ -300,11 +306,19 @@ Tokenizer::Tokenizer(const Gguf &file) {
   const auto fail = [&](const std::string &what) {
     throw std::runtime_error(file.path() + ": " + what);
   };
-  const std::string model(file.text(prefix + "model")), split(file.text(prefix + "pre"));
+  const std::string model(file.text(prefix + "model")), kind(file.text(prefix + "pre"));
   if (model != "gpt2") fail("unknown tokenizer.ggml.model " + model);
-  if (split != "lfm2" && split != "minicpm5") fail("unknown tokenizer.ggml.pre " + split);
-
   auto tables = std::make_unique<Tables>();
+  bool starts = false;  // unless the file says something else, a text begins with a special token
+  if (kind == "lfm2" || kind == "llama-bpe") {
+    starts = true;
+  } else if (kind == "minicpm5") {
+    tables->split.numbers_first = true;
+  } else if (kind == "qwen2") {
+    tables->split.digits = 1;
+  } else {
+    fail("unknown tokenizer.ggml.pre " + kind);
+  }
   const auto texts = file.texts(prefix + "tokens");
   const auto kinds = file.integers(prefix + "token_type");
   if (texts.empty() || texts.size() > INT32_MAX || kinds.size() != texts.size()) {
@@ -318,8 +332,8 @@ Tokenizer::Tokenizer(const Gguf &file) {
   const auto flag = [&](const std::string &name, bool otherwise) {
     return file.has(prefix + name) ? file.integer(prefix + name) != 0 : otherwise;
   };
-  tables->numbers_first = tables->keeps_thoughts = split == "minicpm5";
-  tables->add_first = flag("add_bos_token", split == "lfm2");
+  tables->keeps_thoughts = kind == "minicpm5";
+  tables->add_first = flag("add_bos_token", starts);
   tables->add_last = flag("add_eos_token", false);
   tables->first = id("bos_token_id");
   tables->last = id("eos_token_id");

@@ -24,7 +24,8 @@ Batch::Batch(Model::Inside &model) : in(model) {
   const auto heads = static_cast<size_t>(s.heads * s.head_width);
   const auto parts = static_cast<size_t>(std::max(1, s.used + s.shared_expert));  // 1: a dense layer
   const auto hidden = static_cast<size_t>(s.hidden), small = static_cast<size_t>(s.expert_hidden);
-  const size_t groups = static_cast<size_t>(s.experts) + 2;
+  // The experts of a layer come in groups of one or more, a dense layer in one for each chunk.
+  const size_t groups = std::max(static_cast<size_t>(s.experts) + 2, all_tokens / kChunk + 1);
   std::vector<std::pair<Place *, size_t>> pieces = {
       {&r, all_tokens * width * 4}, {&x, all_tokens * width * 4}, {&delta, most * width * 4},
       {&q, most * std::max(heads, 3 * width) * 4},  // or the products of a convolution
@@ -41,6 +42,7 @@ Batch::Batch(Model::Inside &model) : in(model) {
   for (auto &[to, bytes] : pieces) to->offset = sum, sum += (bytes + 255) / 256 * 256;
   room = in.gpu.allocate(sum);
   for (auto &[to, bytes] : pieces) to->memory = room.id;
+  most_begins = groups * (all_tokens + 1);
   uses.resize(static_cast<size_t>(s.experts) + 1), named.resize(static_cast<size_t>(s.experts));
   found.resize(all_tokens);
   locations.resize(3 * (static_cast<size_t>(s.experts) + 1));
@@ -313,6 +315,8 @@ void Batch::experts(size_t from, size_t to, const Matrices &m) {
     }
   }
 
+  // With other numbers behind its end, a kernel may count to a billion.
+  if (next_begin + static_cast<size_t>(n) + 1 > most_begins) throw std::runtime_error("too many groups");
   auto *where = reinterpret_cast<int *>(room.data + begins.offset) + next_begin;
   auto *item = reinterpret_cast<Item *>(room.data + items.offset) + next_item;
   int count = 0;

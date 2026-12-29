@@ -82,6 +82,7 @@ struct Batch {
   Place all;                             // tiles for a matrix that all tokens need
   Place tiles, who, begins, items;       // for the experts, written by the CPU
   size_t next_tile = 0, next_who = 0, next_begin = 0, next_item = 0;
+  size_t most_begins = 0;                // that there is memory for
   std::vector<std::vector<Use>> uses;    // of each expert of the layer
   std::vector<std::vector<int>> named;   // the same, only the tokens
   std::vector<std::vector<char>> *notes = nullptr;  // of the tokens now, for tests

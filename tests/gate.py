@@ -614,6 +614,59 @@ MUTANTS = [
         "main.cpp",
         "broken wrong_shares",
     ),
+    Mutant(
+        "neighbors half a head apart",
+        "return neighbors ? ushort2(2*n, 2*n + 1) :",
+        "return !neighbors ? ushort2(n, n + D/2) :",
+    ),
+    Mutant("no softmax", "if (args.softmax) {", "if (args.softmax > 1) {"),
+    Mutant("the best score of a lane", "top = simd_max(top);", ""),
+    Mutant(
+        "the experts of a softmax without their order",
+        "args.softmax ? p[i] : left[i]",
+        "args.softmax ? -p[i] : left[i]",
+    ),
+    Mutant(
+        "no pair turns slower",
+        "(slower ? static_cast<double>(slower[i]) : 1)",
+        "(slower ? 1 : 1)",
+        "model.cpp",
+    ),
+    Mutant(
+        "all pairs turn slower alike",
+        "static_cast<double>(slower[i])",
+        "static_cast<double>(slower[0])",
+        "model.cpp",
+    ),
+    Mutant(
+        "no room for the chunks of a dense layer",
+        "all_tokens / kChunk + 1);",
+        "size_t{1});",
+        "batch.cpp",
+        "many",
+        ("too many groups",),
+    ),
+    Mutant(
+        "a dense layer without its last chunk",
+        "for (int from = 0; from < n; from += kChunk) {",
+        "for (int from = 0; from < std::max(1, n - kChunk); from += kChunk) {",
+        "batch.cpp",
+        "many",
+    ),
+    Mutant(
+        "numbers of three digits",
+        "tables->split.digits = 1;",
+        "tables->split.digits = 3;",
+        "tokenizer.cpp",
+        "broken qwen3",
+    ),
+    Mutant(
+        "a table with other words",
+        "file.texts(table).size() != static_cast<size_t>(s.words)",
+        "file.texts(table).empty()",
+        "model.cpp",
+        "broken qwen3",
+    ),
 ]
 
 
