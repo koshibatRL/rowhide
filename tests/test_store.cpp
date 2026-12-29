@@ -20,6 +20,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -926,6 +927,185 @@ void test_fill() {
   assert(seen());
 }
 
+// Layers whose experts are equally large share their slots: the one with the lowest score of all has
+// to go. Three layers of one size and one of another, compared with a simple version of the rule.
+void test_shared_slots() {
+  constexpr int kSlots = 5, kShared[] = {0, 2, 3};
+  std::vector<Experts> four(4);
+  for (size_t l = 0; l < 4; l++) {
+    four[l].bytes = l == 1 ? kBytes[1] : kBytes[0];
+    for (size_t m = 0; m < 3; m++) four[l].offset[m] = 32 * (l * 1231 + m * 97);
+  }
+  std::mt19937_64 random(8);
+  uint64_t moved = 0;
+  for (const bool guesses : {false, true}) {
+    const Store::Setup setup{kExperts, kSlots, 16, 4};
+    const size_t bytes = Store::bytes_needed(four, setup), all = (bytes / kBlock + 3) * kBlock;
+    const std::unique_ptr<char, decltype(&std::free)> room(
+        static_cast<char *>(std::aligned_alloc(kBlock, all)), std::free);
+    std::memset(room.get(), kGuard, all);
+    char *const begin = room.get() + kBlock;
+    Reader reader(path, {4, 1 << 20});
+    Store store(reader, four, setup, begin);
+    const auto holds = [&](const Store::Place &place, int layer, int each) {
+      const Experts &file = four[static_cast<size_t>(layer)];
+      for (size_t m = 0; m < 3; m++) {
+        const char *const right = &truth[file.offset[m] + static_cast<uint64_t>(each) * file.bytes[m]];
+        if (std::memcmp(begin + place[m], right, file.bytes[m]) != 0) return false;
+      }
+      return true;
+    };
+    std::vector<Rule> rules(4, Rule{kSlots, 16});
+    // A use counts twice as much as one 16 steps before, in any layer. So these only grow.
+    std::vector<std::array<double, kExperts>> score(4);
+    const auto rank_of = [&](int layer, int each) {
+      const auto l = static_cast<size_t>(layer);
+      return std::tuple(score[l][static_cast<size_t>(each)], rules[l].last[each], each);
+    };
+    std::vector<Names> last(4);
+    const auto lowest = [&](int layer) {  // the layer that loses one, and which
+      std::pair<int, int> best(-1, -1);
+      for (int other = 0; other < 4; other++) {
+        Rule &rule = rules[static_cast<size_t>(other)];
+        if (other != layer && ((other == 1) != (layer == 1) || rule.slots == 1)) continue;
+        for (const int each : rule.in) {
+          const Names &named = last[static_cast<size_t>(other)];
+          if (std::find(named.begin(), named.end(), each) != named.end()) continue;
+          if (best.first < 0 || rank_of(other, each) < rank_of(best.first, best.second)) best = {other, each};
+        }
+      }
+      assert(best.first >= 0);
+      return best;
+    };
+    std::vector<std::vector<Store::Place>> places(4);
+    for (int i = 0; i < 20000; i++) {
+      const int layer = i % 4;
+      const auto l = static_cast<size_t>(layer);
+      // some layers name the same ones again and again, others always new ones
+      Names named = random_names(random, layer == 2 ? 3 : random() % kSlots, layer == 2 ? i / 40 : i / 2000);
+      if (guesses && random() % 3 == 0) {
+        const int next = static_cast<int>(random() % 4);
+        if (next != layer) {
+          store.prepare(next, random_names(random, 2, i / 40)), last[static_cast<size_t>(next)].clear();
+        }
+      }
+      if (guesses && random() % 500 == 0) {
+        std::vector<Names> uses = random_uses(random, 9, i / 40);
+        store.stop();
+        store.begin(layer, 9, uses);
+        for (int each = 0; each < kExperts; each++) {
+          Store::Place place;
+          if (uses[static_cast<size_t>(each)].empty()) continue;
+          while (!store.there(layer, each, place)) {
+          }
+          assert(holds(place, layer, each));
+          store.leave(layer, each);
+        }
+        for (Names &each : last) each.clear();
+      }
+      places[l].resize(named.size());
+      const uint64_t before = store.counts().missing;
+      store.take(layer, named, places[l]);
+      last[l] = named;
+      if (!guesses) {
+        Rule &rule = rules[l];
+        rule.step++;
+        for (const int each : named) {
+          score[l][static_cast<size_t>(each)] += std::exp2(static_cast<double>(rule.step) / 16);
+          rule.last[each] = rule.step;
+        }
+        uint64_t missing = 0;
+        for (const int each : named) {
+          if (rule.in.contains(each)) continue;
+          missing++;
+          if (rule.in.size() == rule.slots) {
+            const auto [other, gone] = lowest(layer);
+            Rule &loser = rules[static_cast<size_t>(other)];
+            loser.in.erase(gone), loser.slots--, rule.slots++;
+            moved += other != layer;
+          }
+          rule.in.insert(each);
+        }
+        assert(store.counts().missing - before == missing);
+      }
+      assert(store.wait(layer, 0));
+      // what the last step of any layer named is still there, also while others get new ones
+      for (size_t other = 0; other < 4; other++) {
+        for (size_t n = 0; n < last[other].size(); n++) {
+          assert(holds(places[other][n], static_cast<int>(other), last[other][n]));
+        }
+      }
+      if (i % 16 > 0 && guesses) continue;
+      size_t shared = 0;
+      for (int other = 0; other < 4; other++) {
+        size_t count = 0;
+        for (int each = 0; each < kExperts; each++) {
+          Store::Place place;
+          const bool there = store.has(other, each, place);
+          if (there) assert(holds(place, other, each));
+          if (!guesses) assert(there == rules[static_cast<size_t>(other)].in.contains(each));
+          count += there;
+        }
+        if (other == 1) assert(count <= kSlots);
+        if (other != 1) shared += count;
+      }
+      assert(shared <= kSlots * std::size(kShared));
+    }
+    const auto guard = [](char c) { return c == kGuard; };
+    store.stop();
+    assert(std::all_of(room.get(), begin, guard) && std::all_of(begin + bytes, room.get() + all, guard));
+  }
+  assert(moved > 1000);
+}
+
+// What has been guessed for a layer waits for its step, whatever other layers need until then. But
+// if they have nothing else left, it goes.
+void test_guesses_wait() {
+  std::vector<Experts> three(3);
+  for (size_t l = 0; l < 3; l++) three[l] = {{32 * l, 9000 + 32 * l - 8, 20000}, kBytes[0]};
+  Reader reader(path, {4, 1 << 20});
+  const Store::Setup setup{kExperts, 4};
+  const size_t blocks = Store::bytes_needed(three, setup) / kBlock + 1;
+  const std::unique_ptr<char, decltype(&std::free)> room(
+      static_cast<char *>(std::aligned_alloc(kBlock, blocks * kBlock)), std::free);
+  Store store(reader, three, setup, room.get());
+  std::vector<Store::Place> places(4);
+  Store::Place place;
+  const auto take = [&](int layer, const Names &named) {
+    const uint64_t before = store.counts().missing;
+    store.take(layer, named, std::span(places).first(named.size()));
+    assert(store.wait(layer, 0));
+    return store.counts().missing - before;
+  };
+  const auto count = [&](int layer) {
+    int all = 0;
+    for (int each = 0; each < kExperts; each++) all += store.has(layer, each, place);
+    return all;
+  };
+  for (const int layer : {0, 1, 2}) assert(take(layer, {0, 1, 2, 3}) == 4);
+  for (const int layer : {0, 1, 2}) assert(take(layer, {0}) == 0);
+  const auto holds = [&](int layer, const Names &all) {
+    return count(layer) == static_cast<int>(all.size()) &&
+           std::all_of(all.begin(), all.end(), [&](int each) { return store.has(layer, each, place); });
+  };
+  store.prepare(1, Names{8, 9});  // in place of 1 of the first layer, and then of the second
+  while (!store.has(1, 8, place) || !store.has(1, 9, place)) {
+  }
+  assert(holds(0, {0, 2, 3}) && holds(1, {0, 2, 3, 8, 9}) && holds(2, {0, 1, 2, 3}));
+  // 8 and 9 have the lowest scores of all, but stay
+  assert(take(2, {4, 5, 6, 7}) == 4 && take(2, {1, 2}) == 2);
+  assert(holds(0, {0}) && holds(1, {0, 8, 9}) && holds(2, {0, 1, 2, 3, 4, 5, 6, 7}));
+  assert(take(1, {8, 9}) == 0 && store.counts().right == 2);
+  assert(take(1, {0}) == 0);
+  for (int i = 0; i < 9; i++) take(2, {4 + i % 4});  // now they may go
+  store.prepare(1, Names{1, 2, 3, 10}), store.stop();
+  for (int i = 0; i < 40; i++) {
+    const int first = i % 2 * 4;
+    take(2, {first, first + 1, first + 2, first + 3}), take(0, {4, 5, 6, 7});
+  }
+  assert(count(0) >= 4 && count(1) >= 1 && count(2) >= 4 && count(0) + count(1) + count(2) == 12);
+}
+
 void test_setups() {
   Reader reader(path, {1, 1 << 20});
   const Arena arena({kExperts, kExperts});
@@ -966,6 +1146,8 @@ int main() {
   test_ahead();
   test_slots_in_use();
   test_slots_that_come_late();
+  test_shared_slots();
+  test_guesses_wait();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();

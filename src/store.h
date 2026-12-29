@@ -1,6 +1,7 @@
 // Keeps some experts of every layer in memory, and brings the others from the SSD when they are
-// needed. Each layer has slots of its own: a model goes through its layers in a circle, so with
-// slots for all layers together those that come next would be the first to go.
+// needed. Layers whose experts are equally large share their slots: some need only a few experts
+// again and again, others many. What counts is how often a layer has named an expert, not when: a
+// model goes through its layers in a circle, so those not used for longest are needed next.
 #pragma once
 
 #include <array>
@@ -25,7 +26,7 @@ class Store {
  public:
   struct Setup {
     int experts;            // of a layer
-    int slots;              // of a layer; at least as many as a step needs
+    int slots;              // of a layer at first; at least as many as a step needs
     double half_life = 16;  // steps after which a use counts half
     int spares = 0;         // slots for a sweep that belong to no layer
   };
@@ -39,7 +40,8 @@ class Store {
   Store(Reader &reader, const std::vector<Experts> &layers, const Setup &setup, char *memory);
   ~Store();  // waits until the reader writes no more into the memory
 
-  // Whether an expert is there. If so, tells where; it stays until the next prepare() or take().
+  // Whether an expert is there. If so, tells where; it stays until the next prepare() or take() of
+  // any layer.
   bool has(int layer, int expert, Place &place) const;
 
   // Asks the reader for experts for all empty slots, so that the SSD has something to do until the
@@ -48,16 +50,19 @@ class Store {
 
   // The next take() of the layer will probably need these experts, the first ones most. Asks the
   // reader for those that are missing, but leaves slots for a take() of as many others. Never waits.
-  // A wrong guess costs some work of the SSD, and the slot of the expert with the lowest score.
+  // A wrong guess costs some work of the SSD, and the slot of the expert with the lowest score. What
+  // is there or comes now stays until the take(), unless other layers find no other slots.
   void prepare(int layer, std::span<const int> experts);
 
   // The next step of a layer needs these experts, each named once. Tells where they are or will be,
   // and asks the reader for those that are missing. Never waits for the SSD. They stay there until
-  // the next take() for the same layer, which only comes after wait().
-  // A missing expert takes an empty slot, or else that of the expert with the lowest score among
-  // those not named. The score is the number of steps of this layer that named it, where a step
+  // the next prepare() or take() for the same layer, which only comes after wait().
+  // A missing expert takes an empty slot of the layer, or else that of the expert with the lowest
+  // score among all layers with equally large ones, but not of one that must stay, and not the last
+  // slot of another layer. The score is the number of steps of its layer that named it, where a step
   // counts half as much for every half_life steps since. If two are equal, the one that was named
-  // longest ago goes; if that is equal too, the one with the smaller number.
+  // longest ago goes; if that is equal too, the one with the smaller number, and then that of the
+  // first layer.
   void take(int layer, std::span<const int> experts, std::span<Place> places);
 
   // Whether wait() would return at once.
@@ -69,7 +74,8 @@ class Store {
 
   // A sweep: many steps at once, which go through each layer together. All experts of a layer that
   // one of them needs come by, in the order of their numbers, those that are missing in the spare
-  // slots. In the end, the layer keeps those with the highest scores. The layers may overlap: while
+  // slots. In the end, the layer keeps those with the highest scores in the slots that it has. The
+  // layers may overlap, but no prepare() or take() can come before the sweep is over: while
   // the last experts of one are in use, those of the next can be on their way.
 
   // The next layer to begin() will be this one, and it will need most of its experts. Reads them
