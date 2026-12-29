@@ -32,6 +32,8 @@ class Weights {
   std::unique_ptr<Store> store;  // null if all experts are there; else at() does not know them
   size_t store_start = 0;        // in the memory
   size_t zeros = 0;              // in the memory: a matrix for experts that are not there
+  double cpu = -1;  // share of the experts that the CPU calculates when a model reads many tokens
+                    // at once; below 0, the number of tokens decides
 
  private:
   std::map<std::string, size_t> places_;

@@ -35,6 +35,8 @@ class Row(NamedTuple):
 def rows() -> list[Row]:
     found = []
     for share, answers in json.loads(DATA.read_text())["shares"].items():
+        if float(share) not in TITLES:
+            continue
         speeds = {}
         for name in ("llama.cpp", "rowhide"):
             times = [a["ms"] for a in answers if a["program"] == name]

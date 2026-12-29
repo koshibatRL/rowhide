@@ -1,14 +1,16 @@
 # make, make check, make gate
 OUT = build
 FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
-LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics
-PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store shelf watch gpu kernels model batch talk server compare trials)
+LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics -framework Accelerate
+PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store shelf watch gpu kernels model cores batch talk server compare trials)
 
 all: $(OUT)/rowhide
 
 $(OUT)/%.o: src/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(OUT)
 	clang++ $(FLAGS) -c $< -o $@
+
+$(OUT)/cores.o: FLAGS += -DACCELERATE_NEW_LAPACK -O3
 
 $(OUT)/%.o: src/%.mm $(wildcard src/*.h)
 	@mkdir -p $(OUT)
@@ -34,6 +36,7 @@ $(OUT)/test_reader: $(OUT)/reader.o
 $(OUT)/test_store: $(OUT)/store.o $(OUT)/reader.o
 $(OUT)/test_shelf: $(OUT)/shelf.o
 $(OUT)/test_watch: $(OUT)/watch.o
+$(OUT)/test_cores: $(OUT)/cores.o $(OUT)/gguf.o
 $(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_sampling: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_%: tests/test_%.cpp

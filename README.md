@@ -1,6 +1,6 @@
 # Rowhide
 
-Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. With MiniCPM5 on my M2 Pro, it writes answers 1.4 to 1.9 times as fast as llama.cpp. So far it runs two models, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
+Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. With MiniCPM5 on my M2 Pro, it writes answers 1.4 to 2 times as fast as llama.cpp. So far it runs two models, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
 
 It's made for mixture-of-experts models. Such a model consists mostly of *experts*, small networks of which each token uses only a few. In MiniCPM5, it's 16 of the 160 experts in a layer. The others can wait on the SSD.
 
@@ -9,23 +9,21 @@ It's made for mixture-of-experts models. Such a model consists mostly of *expert
     <source media="(prefers-color-scheme: dark) and (min-width: 1160px)" srcset="docs/speed-dark.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark-narrow.svg">
     <source media="(max-width: 1159px)" srcset="docs/speed-light-narrow.svg">
-    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer with MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro. With all experts in memory, Rowhide uses 9.2 GB: llama.cpp 67.8, Rowhide 105.1, 1.6 times as fast. With half of them in memory and half on the SSD, 5.1 GB: llama.cpp 11.2, Rowhide 22.5, 2.0 times as fast. With a quarter in memory and the rest on the SSD, 3.0 GB: llama.cpp 7.5, Rowhide 10.7, 1.4 times as fast.">
+    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer with MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro. With all experts in memory, Rowhide uses 9.2 GB: llama.cpp 67.7, Rowhide 105.1, 1.6 times as fast. With half of them in memory and half on the SSD, 5.3 GB: llama.cpp 11.3, Rowhide 23.0, 2.0 times as fast. With a quarter in memory and the rest on the SSD, 3.2 GB: llama.cpp 7.5, Rowhide 10.6, 1.4 times as fast.">
   </picture>
 </p>
 
-The figure is from an earlier version. The current one writes about 6% slower with half of the experts in memory, because it uses a little more memory and then has to wait longer for the GPU to start each layer. So in that row, it should be 1.9 times as fast as llama.cpp, not 2.0. I calculated that from the 6% and didn't run llama.cpp again. In the other two rows, I found no difference.
-
-In the lower two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. If a model fits into memory, that's always fastest. The SSD helps when it doesn't fit, or when other programs need the memory. MiniCPM5 would fit into my 16&nbsp;GB. I limited the memory on purpose, and I haven't run a model yet that is too large for it.
+In the lower two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. With three quarters of the experts in memory, which isn't in the figure, llama.cpp wrote 24 tokens per second and Rowhide 46. If a model fits into memory, that's always fastest. The SSD helps when it doesn't fit, or when other programs need the memory. MiniCPM5 would fit into my 16&nbsp;GB. I limited the memory on purpose, and I haven't run a model yet that is too large for it.
 
 The figure is only about writing the answer. Before that, the model has to read the question, and with a long text that takes a while, too. These are the seconds for 2,048 tokens:
 
 | Experts in memory | llama.cpp | Rowhide |
 |---|---|---|
-| all | 3.1 | 2.9 |
-| half | 4.3 | 3.0 |
-| a quarter | 4.8 | 3.0 |
+| all | 3.0 | 2.5 |
+| half | 4.3 | 2.7 |
+| a quarter | 4.8 | 2.9 |
 
-With 512 tokens, Rowhide's lead is smaller. And right after the program has started, it can be slower: with half of the experts in memory, the first text of 512 tokens took Rowhide 2.7 seconds and llama.cpp 1.9. I haven't compared the time for reading more than 2,048 tokens.
+Rowhide takes longer for the first text after the program has started, and the table includes that. With 512 tokens, this first text took longer than with llama.cpp: with half of the experts in memory, Rowhide needed 2.8 seconds for it and 1.4 for each of the others, and llama.cpp about 2 for each. I haven't compared the time for reading more than 2,048 tokens.
 
 ## Why it's faster
 
@@ -34,6 +32,7 @@ With half of the experts on the SSD, most of the time goes into waiting for it. 
 - **The GPU stays awake.** While it waits for the SSD, the GPU has nothing to do, and it slows down. So Rowhide gives it some useless work. In a trial with half of the experts in memory, writing took about 1.4 times as long without this. [MiniMesh](https://arxiv.org/abs/2612.03838) had reported something similar on an M4.
 - **Experts go straight to their place.** llama.cpp reads them into a buffer first and copies them from there. I haven't measured what this brings.
 - **Fewer steps on the GPU.** The GPU loses time between steps, so Rowhide merges small ones into large ones. This helps most when everything is in memory. The code of the steps is faster, too. I worked out both in an earlier project, [dram-per-token](https://github.com/koshibatRL/dram-per-token).
+- **The CPU helps with long texts.** While the GPU calculates most of the experts of a layer, the CPU calculates the others, up to 30% of them. In a trial with all experts in memory, this took reading 2,048 tokens from 2.9 to 2.5 seconds. For writing it wouldn't bring much. There, most of the time goes into reading the weights from memory, and in a test the two together did that only 6% faster than the GPU alone. [KTransformers](https://github.com/kvcache-ai/ktransformers) and others did this before on computers with a separate graphics card.
 - **The SSD reads ahead in long texts.** Both programs can take a long text through the model one layer at a time, so that each expert is read only once. In Rowhide, the SSD already reads the experts of the next layer while the GPU still works on this one.
 - **A CPU core stays awake as well,** while it waits for the GPU. In my earlier project, the same trick made llama.cpp 6% faster and cost about 3 watts.
 
@@ -41,7 +40,7 @@ With half of the experts on the SSD, most of the time goes into waiting for it. 
 
 You need an Apple silicon Mac and the Xcode command line tools (`xcode-select --install`). It should work from macOS 15 on, but I've only tested 27.
 
-This downloads [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF), the smaller model, not the one in the figure. The file is 5.2&nbsp;GB, and the model has a license of its own. Rowhide gains less with this model: it writes 1.25 to 1.45 times as fast as llama.cpp.
+This downloads [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF), the smaller model, not the one in the figure. The file is 5.2&nbsp;GB, and the model has a license of its own. Rowhide gains less with this model: it writes 1.2 to 1.45 times as fast as llama.cpp.
 
 ```bash
 git clone https://github.com/koshibatRL/rowhide
@@ -93,11 +92,13 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 
 llama.cpp reads 512 tokens at a time unless you change it. I let it read the whole text at once, because that was faster.
 
-`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). The figure shows version `a238e88`. The times for reading and for LFM2.5 are from `6464d07`. With the current version, I measured only two speeds, both with MiniCPM5: the speed after 8,000 tokens, and, with three questions, how fast it writes compared with the version published before it, `4ad2644`.
+`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. Its results are in [bench](bench): the times for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and those for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json).
+
+The times after 8,000 tokens come from a separate trial with a slightly older version, only one or two runs each. They are in the [log](docs/log.md), which is in Japanese.
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 126 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 142 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which can take half an hour.
 

@@ -160,6 +160,7 @@ double number(const char *text) {
 // What comes before the command. Takes it out of argc and argv.
 struct Options {
   double share = 0;  // 0: as much as fits
+  double cpu = -1;   // see Weights
   int context = 8192;
   int port = 8080;
   bool single = false, seeded = false;
@@ -179,6 +180,9 @@ struct Options {
         if (!(share > 0 && share <= 1)) {
           throw std::runtime_error("--share needs a number above 0 and up to 1, for example 0.5");
         }
+      } else if (name == "--cpu") {
+        cpu = number(value);
+        if (!(cpu >= 0 && cpu <= 1)) throw std::runtime_error("--cpu needs a number from 0 to 1");
       } else if (name == "--temperature") {
         sampling.temperature = number(value);
       } else if (name == "--min-p") {
@@ -231,6 +235,8 @@ int run(int argc, char **argv) {
                          "serve answers programs that know the API of OpenAI, only on this Mac.\n\n"
                          "  --share S        share of the experts that stays in memory, up to 1\n"
                          "                   (as many as fit)\n"
+                         "  --cpu S          share of the experts that the CPU calculates while the\n"
+                         "                   model reads a text (up to 0.3, more for a long text)\n"
                          "  --temperature T  0 always takes the most likely token, 1 draws one by\n"
                          "                   its probability (0)\n"
                          "  --min-p P        leaves out tokens that are less than P times as likely\n"
@@ -281,7 +287,8 @@ int run(int argc, char **argv) {
     }
     warn_of_memory(needs, share);
     const std::string mark = rowhide::mark_of_file(file.path());
-    const rowhide::Weights weights(gpu, file, share);
+    rowhide::Weights weights(gpu, file, share);
+    weights.cpu = options.cpu;
     Model model(weights, size);
     model.choose_by(options.sampling);
     std::optional<Shelf> room;
@@ -312,7 +319,8 @@ int run(int argc, char **argv) {
   const double start = now_ms();
   wait_for_turn();
   warn_of_memory(Needs(file, rowhide::context_for(what, texts, others)), share);
-  const rowhide::Weights weights(gpu, file, share);
+  rowhide::Weights weights(gpu, file, share);
+  weights.cpu = options.cpu;
   const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
                (now_ms() - start) / 1e3, all >> 20, experts >> 20);

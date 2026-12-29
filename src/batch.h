@@ -9,6 +9,7 @@
 #include <span>
 #include <vector>
 
+#include "cores.h"
 #include "inside.h"
 
 namespace rowhide {
@@ -31,11 +32,7 @@ struct Batch {
     int hidden;
     const uint32_t *places;  // three for each expert, in units
   };
-  // An expert has a result for a token.
-  struct Use {
-    int token;
-    float weight;
-  };
+  using Use = Cores::Use;  // an expert has a result for a token
 
   static int16_t together(int shared_by, int head_width);
   Step make(const std::string &name, std::vector<Constant> constants,
@@ -54,6 +51,10 @@ struct Batch {
   void all_layers();
   uint64_t submit();
   void wait(uint64_t number);
+  size_t share_of_cpu() const;
+  bool on_cpu(size_t e) const;
+  void give(size_t e, const uint32_t *places);  // to the CPU
+  void add_those_of_cpu();
   void let_go();  // of the experts that the GPU has finished with
   void note(int layer);
   void note_inputs();
@@ -74,12 +75,16 @@ struct Batch {
     std::vector<int> experts;
   };
   std::deque<Flight> flights;
+  std::unique_ptr<Cores> cores;
+  size_t for_cpu = 0;  // experts of a layer that they calculate
+  int now_on_cpu = 0;  // the layer
   std::vector<uint32_t> locations;  // of the experts of a layer, three for each
 
   // For every token: the sum so far, the input of the next products, and results of products
   Place r, x, q, k, v, gates, out, delta;
   Place scores, chosen, ids;             // of the router
   Place half, results;                   // of the experts
+  Place aside;                           // the sum of the experts that the CPU calculates
   Place all;                             // tiles for a matrix that all tokens need
   Place tiles, who, begins, items;       // for the experts, written by the CPU
   size_t next_tile = 0, next_who = 0, next_begin = 0, next_item = 0;
