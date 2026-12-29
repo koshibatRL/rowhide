@@ -233,6 +233,13 @@ MUTANTS = [
         "build/test_store",
     ),
     Mutant(
+        "empty slots of another layer stay empty",
+        "if (open != other.slots.end()) {",
+        "if (&other == &layer && open != other.slots.end()) {",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
         "a layer without slots",
         "if (&other != &layer && other.slots.size() == 1) continue;",
         "",

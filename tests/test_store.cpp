@@ -1022,7 +1022,14 @@ void test_shared_slots() {
           if (rule.in.contains(each)) continue;
           missing++;
           if (rule.in.size() == rule.slots) {
-            const auto [other, gone] = lowest(layer);
+            int other = 0;  // the first with an empty slot, unless that is its last one
+            const auto has_room = [&] {
+              const Rule &each = rules[static_cast<size_t>(other)];
+              return (other == 1) == (layer == 1) && each.slots > 1 && each.in.size() < each.slots;
+            };
+            while (other < 4 && !has_room()) other++;
+            int gone = -1;
+            if (other == 4) std::tie(other, gone) = lowest(layer);
             Rule &loser = rules[static_cast<size_t>(other)];
             loser.in.erase(gone), loser.slots--, rule.slots++;
             moved += other != layer;
@@ -1108,6 +1115,36 @@ void test_guesses_wait() {
   assert(holds(0, {0}) && holds(2, {4, 5, 6, 7}) && count(1) == 7);
 }
 
+// Slots of another layer that got empty are as good as its own.
+void test_empty_slots() {
+  std::vector<Experts> three(3);
+  for (size_t l = 0; l < 3; l++) three[l] = {{32 * l, 9000 + 32 * l - 8, 20000}, kBytes[0]};
+  three[2].offset[2] = truth.size() - 8 * kBytes[0][2];  // the file ends before its expert 8
+  Reader reader(path, {4, 1 << 20});
+  const Store::Setup setup{kExperts, 4};
+  const size_t blocks = Store::bytes_needed(three, setup) / kBlock + 1;
+  const std::unique_ptr<char, decltype(&std::free)> room(
+      static_cast<char *>(std::aligned_alloc(kBlock, blocks * kBlock)), std::free);
+  Store store(reader, three, setup, room.get());
+  std::vector<Store::Place> places(4);
+  const auto take = [&](int layer, const Names &named) {
+    store.take(layer, named, std::span(places).first(named.size()));
+    return store.wait(layer, 0);
+  };
+  assert(take(0, {0, 1, 2, 3}) && take(0, {0}) && take(1, {0, 1, 2, 3}) && take(1, {0, 1, 2}));
+  for (int i = 0; i < 9; i++) assert(take(2, {0, 1, 2, 3}));
+  // The last layer gets four more slots, which are empty in the end.
+  assert(take(2, {4, 5, 6, 7}) && !take(2, {8, 9, 10, 11}) && take(2, {0, 1, 2, 3}));
+  // The first one has only one left, and the second needs all of its three.
+  const uint64_t before = store.counts().missing;
+  assert(!refuses([&] { assert(take(0, {4, 5, 6, 7})); }));
+  assert(store.counts().missing == before + 4);
+  Store::Place place;
+  for (const int each : {4, 5, 6, 7}) assert(store.has(0, each, place));
+  for (const int each : {0, 1, 2}) assert(store.has(1, each, place));
+  for (const int each : {0, 1, 2, 3}) assert(store.has(2, each, place));
+}
+
 void test_setups() {
   Reader reader(path, {1, 1 << 20});
   const Arena arena({kExperts, kExperts});
@@ -1150,6 +1187,7 @@ int main() {
   test_slots_that_come_late();
   test_shared_slots();
   test_guesses_wait();
+  test_empty_slots();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();

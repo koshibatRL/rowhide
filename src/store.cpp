@@ -89,8 +89,8 @@ struct Store::Work {
   };
 
   Layer &layer(int number);
-  // Or that of the expert that has to go. Null if the reader writes into all that could be. If the
-  // slot was that of another layer, it is not any more.
+  // Or that of the expert that has to go. Null if the reader writes into all that could be, or if
+  // guesses keep them. If the slot was that of another layer, it is not any more.
   Slot *free_slot(Layer &layer, bool keep_guesses);
   static void use(Expert &expert, uint64_t step, double half_life);  // the score, one step more
   static auto rank(const Layer &layer, int number) {
@@ -142,6 +142,11 @@ Store::Work::Slot *Store::Work::free_slot(Layer &layer, bool keep_guesses) {
     // Another layer keeps its last slot, those of its last step, and what has been guessed for the
     // next one.
     if (&other != &layer && other.slots.size() == 1) continue;
+    const auto open = std::find_if(other.slots.begin(), other.slots.end(), [](const Slot *slot) { return slot->open(); });
+    if (open != other.slots.end()) {  // after a wrong guess, or an expert that the SSD could not read
+      owner = &other, at = static_cast<size_t>(open - other.slots.begin());
+      break;
+    }
     for (size_t i = 0; i < other.slots.size(); i++) {
       const int each = other.slots[i]->expert;
       if (each < 0 || !other.slots[i]->quiet()) continue;  // still written to, after a wrong guess
@@ -154,8 +159,10 @@ Store::Work::Slot *Store::Work::free_slot(Layer &layer, bool keep_guesses) {
   if (owner == nullptr) return nullptr;
   Slot *const slot = owner->slots[at];
   if (owner != &layer) {
-    Expert &old = owner->experts[static_cast<size_t>(slot->expert)];
-    old.slot = nullptr, old.guessed = false, slot->expert = -1;
+    if (slot->expert >= 0) {
+      Expert &old = owner->experts[static_cast<size_t>(slot->expert)];
+      old.slot = nullptr, old.guessed = false, slot->expert = -1;
+    }
     owner->slots[at] = owner->slots.back();
     owner->slots.pop_back();
     layer.slots.push_back(slot);
@@ -359,7 +366,9 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
         work.wait_for_slots(layer.group);
         slot = work.free_slot(layer, false);
       }
-      if (slot == nullptr) throw std::runtime_error("no slot is free");  // cannot happen
+      // Each of the others keeps at most as many slots as a step may name, and all of them together
+      // have that many for each layer. So there is always one.
+      if (slot == nullptr) throw std::runtime_error("no slot is free");
       work.put(layer, experts[i], *slot, true);
     } else if (!expert.slot->quiet()) {
       there = false;  // a guess is still on its way,
