@@ -23,7 +23,7 @@ The figure is only about writing the answer. Before that, the model has to read 
 | half | 4.3 | 2.7 |
 | a quarter | 4.8 | 2.9 |
 
-These are averages of four texts. The first text after a start takes Rowhide longer, and with `ask`, every text is such a first one. With 512 tokens, llama.cpp was faster there: with half of the experts in memory, Rowhide needed 2.9 seconds for the first text and 1.4 for each of the others, and llama.cpp about 1.9 for each. While it reads a long text, Rowhide needs up to 0.5 GB more memory than in the figure. I haven't compared the time for reading more than 2,048 tokens.
+These are averages of four texts. The first text after a start takes Rowhide longer, and with `ask`, every text is such a first one. With 512 tokens, llama.cpp was faster there: with half of the experts in memory, Rowhide needed 2.9 seconds for the first text and 1.4 for each of the others, and llama.cpp about 1.9 for each. For 2,048 tokens, Rowhide needs up to 0.5 GB more memory than in the figure, and for longer texts a little more. I haven't compared the time for reading more than 2,048 tokens.
 
 ## Why it's faster
 
