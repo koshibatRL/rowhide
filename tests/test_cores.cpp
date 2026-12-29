@@ -184,6 +184,7 @@ double error_of(const Model &m, const std::vector<float> &sum) {
 
 int main() {
   assert(rowhide::best_share({6, 3, 16}, 2048) == 0.3 && rowhide::best_share({6, 3, 16}, 100) == 0.2);
+  assert(rowhide::best_share({6, 3, 16}, 512) == 0.25);
   assert(rowhide::best_share({8, 4, 32}, 2048) == 0.15 && rowhide::best_share({4, 4, 7}, 8) == 0.1);
   const rowhide::Chip here = rowhide::chip();
   assert(here.fast_cores > 0 && here.for_each_unit > 0 && here.gpu_cores > 0);

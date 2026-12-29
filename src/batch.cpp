@@ -136,8 +136,7 @@ int16_t Batch::together(int shared_by, int head_width) {
 }
 
 bool Batch::can(const Shape &s) {
-  if (s.experts % 32 != 0 || s.expert_hidden % 32 != 0) return false;
-  return std::all_of(s.heads_kv.begin(), s.heads_kv.end(), [&](int kv) {
+  return s.experts % 32 == 0 && std::all_of(s.heads_kv.begin(), s.heads_kv.end(), [&](int kv) {
     return kv == 0 || together(s.heads / kv, s.head_width) > 0;
   });
 }
