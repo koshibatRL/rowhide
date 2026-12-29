@@ -55,6 +55,7 @@ TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
+ROOM = 0.55  # of the memory of this computer, for a model
 CPU = 0.4  # of the experts that the CPU calculates, for texts of any length
 BLOCK = 256  # tokens, see src/shared.h
 
@@ -1076,17 +1077,24 @@ def tiny_cases(folder: Path) -> list[Case]:
     return cases
 
 
+def most(model: Path) -> float:
+    """The share of the experts that this computer has room for, about"""
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return min(1, math.floor(100 * ROOM * memory / model.stat().st_size) / 100)
+
+
 def run(
     version: Version,
     model: Path,
     texts: list[list[int]],
     folder: Path,
     wanted: list[list[int]] | None = None,
-    share: float = 1,
+    share: float | None = None,
     single: bool = True,
     cpu: float = CPU,
 ) -> list[tuple[bytes, bytes]]:
     """For each text, the scores of the engine at the positions wanted (or all), and the trace.
+    With as many experts in memory as possible, unless there is a share.
 
     If it may read many tokens at once, each of the positions wanted ends such a part.
     """
@@ -1094,7 +1102,7 @@ def run(
     write_lines(tokens, texts)
     write_lines(places, wanted or [list(range(len(text))) for text in texts])
     how = ["--single"] if single else []
-    how += ["--share", str(share), "--cpu", str(cpu)]
+    how += ["--share", str(share or most(model)), "--cpu", str(cpu)]
     engine(version, *how, "scores", model, tokens, scores, trace, places)
     with scores.open("rb") as a, trace.open("rb") as b:
         return list(together(pieces(a, wanted or texts), pieces(b, texts)))
@@ -1162,7 +1170,8 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     model, texts = case.model, [text[:60] for text in case.texts.values()]
     files = [folder / name for name in ("tokens", "scores", "trace")]
     write_lines(files[0], texts)
-    out = engine(version, "--single", "write", model, files[0], str(WRITTEN), *files[1:])
+    how = ["--single", "--share", str(most(model))]
+    out = engine(version, *how, "write", model, files[0], str(WRITTEN), *files[1:])
     written = [json.loads(line)["tokens"] for line in out.splitlines()]
     longer = [text + more for text, more in together(texts, written)]
     ends = [path.read_bytes() for path in files[1:]]
@@ -1217,7 +1226,7 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
     ]
     ends = [
         [(raw[-(len(raw) // len(at)) :], trace) for at, (raw, trace) in together(wanted, all_of)]
-        for share in (1, SHARE)
+        for share in (most(model), SHARE)
         for wanted in parts
         for all_of in [run(version, model, texts, folder, wanted, single=False, share=share)]
     ]
@@ -1225,7 +1234,9 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
     ends.append([its for [its] in alone])
     good = all(each == ends[0] for each in ends)
     print(
-        f"    in parts of {', '.join(map(str, PARTS))} tokens, all or {SHARE:.0%} of the", end=" "
+        f"    in parts of {', '.join(map(str, PARTS))} tokens,",
+        f"{most(model):.0%} or {SHARE:.0%} of the",
+        end=" ",
     )
     print("experts in memory, or alone:", end=" ")
     print("the same bits ok" if good else "OTHER NUMBERS WRONG", flush=True)
@@ -1239,7 +1250,7 @@ def check_back(version: Version, case: Case, folder: Path) -> bool:
     # one by one takes long, and everything there is comes in the first blocks
     for how, longest in (([], None), (["--single"], 600)):
         write_lines(tokens, [text[:longest] for text in case.texts.values()])
-        for share in (1, SHARE):
+        for share in (most(case.model), SHARE):
             said = engine(version, *how, "--share", str(share), "again", case.model, tokens)
             good = good and said.split() == ["same"] * len(case.texts)
     print("    goes back and reads the end again:", end=" ")
@@ -1257,7 +1268,7 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
         with tempfile.TemporaryDirectory(dir=folder) as place:
             first, second = (
                 engine(version, *how, "--share", str(share), "shelf", case.model, tokens, place)
-                for share in (1, SHARE)
+                for share in (most(case.model), SHARE)
             )
             size = sum(file.stat().st_size for file in Path(place).iterdir())
         found = [[int(word) for word in line.split()] for line in second.splitlines()]
@@ -1276,7 +1287,8 @@ def check_talks(version: Version, case: Case, folder: Path) -> bool:
     tokens = folder / "tokens"
     write_lines(tokens, [[1]])
     with tempfile.TemporaryDirectory(dir=folder) as place:
-        out = engine(version, "talks", case.model, tokens, place, str(TALKS))
+        how = ["--share", str(most(case.model))]
+        out = engine(version, *how, "talks", case.model, tokens, place, str(TALKS))
     found = json.loads(out)
     good = bool(found["same"] == TALKS and found["kept"] > 0.2)
     print(
@@ -1307,7 +1319,7 @@ def check_drawing(version: Version, case: Case, folder: Path) -> bool:
     write_lines(tokens, texts)
     outs = [
         engine(version, *how, "--single", "--share", str(share), "write", case.model, tokens, "50")
-        for share in (1, SHARE)
+        for share in (most(case.model), SHARE)
     ]
     written, other = ([json.loads(line)["tokens"] for line in out.splitlines()] for out in outs)
     longer = [text + more for text, more in together(texts, written)]
