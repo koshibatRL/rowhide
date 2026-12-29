@@ -17,9 +17,10 @@
 //   choice  by how much an expert that was left out was better than one that was chosen, at most
 //   state   the largest error of what a layer has kept, like that of the scores; for halves, only
 //           what is more than rounding
-// A few tokens make every tiny error grow from layer to layer, in any calculation. So if one of the
-// errors is not tiny, it calculates the token again, rounds each number to 32 bits, and prints
-//   error_32, state_32   how wrong that is, or 0 if there was no need
+// A few tokens make every tiny error grow from layer to layer, in any calculation. To see how much,
+// it calculates a token again if one of its errors is above USUAL, kShakes times, and changes each
+// result at random by about as much as rounding every product and sum to 32 bits would. It prints
+//   shaken_error, shaken_state   the errors of these, on average; 0 if there was no need
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <iterator>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -39,6 +41,10 @@
 #include <vector>
 
 #include "gguf.h"
+
+#ifndef USUAL
+#define USUAL 5e-11
+#endif
 
 namespace {
 
@@ -134,8 +140,8 @@ class Reference {
     std::vector<Vector> kept;  // what each layer should have kept
   };
 
-  // The scores after the token at a position. If there is an exact verdict already, it calculates with
-  // 32 bits, and the state is how far it is from that one.
+  // The scores after the token at a position. If there is an exact verdict already, it shakes all
+  // results, and the state is how wrong that would be for an engine, compared with the exact one.
   Vector scores(size_t token, size_t at, Verdict &verdict, const Verdict *exact = nullptr) const {
     exact_ = exact;
     Vector x = row(file_.tensor("token_embd.weight"), token);
@@ -181,18 +187,23 @@ class Reference {
     Vector out(rows);
     for (size_t r = 0; r < rows; r++) {
       const Vector weights = row(w, which * rows + r);
-      if (!exact_) {
-        out[r] = std::inner_product(x.begin(), x.end(), weights.begin(), 0.0);
-        continue;
-      }
-      float sum = 0;
-      for (size_t i = 0; i < x.size(); i++) sum += static_cast<float>(x[i]) * static_cast<float>(weights[i]);
-      out[r] = static_cast<double>(sum);
+      out[r] = std::inner_product(x.begin(), x.end(), weights.begin(), 0.0);
+      if (!exact_) continue;
+      double squares = 0;
+      for (size_t i = 0; i < x.size(); i++) squares += x[i] * x[i] * weights[i] * weights[i];
+      out[r] += rounding() * std::sqrt(squares);  // of all products, each on its own
     }
     return out;
   }
 
-  static double rounded(double x) { return exact_ ? static_cast<double>(static_cast<float>(x)) : x; }
+  // The relative error of a number that is rounded to 32 bits, as if it were random. It is at most
+  // 2^-24 and evenly spread, and the sum of many of them follows the normal distribution.
+  static double rounding() {
+    thread_local std::mt19937_64 random(1);
+    thread_local std::normal_distribution<double> normal(0, std::ldexp(1, -24) / std::sqrt(3));
+    return normal(random);
+  }
+  static double rounded(double x) { return exact_ ? x * (1 + rounding()) : x; }
 
   static void add(Vector &x, const Vector &y) {
     for (size_t i = 0; i < x.size(); i++) x[i] = rounded(x[i] + y[i]);
@@ -221,8 +232,8 @@ class Reference {
       const double angle = static_cast<double>(at) / by[i] *
                            std::pow(base_, -static_cast<double>(i) / static_cast<double>(half));
       const size_t a = kind_ == "llama" ? 2 * i : i, b = kind_ == "llama" ? 2 * i + 1 : i + half;
-      out[a] = x[a] * std::cos(angle) - x[b] * std::sin(angle);
-      out[b] = x[a] * std::sin(angle) + x[b] * std::cos(angle);
+      out[a] = rounded(x[a] * std::cos(angle)) - rounded(x[b] * std::sin(angle));
+      out[b] = rounded(x[a] * std::sin(angle)) + rounded(x[b] * std::cos(angle));
     }
     return out;
   }
@@ -249,11 +260,15 @@ class Reference {
     for (size_t t = 0; t <= at; t++) {
       kept.push_back(traced<__fp16>(t, l, experts_bytes(l) / sizeof(__fp16), own.size()));
     }
+    // Only the numbers of the engine go on from here, also if we shake: otherwise some of ours would
+    // round to the other side, and the exact calculation did not have that error either.
+    const std::vector<__fp16> its = exact_ ? std::vector<__fp16>(own.begin(), own.end()) : kept[at];
+    const Vector &right = exact_ ? exact_->kept[l] : own;
     for (const size_t first : {size_t{0}, k.size()}) {
       double apart = 0, squares = 0;
       for (size_t i = first; i < first + k.size(); i++) {
-        apart += std::pow(exact_ ? own[i] - exact_->kept[l][i] : beyond_rounding(own[i], kept[at][i]), 2);
-        squares += own[i] * own[i];
+        apart += std::pow(beyond_rounding(right[i], its[i]), 2);
+        squares += right[i] * right[i];
       }
       note(verdict.state, apart / squares);
     }
@@ -265,23 +280,26 @@ class Reference {
           turned(norms ? norm(part(q, h), layer + "attn_q_norm.weight") : part(q, h), at);
       Vector score(at + 1);
       for (size_t t = 0; t <= at; t++) {
+        double squares = 0;
         for (size_t i = 0; i < width; i++) {
-          score[t] += query[i] * static_cast<double>(kept[t][from + i]);
+          const double product = query[i] * static_cast<double>(kept[t][from + i]);
+          score[t] += product, squares += product * product;
         }
-        score[t] /= std::sqrt(static_cast<double>(width));
+        score[t] = rounded(score[t] + (exact_ ? rounding() * std::sqrt(squares) : 0));
+        score[t] = rounded(score[t] / std::sqrt(static_cast<double>(width)));
       }
       const double top = *std::max_element(score.begin(), score.end());
       double sum = 0;
-      for (double &each : score) sum += each = std::exp(each - top);
+      for (double &each : score) sum += each = rounded(std::exp(each - top));
       for (size_t t = 0; t <= at; t++) {
         for (size_t i = 0; i < width; i++) {
-          out[h * width + i] += score[t] / sum * static_cast<double>(kept[t][k.size() + from + i]);
+          out[h * width + i] += rounded(score[t] / sum * static_cast<double>(kept[t][k.size() + from + i]));
         }
       }
     }
     if (const Tensor *gate = file_.find(layer + "attn_gate.weight")) {
       const Vector g = times(*gate, x);
-      for (size_t i = 0; i < out.size(); i++) out[i] *= sigmoid(g[i]);
+      for (size_t i = 0; i < out.size(); i++) out[i] *= rounded(sigmoid(g[i]));
     }
     return times(file_.tensor(layer + "attn_output.weight"), out);
   }
@@ -314,7 +332,7 @@ class Reference {
                 const Vector &x) const {
     Vector gate = times(file_.tensor(layer + "ffn_gate" + end), x, which);
     const Vector up = times(file_.tensor(layer + "ffn_up" + end), x, which);
-    for (size_t i = 0; i < gate.size(); i++) gate[i] *= sigmoid(gate[i]) * up[i];
+    for (size_t i = 0; i < gate.size(); i++) gate[i] = rounded(gate[i] * sigmoid(gate[i]) * up[i]);
     return times(file_.tensor(layer + "ffn_down" + end), gate, which);
   }
 
@@ -372,7 +390,7 @@ class Reference {
   std::vector<char> trace_;
   size_t per_token_ = 0;         // bytes of the trace
   std::vector<size_t> starts_;  // of the layers in them
-  static inline thread_local const Verdict *exact_ = nullptr;  // see scores()
+  static inline thread_local const Verdict *exact_ = nullptr;  // see scores(), which always sets it
 };
 
 // The sum of the squared differences over the sum of the squares
@@ -419,15 +437,19 @@ int main(int argc, char **argv) try {
       const Vector ours = reference.scores(tokens.at(at), at, verdict);
       if (ours.size() != words) throw std::runtime_error("the scores have another length");
       const double error = error_of(theirs.data() + static_cast<size_t>(i - 5) * words, ours);
-      Reference::Verdict rough;
-      double error_32 = 0;
-      constexpr double kTiny = 1e-11;
-      if (error > kTiny || verdict.state > kTiny) {
-        error_32 = error_of(reference.scores(tokens[at], at, rough, &verdict).data(), ours);
+      double shaken_error = 0, shaken_state = 0;
+      if (!(error <= USUAL && verdict.state <= USUAL)) {
+        constexpr int kShakes = 8;
+        for (int s = 0; s < kShakes; s++) {
+          Reference::Verdict shaken;
+          shaken_error += error_of(reference.scores(tokens[at], at, shaken, &verdict).data(), ours) / kShakes;
+          shaken_state += shaken.state / kShakes;
+        }
       }
       const std::lock_guard lock(printing);
-      std::printf("{\"at\": %zu, \"error\": %.3g, \"choice\": %.3g, \"state\": %.3g, \"error_32\": %.3g, "
-                  "\"state_32\": %.3g}\n", at, error, verdict.choice, verdict.state, error_32, rough.state);
+      std::printf("{\"at\": %zu, \"error\": %.3g, \"choice\": %.3g, \"state\": %.3g, "
+                  "\"shaken_error\": %.3g, \"shaken_state\": %.3g}\n",
+                  at, error, verdict.choice, verdict.state, shaken_error, shaken_state);
       std::fflush(stdout);
     } catch (const std::exception &error) {
       std::fprintf(stderr, "%s\n", error.what());

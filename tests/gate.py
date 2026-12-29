@@ -7,7 +7,8 @@ minutes, and shows errors that only large sums have. The engine reads texts one 
 and then again with many at once. For some of the tokens (with --all, for each), a slow program in
 double precision checks the result, see tests/reference.cpp. Then the engine goes on writing. It
 passes if
-  - the errors of the scores and of what it keeps for later tokens are below LIMITS,
+  - the errors of the scores and of what it keeps for later tokens are below LIMITS, except for a
+    few tokens of real models, see SPREAD,
   - it never leaves an expert out that is better than a chosen one by more than the limit,
   - it writes, several tokens ahead of the CPU, the same tokens that it finds best one by one, and
     ends with the same numbers, bit for bit,
@@ -45,11 +46,13 @@ SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11, except for a token that
-# makes errors grow. For such ones, the limit is how wrong the reference is with 32 bits. That is
-# only one sample. With the same numbers in another order, it can be ten times larger or smaller.
-SPREAD = 10
+# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
+# But in real models, a few tokens make every tiny error grow. For these, the limit is SPREAD times
+# the error of the reference when something shakes all of its numbers a little, and at most MOST.
+# docs/log.md tells where the number comes from.
+SPREAD = 11 * 41
+MOST = 1e-5
 TALKS = 100  # conversations
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
@@ -1073,13 +1076,14 @@ def engine(version: Version, *arguments: str | Path) -> str:
 class Case:
     model: Path
     texts: dict[str, list[int]]  # tokens; short ones first, where a broken engine fails, too
+    real: bool = False  # not one of random numbers
 
 
 def real_case(model: Path) -> Case:
     found = {path.stem: engine(Version(), "tokens", model, path).split() for path in TEXTS}
     if not found:
         raise RuntimeError("no texts")
-    return Case(model, {name: list(map(int, text)) for name, text in found.items()})
+    return Case(model, {name: list(map(int, text)) for name, text in found.items()}, real=True)
 
 
 def tiny_cases(folder: Path) -> list[Case]:
@@ -1166,6 +1170,11 @@ def positions(length: int, everything: bool) -> list[int]:
     return sorted(at for at in near if 0 <= at < length)
 
 
+def grows(row: dict[str, float], what: str) -> bool:
+    """Whether an error above the limit is no more than what the token makes of tiny ones."""
+    return row[what] <= min(SPREAD * row.get(f"shaken_{what}", 0), MOST)
+
+
 def check(
     version: Version, case: Case, folder: Path, everything: bool, single: bool, cpu: float = CPU
 ) -> bool:
@@ -1190,7 +1199,7 @@ def check(
                 count += 1
                 worst = {what: max(value, row[what]) for what, value in worst.items()}
                 over = [what for what, limit in LIMITS.items() if not row[what] <= limit]
-                good = all(row[what] <= SPREAD * row.get(f"{what}_32", 0) for what in over)
+                good = not over or (case.real and all(grows(row, what) for what in over))
                 rough += bool(over)
                 if not good:
                     program.kill()
@@ -1200,7 +1209,7 @@ def check(
             f"    {name}, {'one by one' if single else f'many at once, {cpu:.0%} by the CPU'}:",
             f"{count} of {len(text)} checked,",
             ", ".join(f"{what} {value:.1e}" for what, value in worst.items()),
-            *([f"({rough} as wrong as with 32 bits)"] if rough and good else []),
+            *([f"({rough} of them where errors grow)"] if rough and good else []),
             "ok" if good else "WRONG",
             flush=True,
         )
@@ -1263,7 +1272,8 @@ def check_parts(version: Version, case: Case, folder: Path) -> bool:
     model, texts = case.model, list(case.texts.values())
     parts = [
         [
-            sorted({*range(size - 1, min(len(text), 40 * size), size), len(text) - 1})
+            # A token that is read alone gets another rounding, so none may be left in the end.
+            sorted({*range(size - 1, min(len(text) - 2, 40 * size), size), len(text) - 1})
             for text in texts
         ]
         for size in PARTS
