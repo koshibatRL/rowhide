@@ -731,12 +731,13 @@ def half_tidy(folder: Path) -> Iterator[tuple[str, str]]:
     path.write_bytes(gguf(tiny("lfm2moe")))
     copy.touch()
     write: list[str | Path] = [ENGINE, "write", path, folder / "tokens", "5"]
-    for command, code, wanted in (
+    steps: list[tuple[list[str | Path], int, str]] = [
         (write, 1, "rowhide tidy is not done with this file"),
         ([ENGINE, "tidy", folder / "none.gguf"], 1, "cannot open"),
         ([ENGINE, "tidy", path], 0, " pieces, before "),
         (write, 0, "tokens"),
-    ):
+    ]
+    for command, code, wanted in steps:
         answer = ask(command)
         if answer.code != code or wanted not in answer.out + answer.error:
             yield (
