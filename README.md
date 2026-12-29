@@ -19,11 +19,11 @@ The figure is only about writing the answer. Before that, the model has to read 
 
 | Experts in memory | llama.cpp | Rowhide |
 |---|---|---|
-| all | 3.0 | 3.0 |
-| half | 4.3 | 3.0 |
-| a quarter | 4.8 | 3.1 |
+| all | 3.0 | 2.5 |
+| half | 4.3 | 2.7 |
+| a quarter | 4.8 | 2.9 |
 
-Rowhide takes longer for the first text after the program has started, and the table includes that. With all experts in memory, llama.cpp was a little faster at this first text. With short texts, you notice it more: with 512 tokens and half of the experts in memory, Rowhide needed 2.8 seconds for the first one and 1.4 for each of the others, and llama.cpp about 1.9 for each. I haven't compared the time for reading more than 2,048 tokens.
+Rowhide takes longer for the first text after the program has started, and the table includes that. With 512 tokens, this first text took longer than with llama.cpp: with half of the experts in memory, Rowhide needed 2.8 seconds for it and 1.4 for each of the others, and llama.cpp about 2 for each. I haven't compared the time for reading more than 2,048 tokens.
 
 ## Why it's faster
 
@@ -32,7 +32,7 @@ With half of the experts on the SSD, most of the time goes into waiting for it. 
 - **The GPU stays awake.** While it waits for the SSD, the GPU has nothing to do, and it slows down. So Rowhide gives it some useless work. In a trial with half of the experts in memory, writing took about 1.4 times as long without this. [MiniMesh](https://arxiv.org/abs/2612.03838) had reported something similar on an M4.
 - **Experts go straight to their place.** llama.cpp reads them into a buffer first and copies them from there. I haven't measured what this brings.
 - **Fewer steps on the GPU.** The GPU loses time between steps, so Rowhide merges small ones into large ones. This helps most when everything is in memory. The code of the steps is faster, too. I worked out both in an earlier project, [dram-per-token](https://github.com/koshibatRL/dram-per-token).
-- **The CPU helps with long texts.** While the GPU calculates most of the experts of a layer, the CPU calculates the others, up to 30% of them. Neither slows the other down. In a trial, this took reading 2,048 tokens from 2.9 to 2.5 seconds. When the model writes, only one token goes through it at a time, and then the CPU can't help much. [KTransformers](https://github.com/kvcache-ai/ktransformers) and others did this before on computers with a separate graphics card.
+- **The CPU helps with long texts.** While the GPU calculates most of the experts of a layer, the CPU calculates the others, up to 30% of them. In a trial with all experts in memory, this took reading 2,048 tokens from 2.9 to 2.5 seconds. For writing it wouldn't bring much. There, most of the time goes into reading the weights from memory, and in a test the two together did that only 6% faster than the GPU alone. [KTransformers](https://github.com/kvcache-ai/ktransformers) and others did this before on computers with a separate graphics card.
 - **The SSD reads ahead in long texts.** Both programs can take a long text through the model one layer at a time, so that each expert is read only once. In Rowhide, the SSD already reads the experts of the next layer while the GPU still works on this one.
 - **A CPU core stays awake as well,** while it waits for the GPU. In my earlier project, the same trick made llama.cpp 6% faster and cost about 3 watts.
 
@@ -98,7 +98,7 @@ The times after 8,000 tokens come from a separate trial with a slightly older ve
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 126 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 142 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which can take half an hour.
 
