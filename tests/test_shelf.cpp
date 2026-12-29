@@ -136,9 +136,13 @@ void test_damage() {
     if (i % 4 == 0) {
       assert(truncate(file.c_str(), static_cast<off_t>(random_number() % kFile)) == 0);
     } else {
-      // One bit, in what the head says or in the numbers. The rest of the page is empty.
-      const size_t place = i % 4 == 1 ? random_number() % (56 + BLOCK * 4)
-                                      : kOwn + random_number() % (kFile - kOwn);
+      // One bit, in what the head says or in the numbers. The rest of the page is empty. The kind, the
+      // size, the sum, the name before and the tokens begin here; each of them has its turn.
+      constexpr size_t kBegin[] = {0, 8, 16, 24, 56, 56 + BLOCK * 4};
+      const size_t which = static_cast<size_t>(i / 4) % 5;
+      const size_t place = i % 4 == 1
+                               ? kBegin[which] + random_number() % (kBegin[which + 1] - kBegin[which])
+                               : kOwn + random_number() % (kFile - kOwn);
       std::fstream change(file, std::ios::in | std::ios::out | std::ios::binary);
       change.seekg(static_cast<std::streamoff>(place));
       const char byte = static_cast<char>(change.get() ^ (1 << random_number() % 8));
