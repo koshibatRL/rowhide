@@ -26,6 +26,7 @@ constexpr std::string_view kEnds[] = {
   "<|calls|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]",
   "[EOS]", "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>",
   "<｜end▁of▁sentence｜>", "[e~[", "<|ifm|im_end|>",
+  "<|fim_pad|>", "<|fim_repo|>", "<|repo_name|>", "<|file_sep|>",  // in code
 };
 
 struct Char {
@@ -167,7 +168,7 @@ struct Tokenizer::Tables {
   class Merger;
 
   std::vector<Special> specials(std::string_view text, bool controls) const;
-  std::string earlier(std::string_view answer) const;
+  std::string earlier(std::string_view answer, bool after, bool at_end) const;
 
   std::vector<std::string> pieces;             // the bytes of each token
   std::unordered_map<std::string, int> words;  // tokens by their bytes
@@ -182,7 +183,10 @@ struct Tokenizer::Tables {
 
   std::vector<bool> ends;
   Split split;
-  bool keeps_thoughts = false;  // of the earlier answers in a conversation
+  // What the template in the file does with the thoughts in earlier answers: it leaves them out and
+  // trims the rest, it keeps them, or it leaves them out in another way. An answer after the last
+  // question keeps them in any case.
+  enum class Thoughts { kTrim, kKeep, kCut } thoughts = Thoughts::kTrim;
   bool add_first = false, add_last = false;
   int first = -1, last = -1;
 };
@@ -332,7 +336,12 @@ Tokenizer::Tokenizer(const Gguf &file) {
   const auto flag = [&](const std::string &name, bool otherwise) {
     return file.has(prefix + name) ? file.integer(prefix + name) != 0 : otherwise;
   };
-  tables->keeps_thoughts = kind == "minicpm5";
+  const std::string form = "tokenizer.chat_template";
+  if (kind == "minicpm5") {
+    tables->thoughts = Tables::Thoughts::kKeep;
+  } else if (file.has(form) && file.text(form).find("ns.last_query_index") != std::string_view::npos) {
+    tables->thoughts = Tables::Thoughts::kCut;
+  }
   tables->add_first = flag("add_bos_token", starts);
   tables->add_last = flag("add_eos_token", false);
   tables->first = id("bos_token_id");
@@ -439,11 +448,22 @@ std::vector<int> Tokenizer::conversation(std::span<const Message> messages) cons
     const std::vector<int> more = encode(part, false, special);
     tokens.insert(tokens.end(), more.begin(), more.end());
   };
-  for (const Message &each : messages) {
+  const bool cut = tables_->thoughts == Tables::Thoughts::kCut;
+  size_t after = cut ? messages.size() : 0;  // where the messages after the last question begin
+  for (size_t i = 0; i < messages.size(); i++) {
+    const std::string &text = messages[i].text;
+    const bool tool = cut && text.find("<tool_response>") != std::string::npos &&  // said by a tool
+                      text.find("</tool_response>") != std::string::npos;
+    if (messages[i].role == "user" && !tool) after = i + 1;
+  }
+  for (size_t i = 0; i < messages.size(); i++) {
+    const auto &[role, text] = messages[i];
     // One of the models leaves out a first message of the system that says nothing.
-    const bool first = &each == messages.data();
-    if (first && each.role == "system" && each.text.empty() && !tables_->keeps_thoughts) continue;
-    add(each.role + "\n" + (each.role == "assistant" ? tables_->earlier(each.text) : each.text), false);
+    if (i == 0 && role == "system" && text.empty() && tables_->thoughts == Tables::Thoughts::kTrim) {
+      continue;
+    }
+    const bool answer = role == "assistant";
+    add(role + "\n" + (answer ? tables_->earlier(text, i >= after, i + 1 == messages.size()) : text), false);
     add("<|im_end|>\n<|im_start|>", true);
   }
   add("assistant\n", false);
@@ -469,22 +489,24 @@ std::string_view trimmed(std::string_view text, std::span<const std::string_view
 }
 }  // namespace
 
-// An answer as a part of the conversation that follows
-std::string Tokenizer::Tables::earlier(std::string_view answer) const {
-  constexpr std::string_view kBegin = "<think>", kEnd = "</think>";
+// An answer as a part of the conversation that follows. It may come after the last question, and it
+// may be the last message.
+std::string Tokenizer::Tables::earlier(std::string_view answer, bool after, bool at_end) const {
+  constexpr std::string_view kBegin = "<think>", kEnd = "</think>", kLine[] = {"\n"};
   const size_t end = answer.rfind(kEnd);
   const bool thought = end != std::string_view::npos;
   const std::string_view rest = thought ? answer.substr(end + kEnd.size()) : answer;
-  if (!keeps_thoughts) return std::string(thought ? trimmed(rest, kSpaces) : answer);
-  if (!thought && answer.find(kBegin) != std::string_view::npos) return std::string(answer);
-  std::string_view thoughts = thought ? answer.substr(0, answer.find(kEnd)) : std::string_view();
-  if (thoughts.rfind(kBegin) != std::string_view::npos) {
-    thoughts.remove_prefix(thoughts.rfind(kBegin) + kBegin.size());
+  if (thoughts == Thoughts::kTrim) return std::string(thought && !after ? trimmed(rest, kSpaces) : answer);
+  std::string_view before = thought ? answer.substr(0, answer.find(kEnd)) : std::string_view();
+  if (before.rfind(kBegin) != std::string_view::npos) {
+    before.remove_prefix(before.rfind(kBegin) + kBegin.size());
   }
-  std::string said(rest);
-  said.erase(0, std::min(said.find_first_not_of('\n'), said.size()));
-  constexpr std::string_view kLine[] = {"\n"};
-  return "<think>\n" + std::string(trimmed(thoughts, kLine)) + "\n</think>\n\n" + said;
+  before = trimmed(before, kLine);
+  const std::string said(rest.substr(std::min(rest.find_first_not_of('\n'), rest.size())));
+  const bool plain = thoughts == Thoughts::kCut ? !after || (!at_end && before.empty())
+                                                : before.empty() && rest.find(kBegin) != std::string_view::npos;
+  if (plain) return thought ? said : std::string(answer);
+  return "<think>\n" + std::string(before) + "\n</think>\n\n" + said;
 }
 
 bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size_t>(token)); }
