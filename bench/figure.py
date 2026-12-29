@@ -104,9 +104,9 @@ def figure(theme: str, narrow: bool) -> str:
             text(0, y + 15, TITLES[row.share], "b"),
             squares(0, y + 46, row.share),
             text(0, y + 35, f"Rowhide uses {row.gigabytes:.1f} GB", "dim"),
-            text(width, y + (98 if narrow else 40), times, "times", end=True),
-            text(width, y + (116 if narrow else 58), "as fast", "dim", end=True),
-            bars(0, y + 74, row, 180, scale) if narrow else bars(330, y + 14, row, 320, scale),
+            text(width, y + (98 if narrow else 31), times, "times", end=True),
+            text(width, y + (116 if narrow else 49), "as fast", "dim", end=True),
+            bars(0, y + 74, row, 180, scale) if narrow else bars(330, y + 10, row, 320, scale),
         ]
     height = first + len(all_rows) * step - (12 if narrow else 14)
     style = (
