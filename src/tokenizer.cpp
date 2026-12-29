@@ -187,6 +187,7 @@ struct Tokenizer::Tables {
   // trims the rest, it keeps them, or it leaves them out in another way. An answer after the last
   // question keeps them in any case.
   enum class Thoughts { kTrim, kKeep, kCut } thoughts = Thoughts::kTrim;
+  bool guess = false;  // the template is none of these
   bool add_first = false, add_last = false;
   int first = -1, last = -1;
 };
@@ -337,10 +338,13 @@ Tokenizer::Tokenizer(const Gguf &file) {
     return file.has(prefix + name) ? file.integer(prefix + name) != 0 : otherwise;
   };
   const std::string form = "tokenizer.chat_template";
+  const auto says = [&](const char *part) { return file.text(form).find(part) != std::string_view::npos; };
   if (kind == "minicpm5") {
     tables->thoughts = Tables::Thoughts::kKeep;
-  } else if (file.has(form) && file.text(form).find("ns.last_query_index") != std::string_view::npos) {
+  } else if (file.has(form) && says("ns.last_query_index")) {
     tables->thoughts = Tables::Thoughts::kCut;
+  } else {
+    tables->guess = file.has(form) && !says("ns.last_user_index");
   }
   tables->add_first = flag("add_bos_token", starts);
   tables->add_last = flag("add_eos_token", false);
@@ -511,6 +515,7 @@ std::string Tokenizer::Tables::earlier(std::string_view answer, bool after, bool
 
 bool Tokenizer::ends(int token) const { return tables_->ends.at(static_cast<size_t>(token)); }
 
+bool Tokenizer::guesses_form() const { return tables_->guess; }
 int Tokenizer::size() const { return static_cast<int>(tables_->pieces.size()); }
 
 }  // namespace rowhide

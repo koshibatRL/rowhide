@@ -99,7 +99,7 @@ std::string all_of_program() {
 
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
 // So each program that loads one waits here for the others. Only small ones, as in the tests, may run
-// together. The lock ends with the program.
+// together, and as long as one of them runs, a large one has to wait. The lock ends with the program.
 void wait_for_turn(const Gguf &model) {
   uint64_t bytes = 0;
   for (const rowhide::Tensor &each : model.tensors()) bytes += each.bytes;
@@ -279,6 +279,9 @@ int run(int argc, char **argv) {
       throw std::runtime_error("the model has more words than its table");
     }
     std::vector<int> question = tokenizer.conversation({});  // or an error, before it takes long
+    if (tokenizer.guesses_form()) {
+      std::fprintf(stderr, "Rowhide does not know the chat template of this model, so it may answer badly\n");
+    }
     if (what == "ask") question = tokenizer.conversation(std::vector<rowhide::Message>{{"user", argv[3]}});
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;

@@ -669,6 +669,14 @@ def answers(kind: str, folder: Path, share: float) -> bool:
         if said.code != 0 or said.out != "".join(str(words[t]) for t in until) + "\n":
             print(f"{kind}: writes {until}, but answers {said.out!r} {said.error}")
             return False
+    for template, known in (("{{ ns.last_user_index }}", True), ("{{ messages }}", False)):
+        settings = {**model.settings, "tokenizer.chat_template": template}
+        path.write_bytes(gguf(replace(model, settings=settings)))
+        said = ask([*how, "ask", path, "ab(c", str(ANSWER)])
+        known = known or kind == "minicpm5_moe"  # its tokenizer tells which one it is
+        if said.code != 0 or ("chat template" in said.error) == known:
+            print(f"{kind}: with the template {template} it says {said.error}")
+            return False
     return True
 
 
@@ -786,7 +794,7 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
                 with path.open("r+b") as file:
                     file.truncate(len(data) // 2)
                 fcntl.flock(lock, fcntl.LOCK_UN)
-                # Once it has loaded the model it has the GPU for itself, and has no excuse.
+                # Once it has loaded the model, it waits for nobody, and has no excuse.
                 watch = threading.Timer(60 if sign == "loaded in" else 900, p.kill)
                 watch.start()
                 said = p.stderr.read().replace(str(path), "MODEL").strip()

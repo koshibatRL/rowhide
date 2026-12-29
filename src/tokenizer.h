@@ -28,6 +28,8 @@ class Tokenizer {
   // looks like the end of a message in a text is only text. Of the thoughts in earlier answers, the
   // model gets as much as the template in its file would give it.
   std::vector<int> conversation(std::span<const Message> messages) const;
+  // Whether that is only a guess, because the file has a template that it was not made for.
+  bool guesses_form() const;
 
   // The bytes of a token, perhaps only a part of a character. The same as llama_token_to_piece()
   // with lstrip = 0 and special = true.
