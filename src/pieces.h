@@ -9,8 +9,9 @@
 
 namespace rowhide {
 
-// The mean size of the pieces in bytes, from a sample of the file. 0 if the system does not tell.
-double piece_size(const std::string &path);
+// The share of the file that lies in many small pieces, from a sample of it. 0 if the system does not
+// tell.
+double scattered(const std::string &path);
 
 struct Tidied {
   size_t before = 0, after = 0;  // pieces of the file

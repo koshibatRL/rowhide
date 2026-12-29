@@ -21,7 +21,9 @@ namespace rowhide {
 namespace {
 
 constexpr size_t kPart = 8 << 20, kPage = 16384, kBlock = 4096;
-constexpr size_t kMany = 32;          // pieces of a part; with fewer, reading is nearly as fast as it gets
+// A part with more pieces than this is scattered. On my SSD, 1 MB in up to 4 pieces takes as long as in
+// one, about 0.5 ms. 1 MB in 65 to 128 pieces takes 1 ms, and in 129 to 256 pieces 4 ms.
+constexpr size_t kMany = 32;
 constexpr size_t kFirst = 8;          // parts that show whether it is of any use
 constexpr uint64_t kLeast = 1 << 30;  // bytes that stay free on the SSD
 constexpr char kKind[8] = {'R', 'o', 'w', 'h', 'T', 'i', 'd', '1'};
@@ -155,17 +157,17 @@ void repair(const File &file, const File &copy, char *memory) {
 
 bool is_half_tidy(const std::string &path) { return access(name_of_copy(path).c_str(), F_OK) == 0; }
 
-double piece_size(const std::string &path) {
-  constexpr uint64_t kSample = 64;  // parts
+double scattered(const std::string &path) {
+  constexpr uint64_t kSample = 128;  // parts
   const File file(path, O_RDONLY);
   const uint64_t parts = file.size() / kPart, step = std::max<uint64_t>(parts / kSample, 1);
-  size_t bytes = 0, count = 0;
+  size_t all = 0, many = 0;
   for (uint64_t i = 0; i < parts; i += step) {
     const size_t pieces = file.pieces(i * kPart, (i + 1) * kPart);
     if (pieces == 0) return 0;
-    bytes += kPart, count += pieces;
+    all++, many += pieces > kMany;
   }
-  return count == 0 ? static_cast<double>(file.size()) : static_cast<double>(bytes) / static_cast<double>(count);
+  return all == 0 ? 0 : static_cast<double>(many) / static_cast<double>(all);
 }
 
 Tidied tidy(const std::string &path, const std::function<void(double)> &progress) {

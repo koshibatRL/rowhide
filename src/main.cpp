@@ -50,9 +50,6 @@ using rowhide::Gpu;
 using rowhide::Model;
 using rowhide::Shelf;
 
-// With 1 MB at once, as the store reads, pieces of this size take about a tenth longer. TODO
-constexpr double kSmallPiece = 256 * 1024;
-
 double now_ms() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; }
 
 // Prints the answer while the model writes it, and returns it.
@@ -246,13 +243,13 @@ struct Options {
   }
 };
 
-// Says so if the file lies in so many pieces on the SSD that the experts take much longer to read.
+// Says so if the experts take longer to read because of where macOS has put the file.
 void warn_of_pieces(const Gguf &file, double share) {
-  const double size = share < 1 ? rowhide::piece_size(file.path()) : 0;
-  if (size == 0 || size > kSmallPiece) return;
-  std::fprintf(stderr, "The file lies on the SSD in pieces of about %.0f KB, which makes the model slower. This puts\n"
-                       "them together, and does not change what is in it: rowhide tidy \"%s\"\n",
-               size / 1024, file.path().c_str());
+  const double scattered = share < 1 ? rowhide::scattered(file.path()) : 0;
+  if (scattered < 0.05) return;
+  std::fprintf(stderr, "about %.0f%% of the file lies in many small pieces on the SSD, which makes the model slower. "
+                       "This puts them together: rowhide tidy \"%s\"\n",
+               scattered * 100, file.path().c_str());
 }
 
 void put_together(const std::string &path) {
