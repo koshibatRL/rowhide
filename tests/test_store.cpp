@@ -555,6 +555,151 @@ void test_slots_in_use() {
   }
 }
 
+// Guesses that are right cost no second read, wrong ones never touch what a step needs or has, and
+// a step finds a slot for each of its experts whatever has been guessed before.
+void test_guesses() {
+  std::mt19937_64 random(7);
+  Reader reader(path, {4, 1 << 20});
+  uint64_t dropped = 0;
+  for (const int slots : {1, 3, 4, 6, 9, kExperts}) {
+    const Arena arena({kExperts, slots});
+    Store store(reader, layers, {kExperts, slots}, arena.begin());
+    Store::Place place;
+    const auto held = [&](int layer) {
+      std::set<int> all;
+      for (int each = 0; each < kExperts; each++) {
+        if (!store.has(layer, each, place)) continue;
+        assert(arena.holds(place, layer, each));
+        all.insert(each);
+      }
+      assert(all.size() <= static_cast<size_t>(slots));
+      return all;
+    };
+    const auto settle = [&](int layer, const Names &guess) {  // until the good guesses are there
+      for (const int each : guess) {
+        for (int i = 0; i < 2000 && !store.has(layer, each, place); i++) usleep(5);
+      }
+    };
+    uint64_t right = 0;
+    for (int i = 0; i < 3000; i++) {
+      const int layer = static_cast<int>(random() % kLayers);
+      if (layer == kLayers - 1 && random() % 16 == 0) cut(!is_cut);
+      const auto lost = [&](int each) { return is_cut && layer == kLayers - 1 && each >= kFirstCut; };
+      const size_t used = random() % static_cast<size_t>(std::min(slots, 5)) + 1;
+      const Names guess = random_names(random, used, i / 100);
+      const bool whole = std::none_of(guess.begin(), guess.end(), lost);
+      const bool quiet = whole && random() % 2 == 0;
+      if (quiet) store.stop();  // waits for all guesses before
+      const std::set<int> before = held(layer);
+      const Store::Counts old = store.counts();
+      store.prepare(layer, guess);
+      const auto asked = static_cast<size_t>(store.counts().guessed - old.guessed);
+      assert(store.counts().missing - old.missing == asked);
+      assert(asked == 0 || asked + used <= static_cast<size_t>(slots));
+      if (quiet) {
+        Names read;
+        for (const int each : guess) {
+          if (!before.contains(each)) read.push_back(each);
+        }
+        assert(asked == std::min(read.size(), static_cast<size_t>(slots) - used));
+        read.resize(asked);  // the first ones
+        settle(layer, read);
+        const std::set<int> now = held(layer);
+        for (const int each : read) assert(now.contains(each));
+        for (const int each : guess) assert(!before.contains(each) || now.contains(each));
+        assert(now.size() == std::min(before.size() + asked, static_cast<size_t>(slots)));
+      }
+      // the same ones, others, or more than were guessed
+      const size_t most = static_cast<size_t>(slots);
+      Names named = guess;
+      if (random() % 3 == 0) named = random_names(random, random() % most + 1, i / 100);
+      std::vector<Store::Place> places(named.size());
+      const Store::Counts middle = store.counts();
+      const std::set<int> known = held(layer);
+      store.take(layer, named, places);
+      if (named == guess) assert(store.counts().dropped == middle.dropped);  // no wrong ones
+      if (store.counts().missing > middle.missing) {
+        assert(refuses([&] { store.prepare(layer, guess); }));
+      }
+      if (quiet) {
+        const auto news = std::count_if(named.begin(), named.end(),
+                                        [&](int each) { return !known.contains(each); });
+        assert(store.counts().missing - middle.missing == static_cast<uint64_t>(news));
+      }
+      const auto comes = [&](int each) { return known.contains(each) || !lost(each); };
+      assert(store.wait(layer, 0) == std::all_of(named.begin(), named.end(), comes));
+      for (size_t n = 0; n < named.size(); n++) {
+        assert(store.has(layer, named[n], place) == comes(named[n]));
+        if (comes(named[n])) assert(place == places[n] && arena.holds(place, layer, named[n]));
+      }
+      right += store.counts().right - middle.right;
+      assert(store.counts().right - middle.right <= named.size());
+      if (i % 50 == 0) arena.check_guards();
+    }
+    if (is_cut) cut(false);
+    assert(slots == 1 ? right == 0 : right > (slots == kExperts ? 0 : 100));
+    assert(store.counts().right == right && store.counts().guessed >= right);
+    dropped += store.counts().dropped;
+    // a sweep takes over what has been guessed, also what could not be read
+    if (slots < 4) continue;
+    for (int i = 0; i < 40; i++) {
+      Store sweeping(reader, layers, {kExperts, slots, 16, 3}, arena.begin());
+      const int layer = kLayers - 1;
+      const Names lost = {kFirstCut, kExperts - 1};
+      cut(i % 2 == 0);
+      sweeping.prepare(layer, i % 4 < 2 ? lost : random_names(random, 2, i));
+      if (i % 4 < 2) usleep(2000);  // time enough to fail
+      cut(false);
+      if (i % 8 == 0) {  // a step asks for them again, else a sweep
+        std::vector<Store::Place> places(2);
+        sweeping.take(layer, lost, places);
+        assert(sweeping.wait(layer, 0) && arena.holds(places[0], layer, lost[0]));
+        continue;
+      }
+      const std::vector<Names> uses(kExperts, Names{0});
+      sweeping.begin(layer, 1, uses);
+      assert(refuses([&] { sweeping.prepare(layer, Names{1}); }));
+      for (int each = 0; each < kExperts; each++) {
+        const bool fails = refuses([&] {
+          while (!sweeping.there(layer, each, place)) {
+          }
+        });
+        assert(!fails && arena.holds(place, layer, each));
+        sweeping.leave(layer, each);
+      }
+    }
+  }
+  assert(dropped > 0);  // several hundred usually, fewer if the computer is busy
+}
+
+// What a guess may push out, step by step.
+void test_guess_examples() {
+  Reader reader(path, {4, 1 << 20});
+  const Arena arena({kExperts, 5});
+  Store store(reader, layers, {kExperts, 5}, arena.begin());
+  Store::Place place;
+  std::vector<Store::Place> places(5);
+  const auto take = [&](const Names &named) {
+    store.take(0, named, std::span(places).first(named.size()));
+    assert(store.wait(0, 0));
+  };
+  const auto there = [&](int each) {
+    for (int i = 0; i < 2000 && !store.has(0, each, place); i++) usleep(50);
+    return store.has(0, each, place);
+  };
+  take({0, 1, 2, 3, 4}), take({0, 1, 3, 4}), take({0, 1});  // 2 has the lowest score, then 3 and 4
+  store.prepare(0, Names{2, 7});
+  assert(there(7) && there(0) && there(1) && there(2) && there(4));  // not 2, which it names
+  assert(!store.has(0, 3, place) && store.counts().guessed == 1);
+  store.prepare(0, Names{-1, kExperts, 7, 7, 8, 8});  // nonsense, twice, and no room for as many
+  assert(store.counts().guessed == 1);
+  store.prepare(0, Names{8, 7, 8});
+  assert(there(8) && store.counts().guessed == 2 && store.counts().right == 0);
+  take({8, 7}), take({8, 7});
+  assert(store.counts().right == 2 && store.counts().missing == 7);
+  assert(refuses([&] { store.prepare(kLayers, Names{1}); }));
+}
+
 // Takes these steps, then a new expert. Then all of stay must still be there, but not gone.
 void expect(int slots, double half_life, const std::vector<Names> &steps, int next, Names stay,
             int gone) {
@@ -643,6 +788,68 @@ void test_take_and_destructor() {
   }
 }
 
+// Empty slots get experts before anybody needs one. Steps and sweeps can begin at once, and what
+// they do not need goes, if the SSD has not begun it.
+void test_fill() {
+  constexpr int kSlots = 5;
+  int steps = 0, sweeps = 0;  // that came before the SSD had begun any of their layer
+  for (int round = 0; round < 24; round++) {
+    const Store::Setup setup{kExperts, kSlots, 16, 3};
+    const Arena arena(setup);
+    Reader reader(path, {round % 2 == 0 ? 1 : 4, kBlock});
+    std::vector<Store::Place> places(3);
+    Store::Place place;
+    {
+      Store store(reader, layers, setup, arena.begin());
+      store.fill();
+      const uint64_t all = kSlots * kLayers;
+      assert(store.counts().missing == all && store.counts().guessed == all);
+      if (round % 8 < 2) {
+        for (int layer = 0; layer < kLayers; layer++) {
+          for (int each = 0; each < kSlots; each++) {
+            while (!store.has(layer, each, place)) {
+            }
+            assert(arena.holds(place, layer, each));
+          }
+        }
+        store.take(0, Names{4, 0, 2}, places);
+        assert(store.wait(0, 0) && store.counts().missing == all && store.counts().right == 3);
+        store.fill();  // there is no room
+        assert(store.counts().missing == all);
+      } else if (round % 8 < 4) {
+        store.take(kLayers - 1, Names{1, 9, 3}, places);
+        assert(store.wait(kLayers - 1, 0) && arena.holds(places[0], kLayers - 1, 1));
+        assert(arena.holds(places[1], kLayers - 1, 9) && arena.holds(places[2], kLayers - 1, 3));
+        assert(store.counts().right == 2 && store.counts().dropped <= kSlots - 2);
+        steps += store.counts().dropped == kSlots - 2;
+      } else if (round % 8 < 6) {
+        std::vector<Names> uses(kExperts);
+        uses[2] = uses[7] = uses[8] = {0};
+        store.begin(kLayers - 1, 1, uses);
+        for (const int each : {8, 2, 7}) {
+          while (!store.there(kLayers - 1, each, place)) {
+          }
+          assert(arena.holds(place, kLayers - 1, each));
+          store.leave(kLayers - 1, each);
+        }
+        assert(store.counts().dropped <= kSlots - 1);
+        sweeps += store.counts().dropped == kSlots - 1;
+      } else {  // others take the slots
+        std::mt19937_64 random(static_cast<uint64_t>(round));
+        for (int i = 0; i < 100; i++) {
+          const int layer = i % kLayers;
+          const Names named = random_names(random, 3, i);
+          store.take(layer, named, places);
+          assert(store.wait(layer, 0));
+          for (size_t n = 0; n < named.size(); n++) assert(arena.holds(places[n], layer, named[n]));
+        }
+      }
+    }
+    arena.check_guards();
+  }
+  assert(steps > 0 && sweeps > 0);
+}
+
 void test_setups() {
   Reader reader(path, {1, 1 << 20});
   const Arena arena({kExperts, kExperts});
@@ -673,7 +880,10 @@ void test_setups() {
 int main() {
   make_file();
   test_setups();
+  test_fill();
   test_examples();
+  test_guess_examples();
+  test_guesses();
   test_sweeps();
   test_stop();
   test_ahead();

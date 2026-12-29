@@ -39,6 +39,18 @@ class Store {
   Store(Reader &reader, const std::vector<Experts> &layers, const Setup &setup, char *memory);
   ~Store();  // waits until the reader writes no more into the memory
 
+  // Whether an expert is there. If so, tells where; it stays until the next prepare() or take().
+  bool has(int layer, int expert, Place &place) const;
+
+  // Asks the reader for experts for all empty slots, so that the SSD has something to do until the
+  // first question comes. They count as guesses.
+  void fill();
+
+  // The next take() of the layer will probably need these experts, the first ones most. Asks the
+  // reader for those that are missing, but leaves slots for a take() of as many others. Never waits.
+  // A wrong guess costs some work of the SSD, and the slot of the expert with the lowest score.
+  void prepare(int layer, std::span<const int> experts);
+
   // The next step of a layer needs these experts, each named once. Tells where they are or will be,
   // and asks the reader for those that are missing. Never waits for the SSD. They stay there until
   // the next take() for the same layer, which only comes after wait().
@@ -82,6 +94,8 @@ class Store {
 
   struct Counts {
     uint64_t taken = 0, missing = 0;  // experts; a sweep takes each only once
+    uint64_t guessed = 0, right = 0;  // of the missing ones: by prepare(), and needed by the take()
+    uint64_t dropped = 0;  // wrong guesses that the SSD had not begun, and that are not in guessed
   };
   Counts counts() const;
 

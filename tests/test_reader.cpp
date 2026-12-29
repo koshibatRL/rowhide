@@ -317,7 +317,67 @@ bool refuses(const std::string &name, Reader::Setup setup) {
   return false;
 }
 
+// Four threads could begin four pieces at once, but only two of them may take what is not urgent.
+// So the third and the fourth can still be dropped, and an urgent one does not have to wait.
+void test_patience() {
+  constexpr size_t kBytes = 11 * kMega;
+  for (int tries = 0; tries < 200; tries++) {
+    std::vector<char> room(4 * kBytes), more(1000);
+    std::vector<Pending> pending(4);
+    Pending urgent;
+    Reader reader(path, {4, 16 * kMega, 2});
+    for (size_t i = 0; i < 4; i++) reader.read({i * kBytes, kBytes, &room[i * kBytes]}, pending[i], false);
+    std::this_thread::sleep_for(std::chrono::microseconds(300));
+    reader.read({7, more.size(), more.data()}, urgent, true);
+    const bool good = Reader::wait(urgent, 0);
+    const bool fourth = reader.drop(pending[3]), third = reader.drop(pending[2]);
+    const bool begun = !reader.drop(pending[1]) && !reader.drop(pending[0]);
+    if (!begun || pending[0].left.load() == 0 || pending[1].left.load() == 0) continue;  // too early or late
+    assert(good && same(more.data(), 7, more.size()) && third && fourth);
+    for (size_t i = 0; i < 2; i++) {
+      assert(Reader::wait(pending[i], 0) && same(&room[i * kBytes], i * kBytes, kBytes));
+    }
+    return;
+  }
+  assert(false);
+}
+
 }  // namespace
+
+// What nobody has begun can be dropped, and nothing else. The others arrive as if nothing had been.
+void test_dropping() {
+  constexpr size_t kBytes = 5000, kPairs = 40;
+  for (int tries = 0; tries < 200; tries++) {
+    std::vector<char> room(2 * kPairs * kBytes, 'x');
+    Reader reader(path, {1, 8192});
+    Blocker blocker(reader);
+    std::vector<Pending> pending(kPairs + 2);
+    Pending &mixed = pending[kPairs], &urgent = pending[kPairs + 1];
+    for (size_t i = 0; i < 2 * kPairs; i++) {
+      reader.read({i * kBytes, kBytes, &room[i * kBytes]}, pending[i % kPairs], false);
+    }
+    std::vector<char> more(3 * kBytes);
+    reader.read({0, kBytes, &more[0]}, mixed, false), reader.read({1, kBytes, &more[kBytes]}, mixed, true);
+    reader.read({2, kBytes, &more[2 * kBytes]}, urgent, true);
+    std::vector<bool> dropped(kPairs);
+    for (size_t i = 0; i < kPairs; i += 2) dropped[i] = reader.drop(pending[i]);
+    const bool others = reader.drop(mixed) || reader.drop(urgent);
+    if (!blocker.busy()) continue;  // too late to say anything
+    assert(!others && blocker.wait());
+    for (size_t i = 0; i < kPairs; i++) {
+      assert(dropped[i] == (i % 2 == 0) && Reader::wait(pending[i], 0) && !reader.drop(pending[i]));
+      for (const size_t at : {i * kBytes, (i + kPairs) * kBytes}) {
+        const auto old = [](char each) { return each == 'x'; };
+        const auto begin = room.begin() + static_cast<std::ptrdiff_t>(at);
+        assert(dropped[i] ? std::all_of(begin, begin + kBytes, old) : same(&room[at], at, kBytes));
+      }
+    }
+    assert(Reader::wait(mixed, 0) && Reader::wait(urgent, 0));
+    for (size_t i = 0; i < 3; i++) assert(same(&more[i * kBytes], i, kBytes));
+    return;
+  }
+  assert(false);
+}
 
 int main() {
   make_file();
@@ -326,6 +386,8 @@ int main() {
   test_shorter_than_it_was();
   test_many_callers();
   test_overtaking();
+  test_dropping();
+  test_patience();
   test_destructor();
   assert(refuses(path + ".not", {}) && refuses("/tmp", {}));
   assert(refuses(path, {0, kMega}) && refuses(path, {1, 0}) && refuses(path, {1, ~size_t{0}}));

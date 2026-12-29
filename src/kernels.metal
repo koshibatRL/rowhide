@@ -465,7 +465,7 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
   while (j0 < rows) {
     float2 s[NR], top = most;
     UNROLL (short r = 0; r < NR; r++) {
-      const F key = F(j0 + r == args.at ? new_k : kk[r]);
+      const F key = F(j0 + r >= args.at ? new_k : kk[r]);
       s[r] = simd_sum(float2(dot(qq[0], key), dot(qq[1], key)));
       s[r] = j0 + r <= args.at ? s[r] : float2(NEVER);
       top = max(top, s[r]);
@@ -474,7 +474,8 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
     total *= keep;
     UNROLL (short i = 0; i < NQ; i++) sum[i] *= keep[i];
     UNROLL (short r = 0; r < NR; r++) {
-      const F value = F(j0 + r == args.at ? new_v : vv[r]);
+      // the old numbers of rows that are still to come may be infinite, and 0 times that is none
+      const F value = F(j0 + r >= args.at ? new_v : vv[r]);
       const float2 e = exp(s[r] - top);
       total += e;
       UNROLL (short i = 0; i < NQ; i++) sum[i] += e[i]*value;

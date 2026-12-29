@@ -144,7 +144,8 @@ struct Model::Inside {
   void feed_forward(const std::string &layer, bool dense, Place x, Place r, Place g, Place to);
   void make_turns();
   void make_plan();
-  void bring(int layer, const Meeting &meeting);
+  void update_table(size_t which);
+  bool bring(size_t which, std::vector<Step> &again);
   void send(bool choose);
 };
 

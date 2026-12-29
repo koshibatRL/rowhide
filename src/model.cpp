@@ -358,20 +358,80 @@ void Model::Inside::make_plan() {
   }
 }
 
-void Model::Inside::bring(int layer, const Meeting &meeting) {
-  const auto count = static_cast<size_t>(shape.used);
-  const std::span needed(reinterpret_cast<const int *>(work.data + meeting.ids.offset), count);
-  std::array<Store::Place, MOST_CHOSEN> places;
-  weights.store->take(layer, needed, std::span(places).first(count));
-  while (!weights.store->ready(layer)) gpu.keep_awake();
-  if (!weights.store->wait(layer, 0)) throw std::runtime_error("cannot read an expert");
-  auto *chosen = reinterpret_cast<Chosen *>(work.data + meeting.chosen.offset);
-  for (size_t i = 0; i < count; i++) {
-    const auto unit = [&](size_t m) {
-      return static_cast<uint32_t>((weights.store_start + places[i][m]) / UNIT);
-    };
-    chosen[i].gate = unit(0), chosen[i].up = unit(1), chosen[i].down = unit(2);
+// Where the experts of a layer are, for the next tokens. In place of those that are not in memory
+// the GPU finds zeros, so that they add nothing.
+void Model::Inside::update_table(size_t which) {
+  auto *table = reinterpret_cast<uint32_t *>(work.data + tables[which].offset);
+  for (int e = 0; e < shape.experts; e++) {
+    Store::Place place;
+    const bool there = weights.store->has(static_cast<int>(which), e, place);
+    for (size_t m = 0; m < 3; m++) {
+      *table++ = static_cast<uint32_t>((there ? weights.store_start + place[m] : weights.zeros) / UNIT);
+    }
   }
+}
+
+// The GPU has gone on as if all experts of the layer were where the table says. Returns whether
+// they were. If not, it brings the others, and makes a list of steps that do the first half of their
+// work: no expert needs another one for that, so it stays right for those that were there.
+//
+// Meanwhile the GPU runs ahead. What it calculates without the missing experts is wrong and will be
+// repeated, but almost right: enough to guess which experts the next layers will need, so that the
+// SSD can read them already. Processors do the same while they wait for memory (runahead execution).
+bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
+  constexpr size_t kAhead = 6;  // layers
+  Store &store = *weights.store;
+  const Meeting &meeting = meetings[which];
+  const auto chosen_ones = [&](size_t layer) {
+    return std::span(reinterpret_cast<const int *>(work.data + meetings[layer].ids.offset),
+                     static_cast<size_t>(shape.used));
+  };
+  const auto needed = chosen_ones(which);
+  std::array<Store::Place, MOST_CHOSEN> places;
+  store.take(static_cast<int>(which), needed, std::span(places).first(needed.size()));
+  auto *chosen = reinterpret_cast<Chosen *>(work.data + meeting.chosen.offset);
+  std::array<bool, MOST_CHOSEN> right;
+  const auto unit = [&](size_t i, size_t m) {
+    return static_cast<uint32_t>((weights.store_start + places[i][m]) / UNIT);
+  };
+  bool all = true;
+  for (size_t i = 0; i < needed.size(); i++) {
+    right[i] = chosen[i].gate == unit(i, 0) && chosen[i].up == unit(i, 1) && chosen[i].down == unit(i, 2);
+    all = all && right[i];
+  }
+  if (all) return true;
+
+  const uint64_t ahead = last;  // the only steps that look at what we change below
+  size_t next = which + 1;      // its experts come from the last steps that the GPU got
+  while (!store.ready(static_cast<int>(which))) {
+    if (!gpu.done(last)) {
+      __asm__ volatile("wfe");
+    } else if (next < meetings.size() && next <= which + kAhead) {
+      store.prepare(static_cast<int>(next), chosen_ones(next));
+      if (++next == meetings.size()) continue;
+      const size_t from = meetings[next - 1].after, to = meetings[next].after;
+      update_table(next);
+      last = gpu.submit(std::span(plan).subspan(from, to - from));
+    } else {
+      gpu.keep_awake();
+    }
+  }
+  if (!store.wait(static_cast<int>(which), 0)) throw std::runtime_error("cannot read an expert");
+  gpu.wait(ahead);
+
+  const Step &half = plan[meeting.after];
+  for (size_t i = 0, end = 0; i < needed.size(); i++) {
+    if (right[i]) continue;
+    chosen[i].gate = unit(i, 0), chosen[i].up = unit(i, 1), chosen[i].down = unit(i, 2);
+    if (again.empty() || end != i) {
+      Step &run = again.emplace_back(half);
+      run.waits = again.size() == 1, run.groups_y = 0;
+      run.places[2].offset += i * sizeof(Chosen);
+      run.places[3].offset += i * static_cast<size_t>(shape.expert_hidden) * sizeof(float);
+    }
+    again.back().groups_y++, end = i + 1;  // together with a neighbor
+  }
+  return false;
 }
 
 Model::Mark Model::mark() const {
@@ -404,6 +464,7 @@ void Model::back_to(const Mark &mark) {
 
 void Model::Inside::send(bool choose) {
   if (length >= context) throw std::runtime_error("the text is too long for the cache");
+  doubtful = true;  // from here on, as wrong parts may leave anything if this fails
   const auto here = static_cast<size_t>(length) * sizeof(int32_t);
   plan[0].places[1].offset = here;
   for (const auto &[step, offset] : with_place) {
@@ -423,21 +484,24 @@ void Model::Inside::send(bool choose) {
       part.insert(part.end(), draw.begin(), draw.end());
     }
   }
-  size_t from = 0;
-  const auto submit = [&](size_t to) {
+  const auto submit = [&](size_t from, size_t to) {
     part.insert(part.end(), plan.begin() + static_cast<std::ptrdiff_t>(from),
                 plan.begin() + static_cast<std::ptrdiff_t>(to));
     last = gpu.submit(part);
     part.clear();
-    from = to;
   };
+  // Only the end of a part tells which experts the next one needs. But the GPU gets that one before,
+  // as if all of them were in memory: then it need not wait for the CPU if they are.
+  const auto end = [&](size_t m) { return m < meetings.size() ? meetings[m].after : plan.size(); };
+  const auto prepare = [&](size_t m) { if (m < meetings.size()) update_table(m); };
+  prepare(0), submit(0, end(0));
   for (size_t m = 0; m < meetings.size(); m++) {
-    submit(meetings[m].after);
-    gpu.wait(last);
-    bring(static_cast<int>(m), meetings[m]);
+    const uint64_t before = last;
+    prepare(m + 1), submit(end(m), end(m + 1));
+    gpu.wait(before);
+    if (!bring(m, part)) prepare(m + 1), submit(end(m) + 1, end(m + 1));
   }
-  submit(plan.size());
-  length++, scored = doubtful = true;
+  length++, scored = true;
   inputs_from = std::max(inputs_from, length - KEPT_INPUTS);
 }
 Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
@@ -490,7 +554,10 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   // read the file, both would not fit. It would rather compress our memory than let the copy go,
   // and in 2 of 3 trials a token took almost twice as long.
   drop_from_cache(file.path());
-  store_start = blocks(used_bytes);
+  zeros = store_start = blocks(used_bytes);
+  size_t largest = 0;
+  for (const Experts &each : layers) largest = std::max({largest, each.bytes[0], each.bytes[1], each.bytes[2]});
+  store_start += blocks(largest);
   const size_t bytes = store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup));
   if (bytes > gpu.most_memory()) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
@@ -514,6 +581,7 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   if (!Reader::wait(pending, 0)) throw std::runtime_error("cannot read " + file.path());
   if (!layers.empty()) {
     store = std::make_unique<Store>(*reader, layers, setup, memory.data + store_start);
+    store->fill();
   }
 }
 

@@ -50,6 +50,7 @@ struct Store::Work {
     uint64_t step = 0;  // the last one that named it
     int64_t power = 0;
     double part = 0;    // at least a half and below one
+    bool guessed = false;  // by prepare(), and since then no take() has named it
   };
   struct Slot {
     int expert = -1;
@@ -78,7 +79,8 @@ struct Store::Work {
   };
 
   Layer &layer(int number);
-  int free_slot(const Layer &layer) const;  // or that of the expert that has to go
+  // Or that of the expert that has to go. -1 if the reader writes into all that could be.
+  int free_slot(const Layer &layer) const;
   static void use(Expert &expert, uint64_t step, double half_life);  // the score, one step more
   static auto rank(const Layer &layer, int number) {
     const Expert &expert = layer.experts[static_cast<size_t>(number)];
@@ -86,10 +88,12 @@ struct Store::Work {
   }
   // Where the matrices of an expert would be in a slot that begins there
   static Place places(const Experts &file, size_t slot, int expert);
-  void fetch(const Layer &layer, int expert, size_t slot, Pending &pending);
+  void fetch(const Layer &layer, int expert, size_t slot, Pending &pending, bool urgent);
+  void put(Layer &layer, int expert, int slot, bool urgent);  // reads it, not the one that is there
   bool swept(int number) const { return std::find(sweeps.begin(), sweeps.end(), number) != sweeps.end(); }
   void read_on();                        // of the sweep, what there is room for
   void release(Layer &layer, int expert);  // its slot
+  void hurry(const Layer &layer, int expert);  // somebody waits for it now, if it is on its way
   // Moves experts to keep from spare slots into those of the layer. Returns how many still wait.
   int settle(Layer &layer);
   bool make_room(Layer &layer);
@@ -117,8 +121,10 @@ int Store::Work::free_slot(const Layer &layer) const {
   int best = -1, lowest = -1;
   for (size_t i = 0; i < layer.slots.size(); i++) {
     const int number = layer.slots[i].expert;
-    if (number < 0) return static_cast<int>(i);
+    if (layer.slots[i].open()) return static_cast<int>(i);
+    if (number < 0) continue;
     if (layer.experts[static_cast<size_t>(number)].call == call) continue;
+    if (!layer.slots[i].quiet()) continue;  // the reader still writes into it, after a wrong guess
     if (best < 0 || rank(layer, number) < rank(layer, lowest)) {
       best = static_cast<int>(i), lowest = number;
     }
@@ -147,14 +153,25 @@ Store::Place Store::Work::places(const Experts &file, size_t slot, int expert) {
   return place;
 }
 
-void Store::Work::fetch(const Layer &layer, int expert, size_t slot, Pending &pending) {
+void Store::Work::fetch(const Layer &layer, int expert, size_t slot, Pending &pending, bool urgent) {
   counts.missing++;
   pending.failed.store(false, std::memory_order_relaxed);
   const Place place = places(layer.file, slot, expert);
   for (size_t m = 0; m < 3; m++) {
     const uint64_t offset = layer.file.offset[m] + static_cast<uint64_t>(expert) * layer.file.bytes[m];
-    reader.read({offset, layer.file.bytes[m], memory + place[m]}, pending, true);
+    reader.read({offset, layer.file.bytes[m], memory + place[m]}, pending, urgent);
   }
+}
+
+void Store::Work::put(Layer &layer, int expert, int index, bool urgent) {
+  Slot &slot = layer.slots[static_cast<size_t>(index)];
+  if (slot.expert >= 0) {
+    Expert &old = layer.experts[static_cast<size_t>(slot.expert)];
+    old.slot = -1, old.guessed = false;
+  }
+  slot.expert = expert;
+  layer.experts[static_cast<size_t>(expert)].slot = index;
+  fetch(layer, expert, layer.begin + static_cast<size_t>(index) * slot_bytes(layer.file), slot.pending, urgent);
 }
 
 size_t Store::bytes_needed(const std::vector<Experts> &layers, const Setup &setup) {
@@ -191,10 +208,59 @@ Store::Store(Reader &reader, const std::vector<Experts> &layers, const Setup &se
 }
 
 Store::~Store() {
+  const auto end = [&](Work::Slot &slot) {
+    if (!slot.quiet()) work_->reader.drop(slot.pending);
+  };
+  // first all that need not come, so that the others do not have to wait for them
+  for (Work::Layer &layer : work_->layers) std::for_each(layer.slots.begin(), layer.slots.end(), end);
+  std::for_each(work_->spares.begin(), work_->spares.end(), end);
   for (Work::Layer &layer : work_->layers) {
     for (Work::Slot &slot : layer.slots) Reader::wait(slot.pending, 0);
   }
   for (Work::Slot &slot : work_->spares) Reader::wait(slot.pending, 0);
+}
+
+void Store::fill() {
+  for (Work::Layer &layer : work_->layers) {
+    for (size_t i = 0; i < layer.slots.size(); i++) {
+      if (!layer.slots[i].open() || layer.experts[i].slot >= 0) continue;
+      work_->put(layer, static_cast<int>(i), static_cast<int>(i), false);
+      layer.experts[i].guessed = true;
+      work_->counts.guessed++;
+    }
+  }
+}
+
+bool Store::has(int number, int each, Place &place) const {
+  const Work::Layer &layer = work_->layer(number);
+  const int slot = layer.experts.at(static_cast<size_t>(each)).slot;
+  if (slot < 0 || !layer.slots[static_cast<size_t>(slot)].good()) return false;
+  place = Work::places(layer.file, layer.begin + static_cast<size_t>(slot) * slot_bytes(layer.file), each);
+  return true;
+}
+
+void Store::prepare(int number, std::span<const int> experts) {
+  Work &work = *work_;
+  Work::Layer &layer = work.layer(number);
+  if (!layer.asked.empty() || work.swept(number)) {
+    throw std::runtime_error("a step has to wait for the one before");
+  }
+  const auto on_the_way = [](const Work::Slot &slot) { return !slot.quiet(); };
+  auto busy = static_cast<size_t>(std::count_if(layer.slots.begin(), layer.slots.end(), on_the_way));
+  work.call++;  // protects them from each other
+  const auto known = [&](int each) { return each >= 0 && static_cast<size_t>(each) < layer.experts.size(); };
+  for (const int each : experts) {
+    if (known(each)) layer.experts[static_cast<size_t>(each)].call = work.call;
+  }
+  for (const int each : experts) {
+    if (!known(each) || layer.experts[static_cast<size_t>(each)].slot >= 0) continue;
+    if (busy + experts.size() >= layer.slots.size()) return;
+    const int slot = work.free_slot(layer);
+    if (slot < 0) return;
+    work.put(layer, each, slot, false);
+    layer.experts[static_cast<size_t>(each)].guessed = true;
+    work.counts.guessed++, busy++;
+  }
 }
 
 void Store::take(int number, std::span<const int> experts, std::span<Place> places) {
@@ -223,22 +289,41 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
     Work::use(layer.experts[static_cast<size_t>(each)], layer.step, work.half_life);
   }
 
+  // Wrong guesses that the SSD has not begun need not cost it any time.
+  for (Work::Slot &slot : layer.slots) {
+    if (slot.expert < 0 || slot.quiet()) continue;
+    Work::Expert &old = layer.experts[static_cast<size_t>(slot.expert)];
+    if (!old.guessed || old.call == work.call || !work.reader.drop(slot.pending)) continue;
+    old.slot = -1, old.guessed = false, slot.expert = -1;
+    work.counts.missing--, work.counts.guessed--, work.counts.dropped++;
+  }
+
   work.counts.taken += experts.size();
   for (size_t i = 0; i < experts.size(); i++) {
     const auto each = static_cast<size_t>(experts[i]);
     Work::Expert &expert = layer.experts[each];
-    const bool missing = expert.slot < 0;
-    if (missing) expert.slot = work.free_slot(layer);
-    const auto index = static_cast<size_t>(expert.slot);
-    const size_t at = layer.begin + index * slot_bytes(layer.file);
-    places[i] = Work::places(layer.file, at, experts[i]);
-    if (!missing) continue;
-
-    layer.asked.push_back(expert.slot);
-    Work::Slot &slot = layer.slots[index];
-    if (slot.expert >= 0) layer.experts[static_cast<size_t>(slot.expert)].slot = -1;
-    slot.expert = experts[i];
-    work.fetch(layer, experts[i], at, slot.pending);
+    work.counts.right += expert.guessed;
+    expert.guessed = false;
+    bool there = expert.slot >= 0;
+    if (!there) {
+      int slot = work.free_slot(layer);
+      for (size_t s = 0; slot < 0; s++) {  // only after wrong guesses for a smaller step
+        if (layer.experts[static_cast<size_t>(layer.slots[s].expert)].call == work.call) continue;
+        Reader::wait(layer.slots[s].pending, 0);
+        slot = work.free_slot(layer);
+      }
+      work.put(layer, experts[i], slot, true);
+    } else if (const Work::Slot &slot = layer.slots[static_cast<size_t>(expert.slot)]; !slot.good()) {
+      there = false;  // a guess is still on its way, or could not be read and gets another try
+      if (slot.quiet()) {
+        work.put(layer, experts[i], expert.slot, true);
+      } else {
+        work.hurry(layer, experts[i]);
+      }
+    }
+    if (!there) layer.asked.push_back(expert.slot);
+    places[i] = Work::places(layer.file, layer.begin + static_cast<size_t>(expert.slot) * slot_bytes(layer.file),
+                             experts[i]);
   }
 }
 
@@ -281,12 +366,12 @@ void Store::Work::read_on() {
         expert.slot = static_cast<int>(own - layer.slots.begin());
         own->expert = sweep.next;
         fetch(layer, sweep.next, layer.begin + static_cast<size_t>(expert.slot) * slot_bytes(layer.file),
-              own->pending);
+              own->pending, sweep.begun);
       } else if (spare != spares.end()) {
         expert.spare = static_cast<int>(spare - spares.begin());
         spare->expert = sweep.next, spare->layer = number;
         fetch(layer, sweep.next, spare_begin + static_cast<size_t>(expert.spare) * spare_bytes,
-              spare->pending);
+              spare->pending, sweep.begun);
       } else if (sweep.begun && make_room(layer)) {
         sweep.next--;  // once more
       } else {
@@ -299,13 +384,35 @@ void Store::Work::read_on() {
 
 void Store::Work::release(Layer &layer, int number) {
   Expert &expert = layer.experts[static_cast<size_t>(number)];
-  if (expert.slot >= 0) layer.slots[static_cast<size_t>(expert.slot)].expert = -1;
-  if (expert.spare >= 0) spares[static_cast<size_t>(expert.spare)].expert = -1;
-  expert.slot = expert.spare = -1;
+  const auto empty = [&](Slot &slot) {
+    slot.expert = -1;
+    if (slot.quiet() || !reader.drop(slot.pending)) return;
+    counts.missing--, counts.dropped++;
+    if (expert.guessed) counts.guessed--;
+  };
+  if (expert.slot >= 0) empty(layer.slots[static_cast<size_t>(expert.slot)]);
+  if (expert.spare >= 0) empty(spares[static_cast<size_t>(expert.spare)]);
+  expert.slot = expert.spare = -1, expert.guessed = false;
 }
 
 // Some spare slots may hold experts that have left, but wait for a slot of the layer. If they fill
 // all of them, an expert that comes later gives its slot away, and will be read once more.
+void Store::Work::hurry(const Layer &layer, int number) {
+  const Expert &expert = layer.experts[static_cast<size_t>(number)];
+  const auto rush = [&](const Slot &slot, size_t begin) {
+    if (slot.quiet()) return;
+    for (const size_t to : places(layer.file, begin, number)) reader.hurry(memory + to);
+  };
+  if (expert.slot >= 0) {
+    const auto slot = static_cast<size_t>(expert.slot);
+    rush(layer.slots[slot], layer.begin + slot * slot_bytes(layer.file));
+  }
+  if (expert.spare >= 0) {
+    const auto spare = static_cast<size_t>(expert.spare);
+    rush(spares[spare], spare_begin + spare * spare_bytes);
+  }
+}
+
 bool Store::Work::make_room(Layer &layer) {
   const Sweep &sweep = layer.sweep;
   if (settle(layer) == 0) return false;
@@ -380,6 +487,10 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   // nobody would look again whether it arrives.
   std::vector<int> known;
   for (size_t e = 0; e < uses.size(); e++) {
+    if (const int slot = layer.experts[e].slot; slot >= 0) {
+      const Work::Slot &its = layer.slots[static_cast<size_t>(slot)];
+      if (its.quiet() && !its.good()) work.release(layer, static_cast<int>(e));  // a lost guess
+    }
     for (const int step : uses[e]) {
       Work::use(layer.experts[e], layer.step + 1 + static_cast<uint64_t>(step), work.half_life);
     }
@@ -398,6 +509,8 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   for (size_t i = 0; i < stay; i++) sweep.keep[static_cast<size_t>(known[i])] = 1;
   for (size_t e = 0; e < uses.size(); e++) {
     if (!sweep.needed[e] && !sweep.keep[e]) work.release(layer, static_cast<int>(e));
+    if (sweep.needed[e]) work.hurry(layer, static_cast<int>(e));
+    layer.experts[e].guessed = false;
   }
   if (sweep.open == 0) work.finish(number);
   work.read_on();

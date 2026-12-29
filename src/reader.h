@@ -27,6 +27,7 @@ class Reader {
   struct Setup {
     int threads = 8;
     size_t largest = 1 << 20;  // bytes that one thread asks the SSD for at once
+    int patient = 8;           // threads that may work on pieces that are not urgent
   };
 
   Reader(const std::string &path, Setup setup);  // throws std::runtime_error
@@ -39,6 +40,10 @@ class Reader {
 
   // Makes a piece urgent that was not, if no thread has begun it. Harmless otherwise.
   void hurry(const char *to);
+
+  // Forgets all pieces that pending counts, if none of them was urgent and no thread has begun one.
+  // Says whether it did. Then nothing is left, and the bytes in memory are the old ones.
+  bool drop(Pending &pending);
 
   // Waits until none is left, without sleeping for the first spin_us. Returns false if one failed.
   static bool wait(Pending &pending, int spin_us);

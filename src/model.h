@@ -31,6 +31,7 @@ class Weights {
   std::unique_ptr<Reader> reader;
   std::unique_ptr<Store> store;  // null if all experts are there; else at() does not know them
   size_t store_start = 0;        // in the memory
+  size_t zeros = 0;              // in the memory: a matrix for experts that are not there
 
  private:
   std::map<std::string, size_t> places_;

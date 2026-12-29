@@ -96,6 +96,7 @@ struct Reader::Work {
   std::condition_variable wake;
   Jobs urgent, later;
   Jobs going;  // no part of these is left to begin
+  int patient = 0;  // threads that work on pieces that are not urgent
   bool stop = false;
 };
 
@@ -108,9 +109,12 @@ void Reader::Work::finish_if_done(Jobs::iterator job) {
 void Reader::Work::run(char *own) {
   std::unique_lock lock(mutex);
   for (;;) {
-    wake.wait(lock, [&] { return stop || !urgent.empty() || !later.empty(); });
+    // The SSD divides its time among all reads. So only a few are for later, or urgent ones would crawl.
+    const auto may_wait = [&] { return !later.empty() && patient < setup.patient; };
+    wake.wait(lock, [&] { return stop || !urgent.empty() || may_wait(); });
     if (stop) return;
-    Jobs &queue = urgent.empty() ? later : urgent;
+    const bool is_urgent = !urgent.empty();
+    Jobs &queue = is_urgent ? urgent : later;
     const auto job = queue.begin();
     const uint64_t offset = job->piece.offset + job->given;
     char *const to = job->piece.to + job->given;
@@ -122,13 +126,16 @@ void Reader::Work::run(char *own) {
     }
     job->given += bytes;
     job->busy++;
+    patient += !is_urgent;
     if (job->given == job->piece.bytes) going.splice(going.end(), queue, job);
+    if (!urgent.empty() || may_wait()) wake.notify_one();  // nobody may have been free to begin it
     lock.unlock();
     const bool good = fetch(file, offset, bytes, to, own);
     if (good) bytes_read.fetch_add(bytes, std::memory_order_relaxed);
     lock.lock();
     if (!good) job->pending->failed.store(true, std::memory_order_relaxed);
     job->busy--;
+    patient -= !is_urgent;
     finish_if_done(job);
   }
 }
@@ -153,7 +160,7 @@ Reader::Work::~Work() {
 }
 
 Reader::Reader(const std::string &path, Setup setup) : work_(std::make_unique<Work>()) {
-  if (setup.threads < 1 || setup.largest < 1 || setup.largest > kLargest) {
+  if (setup.threads < 1 || setup.patient < 1 || setup.largest < 1 || setup.largest > kLargest) {
     throw std::runtime_error("a reader needs threads, and parts of 1 byte to 1 GB");
   }
   Work &work = *work_;
@@ -203,7 +210,20 @@ void Reader::hurry(const char *to) {
   const auto job = std::find_if(later.begin(), later.end(), [&](const Work::Job &each) {
     return each.piece.to == to && each.given == 0;
   });
-  if (job != later.end()) work_->urgent.splice(work_->urgent.end(), later, job);
+  if (job == later.end()) return;
+  work_->urgent.splice(work_->urgent.end(), later, job);
+  work_->wake.notify_one();
+}
+
+bool Reader::drop(Pending &pending) {
+  const std::lock_guard lock(work_->mutex);
+  Work::Jobs &later = work_->later;
+  const auto mine = [&](const Work::Job &each) { return each.pending == &pending && each.given == 0; };
+  const auto count = std::count_if(later.begin(), later.end(), mine);
+  if (count == 0 || count != pending.left.load(std::memory_order_relaxed)) return false;
+  later.remove_if(mine);
+  for (auto i = count; i > 0; i--) take_off(pending);
+  return true;
 }
 
 bool Reader::wait(Pending &pending, int spin_us) {

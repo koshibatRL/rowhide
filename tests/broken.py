@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -773,7 +774,11 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
                 with path.open("r+b") as file:
                     file.truncate(len(data) // 2)
                 fcntl.flock(lock, fcntl.LOCK_UN)
+                # Once it has loaded the model it has the GPU for itself, and has no excuse.
+                watch = threading.Timer(60 if sign == "loaded in" else 900, p.kill)
+                watch.start()
                 said = p.stderr.read().replace(str(path), "MODEL").strip()
+                watch.cancel()
         if p.returncode != 1 or reason not in said:
             yield (
                 f'the file loses its end after "{sign}", while the engine {name}',
