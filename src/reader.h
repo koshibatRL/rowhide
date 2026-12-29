@@ -27,7 +27,7 @@ class Reader {
   struct Setup {
     int threads = 8;
     size_t largest = 1 << 20;  // bytes that one thread asks the SSD for at once
-    int patient = 8;           // threads that may work on pieces that are not urgent
+    int patient = 3;           // threads that may work on pieces that are not urgent
   };
 
   Reader(const std::string &path, Setup setup);  // throws std::runtime_error
