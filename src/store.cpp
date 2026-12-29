@@ -59,6 +59,7 @@ struct Store::Work {
     bool quiet() const { return pending.left.load(std::memory_order_acquire) == 0; }
     bool open() const { return expert < 0 && quiet(); }
     bool good() const { return expert >= 0 && quiet() && !pending.failed.load(std::memory_order_relaxed); }
+    bool lost() const { return quiet() && pending.failed.load(std::memory_order_relaxed); }
   };
   // What a layer has to do in a sweep
   struct Sweep {
@@ -357,7 +358,7 @@ void Store::Work::read_on() {
     Sweep &sweep = layer.sweep;
     for (; static_cast<size_t>(sweep.next) < layer.experts.size(); sweep.next++) {
       Expert &expert = layer.experts[static_cast<size_t>(sweep.next)];
-      if (expert.slot >= 0) continue;
+      if (expert.slot >= 0 || expert.spare >= 0) continue;
       if (sweep.begun && !sweep.needed[static_cast<size_t>(sweep.next)]) continue;
       const auto open = [](const Slot &slot) { return slot.open(); };
       const auto own = std::find_if(layer.slots.begin(), layer.slots.end(), open);
@@ -487,9 +488,11 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   // nobody would look again whether it arrives.
   std::vector<int> known;
   for (size_t e = 0; e < uses.size(); e++) {
-    if (const int slot = layer.experts[e].slot; slot >= 0) {
-      const Work::Slot &its = layer.slots[static_cast<size_t>(slot)];
-      if (its.quiet() && !its.good()) work.release(layer, static_cast<int>(e));  // a lost guess
+    const Work::Expert &expert = layer.experts[e];
+    if ((expert.slot >= 0 && layer.slots[static_cast<size_t>(expert.slot)].lost()) ||
+        (expert.spare >= 0 && work.spares[static_cast<size_t>(expert.spare)].lost())) {
+      work.release(layer, static_cast<int>(e));  // and look at it again, as it may only have been a guess
+      sweep.next = std::min(sweep.next, static_cast<int>(e));
     }
     for (const int step : uses[e]) {
       Work::use(layer.experts[e], layer.step + 1 + static_cast<uint64_t>(step), work.half_life);

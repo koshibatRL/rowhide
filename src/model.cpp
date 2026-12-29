@@ -572,7 +572,7 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
     for (const Run &run : runs) {
       for (size_t done = 0; done < run.bytes; done += kPiece) {
         reader->read({run.offset + done, std::min(kPiece, run.bytes - done),
-                      memory.data + run.to + done}, pending, false);
+                      memory.data + run.to + done}, pending, true);
       }
     }
   } catch (...) {

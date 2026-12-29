@@ -1,15 +1,20 @@
-// Does Gpu keep the order of the steps, and notice what Metal does not say by itself?
+// Does Gpu keep the order of the steps, and notice what Metal does not say by itself? And does it
+// matter to attention what the cache holds after the text?
 //
 // What it does when the GPU fails is not tested: on an M2 Pro, the GPU ignores wrong addresses, and
 // a kernel that never ends would stop the display as well.
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "gpu.h"
+#include "shared.h"
 
 using rowhide::Gpu;
 using rowhide::Kernel;
@@ -80,9 +85,61 @@ void test_order_and_limits() {
   assert(!refusal([&] { gpu.allocate(gpu.most_memory() + (1 << 20)); }).empty());
 }
 
+// While the GPU runs ahead without some experts, a token may leave anything in its row of the cache,
+// and then the same token comes once more. The rows after it have no meaning, either.
+void test_old_rows(int width) {
+  constexpr int kHeads = 4, kSharedBy = 2, kRows = 80;
+  const auto numbers = static_cast<size_t>(width);
+  const size_t row = kHeads / kSharedBy * numbers;
+  constexpr int16_t kNsg = 16;
+  Gpu gpu;
+  // queries, keys, values, results and turns are floats, the cache are halves
+  enum { Q, K, V, TO, TURNS, KEYS, VALUES, COUNT };
+  Memory parts[COUNT];
+  for (Memory &each : parts) each = gpu.allocate(kRows * row * sizeof(float));
+  std::mt19937_64 random(3);
+  std::normal_distribution<float> normal;
+  for (const int part : {Q, K, V, TURNS}) {
+    auto *to = reinterpret_cast<float *>(parts[part].data);
+    for (size_t i = 0; i < kRows * row; i++) to[i] = normal(random);
+  }
+  Step step;
+  step.kernel = gpu.kernel("attend_" + std::to_string(width),
+                           {{AS_NSG, kNsg}, {AS_GATE, false}, {AS_QK, false}, {AS_NEIGHBORS, false}});
+  for (const int part : {Q, K, V, KEYS, VALUES, Q, Q, TO, TURNS}) {
+    step.places[step.n_places++] = {parts[part].id, 0};
+  }
+  step.groups_x = kHeads / 2;
+  step.threads = kNsg * 32;
+  step.group_memory = static_cast<uint32_t>((4 * width + kNsg * 2 * (2 + width))) * sizeof(float);
+  for (const int at : {0, 1, 2, 3, 4, 5, 6, 7, 31, 62, 63, 64, 65}) {
+    std::vector<char> first;
+    for (const float old : {0.0f, std::numeric_limits<float>::infinity(), std::nanf("")}) {
+      std::mt19937_64 same(static_cast<uint64_t>(at));
+      for (const int part : {KEYS, VALUES}) {
+        auto *to = reinterpret_cast<_Float16 *>(parts[part].data);
+        for (size_t i = 0; i < kRows * row; i++) {
+          to[i] = static_cast<_Float16>(i < static_cast<size_t>(at) * row ? normal(same) : old);
+        }
+      }
+      step.set_numbers(Attend{kHeads, kSharedBy, at, static_cast<int>(row),
+                              1 / std::sqrt(static_cast<float>(width)), 1e-6f});
+      gpu.wait(gpu.submit(std::vector{step}));
+      const size_t bytes = kHeads * numbers * sizeof(float);
+      const std::vector<char> now(parts[TO].data, parts[TO].data + bytes);
+      if (first.empty()) first = now;
+      assert(now == first);
+      for (size_t i = 0; i < kHeads * numbers; i++) {
+        assert(std::isfinite(reinterpret_cast<const float *>(parts[TO].data)[i]));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_order_and_limits();
+  test_old_rows(64), test_old_rows(128);
   std::printf("gpu: ok\n");
 }

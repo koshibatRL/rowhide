@@ -165,11 +165,14 @@ def gguf(model: Model) -> bytes:
 KINDS = ("lfm2moe", "minicpm5_moe", "qwen3moe", "qwen3", "llama")
 
 
-def tiny(kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32) -> Model:
+def tiny(
+    kind: str, width: int = WIDTH, align: int = ALIGN, experts: int = 32, layers: int = 0
+) -> Model:
     """A small model of one of the KINDS, with all the parts of a real one."""
     lfm, minicpm, llama = (kind == name for name in ("lfm2moe", "minicpm5_moe", "llama"))
     has_experts = kind.endswith("moe")
-    layers, used, head = (4, 4, 64) if lfm else (3, 16 if minicpm else 8, 64 if llama else 128)
+    used, head = (4, 64) if lfm else (16 if minicpm else 8, 64 if llama else 128)
+    layers = 4 if lfm else layers or 3
     heads = width // head if lfm or llama else HEADS
     heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
     settings: dict[str, Value] = {

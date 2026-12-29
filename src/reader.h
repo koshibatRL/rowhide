@@ -42,7 +42,7 @@ class Reader {
   void hurry(const char *to);
 
   // Forgets all pieces that pending counts, if none of them was urgent and no thread has begun one.
-  // Says whether it did. Then nothing is left, and the bytes in memory are the old ones.
+  // Says whether it did. Then nothing is left, and nobody writes into the memory any more.
   bool drop(Pending &pending);
 
   // Waits until none is left, without sleeping for the first spin_us. Returns false if one failed.

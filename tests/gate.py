@@ -149,7 +149,7 @@ MUTANTS = [
         "chosen[i].down == unit(i, 2), right[i] = true;",
         "model.cpp",
         "writing",
-        NONE,
+        (*NONE, "a step has to wait for the one before"),
     ),
     Mutant(
         "the layer is not finished again",
@@ -171,8 +171,7 @@ MUTANTS = [
         "old rows that are infinite",
         "F(j0 + r >= args.at ? new_v : vv[r])",
         "F(j0 + r == args.at ? new_v : vv[r])",
-        test="writing",
-        says=NONE,
+        test="build/test_gpu",
     ),
     Mutant(
         "a slot that a guess still fills",
@@ -240,8 +239,29 @@ MUTANTS = [
     ),
     Mutant(
         "a lost guess in a sweep",
-        "if (its.quiet() && !its.good()) work.release",
-        "if (its.quiet() && !its.good() && false) work.release",
+        "layer.slots[static_cast<size_t>(expert.slot)].lost()",
+        "false",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "what a sweep read ahead is lost",
+        "work.spares[static_cast<size_t>(expert.spare)].lost()",
+        "false",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "nobody looks at a lost guess again",
+        "sweep.next = std::min(sweep.next, static_cast<int>(e));",
+        "",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "a sweep reads twice",
+        "if (expert.slot >= 0 || expert.spare >= 0) continue;",
+        "if (expert.slot >= 0) continue;",
         "store.cpp",
         "build/test_store",
     ),
@@ -1023,7 +1043,7 @@ def tiny_cases(folder: Path) -> list[Case]:
         "minicpm5_moe": tiny("minicpm5_moe", experts=160),
         "no good expert": tiny("minicpm5_moe", experts=24),
         "wide": tiny("lfm2moe", width=1280),
-        "qwen3moe": tiny("qwen3moe"),
+        "qwen3moe": tiny("qwen3moe", layers=10),  # more than the GPU runs ahead
         "qwen3": tiny("qwen3"),
         "llama": tiny("llama"),
     }

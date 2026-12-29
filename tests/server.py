@@ -465,7 +465,8 @@ def test_start(path: Path) -> None:
 
 
 def test_lost_end(model: Model) -> None:
-    """The SSD fails while the model reads a question. The next question must not notice it."""
+    """The SSD fails while the model reads a question, or while it writes the answer. The next
+    question must not notice it."""
     many = tiny(model.kind, experts=160)
     with tempfile.TemporaryDirectory() as place:
         path = Path(place) / "shorter.gguf"
@@ -482,6 +483,22 @@ def test_lost_end(model: Model) -> None:
                 with path.open("r+b") as file:
                     file.write(data)
                 assert said(ask(port, good, max_tokens=5)) == text
+            lost = 0
+            for i in range(20):
+                body = {"messages": [user(f"Is {i} a number?")], "max_tokens": 400, "stream": True}
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                head = {"Content-Type": "application/json"}
+                connection.request("POST", "/v1/chat/completions", json.dumps(body), head)
+                answer = connection.getresponse()
+                assert b'"delta"' in answer.readline()  # it has begun
+                with path.open("r+b") as file:
+                    file.truncate(len(data) // 3)
+                lost += b"cannot read" in answer.read()
+                connection.close()
+                with path.open("r+b") as file:
+                    file.write(data)
+                assert said(ask(port, good, max_tokens=5)) == text
+            assert lost > 10, lost  # an answer may end before
 
 
 def test_shelf(model: Model) -> None:

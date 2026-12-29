@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -92,6 +93,14 @@ bool refuses(const std::function<void()> &what) {
     return true;
   }
   return false;
+}
+
+// Until a reader with one thread is done with all it got before.
+void settle(Reader &one) {
+  alignas(kBlock) char to[kBlock];
+  Pending pending;
+  one.read({0, 32, to}, pending, false);
+  assert(Reader::wait(pending, 0));
 }
 
 // What the header says, with all scores computed anew in every step.
@@ -559,10 +568,10 @@ void test_slots_in_use() {
 // a step finds a slot for each of its experts whatever has been guessed before.
 void test_guesses() {
   std::mt19937_64 random(7);
-  Reader reader(path, {4, 1 << 20});
+  Reader reader(path, {4, 1 << 20}), one(path, {1, 1 << 20});
   uint64_t dropped = 0;
   for (const int slots : {1, 3, 4, 6, 9, kExperts}) {
-    const Arena arena({kExperts, slots});
+    const Arena arena({kExperts, slots, 16, 3});  // with spares for the sweeps below
     Store store(reader, layers, {kExperts, slots}, arena.begin());
     Store::Place place;
     const auto held = [&](int layer) {
@@ -575,9 +584,9 @@ void test_guesses() {
       assert(all.size() <= static_cast<size_t>(slots));
       return all;
     };
-    const auto settle = [&](int layer, const Names &guess) {  // until the good guesses are there
+    const auto arrive = [&](int layer, const Names &guess) {  // the good ones
       for (const int each : guess) {
-        for (int i = 0; i < 2000 && !store.has(layer, each, place); i++) usleep(5);
+        for (int i = 0; i < 1000000 && !store.has(layer, each, place); i++) usleep(5);
       }
     };
     uint64_t right = 0;
@@ -603,7 +612,7 @@ void test_guesses() {
         }
         assert(asked == std::min(read.size(), static_cast<size_t>(slots) - used));
         read.resize(asked);  // the first ones
-        settle(layer, read);
+        arrive(layer, read);
         const std::set<int> now = held(layer);
         for (const int each : read) assert(now.contains(each));
         for (const int each : guess) assert(!before.contains(each) || now.contains(each));
@@ -643,12 +652,12 @@ void test_guesses() {
     // a sweep takes over what has been guessed, also what could not be read
     if (slots < 4) continue;
     for (int i = 0; i < 40; i++) {
-      Store sweeping(reader, layers, {kExperts, slots, 16, 3}, arena.begin());
+      Store sweeping(one, layers, {kExperts, slots, 16, 3}, arena.begin());
       const int layer = kLayers - 1;
       const Names lost = {kFirstCut, kExperts - 1};
-      cut(i % 2 == 0);
+      cut(i % 4 == 0);
       sweeping.prepare(layer, i % 4 < 2 ? lost : random_names(random, 2, i));
-      if (i % 4 < 2) usleep(2000);  // time enough to fail
+      if (i % 4 < 2) settle(one);  // so that it has failed
       cut(false);
       if (i % 8 == 0) {  // a step asks for them again, else a sweep
         std::vector<Store::Place> places(2);
@@ -670,6 +679,48 @@ void test_guesses() {
     }
   }
   assert(dropped > 0);  // several hundred usually, fewer if the computer is busy
+}
+
+// If what is only read ahead for a sweep fails, the sweep asks for it once more. Only if that fails,
+// too, it is over.
+void test_lost_ahead() {
+  const int layer = kLayers - 1;
+  const std::vector<Names> uses(kExperts, Names{0});
+  Reader one(path, {1, 1 << 20});
+  // the ones that get lost in slots of the layer, and in spare ones
+  for (const Store::Setup setup : {Store::Setup{kExperts, kExperts, 16, 3}, {kExperts, 3, 16, kExperts}}) {
+    const Arena arena(setup);
+    for (const bool guessed : {true, false}) {
+      for (const bool again : {true, false}) {
+        Store store(one, layers, setup, arena.begin());
+        cut(true);
+        if (guessed) store.prepare(layer, Names{kFirstCut, kFirstCut + 1});
+        if (!guessed) store.expect(layer);
+        settle(one);
+        const uint64_t failed = guessed ? store.counts().guessed : kExperts - kFirstCut;
+        assert(failed > 0);
+        if (again) cut(false);
+        if (guessed) store.expect(layer);
+        store.begin(layer, 1, uses);
+        bool lost = false;
+        for (int each = 0; each < kExperts && !lost; each++) {
+          Store::Place place;
+          const time_t start = time(nullptr);
+          lost = refuses([&] {
+            while (!store.there(layer, each, place)) assert(time(nullptr) < start + 20);
+          });
+          if (lost) break;
+          assert(arena.holds(place, layer, each));
+          store.leave(layer, each);
+        }
+        assert(lost != again);
+        assert(!again || store.counts().missing == kExperts + failed);  // no others twice
+        store.stop();
+        if (!again) cut(false);
+      }
+    }
+    arena.check_guards();
+  }
 }
 
 // What a guess may push out, step by step.
@@ -793,7 +844,8 @@ void test_take_and_destructor() {
 void test_fill() {
   constexpr int kSlots = 5;
   int steps = 0, sweeps = 0;  // that came before the SSD had begun any of their layer
-  for (int round = 0; round < 24; round++) {
+  const auto seen = [&] { return steps > 0 && sweeps > 0; };
+  for (int round = 0; round < 24 || (round < 1000 && !seen()); round++) {
     const Store::Setup setup{kExperts, kSlots, 16, 3};
     const Arena arena(setup);
     Reader reader(path, {round % 2 == 0 ? 1 : 4, kBlock});
@@ -847,7 +899,7 @@ void test_fill() {
     }
     arena.check_guards();
   }
-  assert(steps > 0 && sweeps > 0);
+  assert(seen());
 }
 
 void test_setups() {
@@ -884,6 +936,7 @@ int main() {
   test_examples();
   test_guess_examples();
   test_guesses();
+  test_lost_ahead();
   test_sweeps();
   test_stop();
   test_ahead();
