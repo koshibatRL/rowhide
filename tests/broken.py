@@ -724,6 +724,29 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         yield "tokens, with a closed output", "ends as if all were well"
 
 
+def half_tidy(folder: Path) -> Iterator[tuple[str, str]]:
+    """After `rowhide tidy` was stopped, a part of the file may be missing: nothing else may use it
+    before the next one is done. tests/test_pieces.cpp shows that it brings the part back."""
+    path, copy = folder / "half.gguf", folder / "half.gguf.tidy"
+    path.write_bytes(gguf(tiny("lfm2moe")))
+    copy.touch()
+    write: list[str | Path] = [ENGINE, "write", path, folder / "tokens", "5"]
+    for command, code, wanted in (
+        (write, 1, "rowhide tidy is not done with this file"),
+        ([ENGINE, "tidy", folder / "none.gguf"], 1, "cannot open"),
+        ([ENGINE, "tidy", path], 0, " pieces, before "),
+        (write, 0, "tokens"),
+    ):
+        answer = ask(command)
+        if answer.code != code or wanted not in answer.out + answer.error:
+            yield (
+                f"{command[1]} after a tidy that was stopped",
+                f"has code {answer.code} and says {answer.error.strip()!r}",
+            )
+    if copy.exists():
+        yield "tidy", "leaves its copy there"
+
+
 def wrong_shares(folder: Path) -> Iterator[tuple[str, str]]:
     """Which share of the experts stays in the memory if nobody says it. A longer text needs memory,
     too: that was forgotten once, and macOS would have ended the program."""
@@ -829,7 +852,7 @@ def main() -> int:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
         others = [
             each
-            for find in (wrong_commands, wrong_shares, lost_ends)
+            for find in (wrong_commands, half_tidy, wrong_shares, lost_ends)
             if some in find.__name__
             for each in find(folder)
         ]

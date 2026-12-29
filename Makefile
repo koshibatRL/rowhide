@@ -2,7 +2,7 @@
 OUT = build
 FLAGS = -std=c++20 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Isrc
 LINK = -framework Foundation -framework Metal -framework IOKit -framework CoreFoundation -framework CoreGraphics -framework Accelerate
-PARTS = $(patsubst %,$(OUT)/%.o,json gguf unicode tokenizer reader store shelf watch gpu kernels model cores batch talk server compare trials)
+PARTS = $(patsubst %,$(OUT)/%.o,pieces json gguf unicode tokenizer reader store shelf watch gpu kernels model cores batch talk server compare trials)
 
 all: $(OUT)/rowhide
 
@@ -29,6 +29,7 @@ $(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o
 	clang++ $(FLAGS) -O3 $^ -o $@
 
 # each test needs only the parts that it tests
+$(OUT)/test_pieces: $(OUT)/pieces.o
 $(OUT)/test_json: $(OUT)/json.o
 $(OUT)/test_gguf: $(OUT)/gguf.o
 $(OUT)/test_tokenizer: $(OUT)/tokenizer.o $(OUT)/unicode.o $(OUT)/gguf.o
