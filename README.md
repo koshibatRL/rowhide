@@ -81,7 +81,7 @@ Rowhide always picks the most likely token, unless you set a `--temperature`. `a
 
 - **Two models only:** LFM2.5-8B-A1B and [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF), both as Q4_K_M files. There's code for Qwen3 and Llama models, but I've only tried it with tiny ones made of random numbers, and Llama's chat format is still missing.
 - **Writing gets slower after a long text.** With MiniCPM5 and all experts in memory, a new token takes about 11 ms after a short text, but 15 ms after 8,000 tokens. llama.cpp slows down as well there, from 15 to 21 ms.
-- **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so.
+- **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so. Only top-p is accepted at temperature 0, where it changes nothing.
 - **One answer at a time.** Other requests wait.
 - **One Mac tested,** an M2 Pro with 16 GB.
 
@@ -93,7 +93,7 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 
 llama.cpp reads 512 tokens at a time unless you change it. I let it read the whole text at once, because that was faster.
 
-`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). The figure shows version `a238e88`. The times for reading and for LFM2.5 are from `6464d07`. With the current version, I measured only two things, both with MiniCPM5: the speed after 8,000 tokens, and, with three questions, how fast it writes compared with the version published before it, `4ad2644`.
+`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). The figure shows version `a238e88`. The times for reading and for LFM2.5 are from `6464d07`. With the current version, I measured only two speeds, both with MiniCPM5: the speed after 8,000 tokens, and, with three questions, how fast it writes compared with the version published before it, `4ad2644`.
 
 ## Does it calculate correctly?
 
