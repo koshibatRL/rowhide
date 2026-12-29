@@ -1151,7 +1151,11 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
     parser.add_argument("--mutants", action="store_true")
-    parser.add_argument("--only", default="", help="mutants with this in their name or file")
+    parser.add_argument(
+        "--only",
+        default="",
+        help="mutants with this in their name or file, or small models with this name",
+    )
     parser.add_argument("--all", action="store_true", help="check each token, not only some")
     parser.add_argument("models", nargs="*", type=Path)
     options = parser.parse_args()
@@ -1160,6 +1164,9 @@ def main() -> int:
         folder = Path(name)
         cases = [real_case(model) for model in options.models] or tiny_cases(folder)
         if not options.mutants:
+            cases = [case for case in cases if options.only in ("", case.model.stem)]
+            if not cases:
+                raise RuntimeError("no such model")
             good = all([passes(case, folder, options.all) for case in cases])
         else:
             missed = []
