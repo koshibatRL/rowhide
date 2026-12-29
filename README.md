@@ -1,6 +1,6 @@
 # Rowhide
 
-Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. With MiniCPM5 on my M2 Pro, it writes answers 1.4 to 1.9 times as fast as llama.cpp. So far it runs two models, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
+Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. With MiniCPM5 on my M2 Pro, it writes answers 1.4 to 2 times as fast as llama.cpp. So far it runs two models, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
 
 It's made for mixture-of-experts models. Such a model consists mostly of *experts*, small networks of which each token uses only a few. In MiniCPM5, it's 16 of the 160 experts in a layer. The others can wait on the SSD.
 
@@ -9,23 +9,21 @@ It's made for mixture-of-experts models. Such a model consists mostly of *expert
     <source media="(prefers-color-scheme: dark) and (min-width: 1160px)" srcset="docs/speed-dark.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark-narrow.svg">
     <source media="(max-width: 1159px)" srcset="docs/speed-light-narrow.svg">
-    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer with MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro. With all experts in memory, Rowhide uses 9.2 GB: llama.cpp 67.8, Rowhide 105.1, 1.6 times as fast. With half of them in memory and half on the SSD, 5.1 GB: llama.cpp 11.2, Rowhide 22.5, 2.0 times as fast. With a quarter in memory and the rest on the SSD, 3.0 GB: llama.cpp 7.5, Rowhide 10.7, 1.4 times as fast.">
+    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer with MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro. With all experts in memory, Rowhide uses 9.2 GB: llama.cpp 67.7, Rowhide 105.1, 1.6 times as fast. With half of them in memory and half on the SSD, 5.3 GB: llama.cpp 11.3, Rowhide 23.0, 2.0 times as fast. With a quarter in memory and the rest on the SSD, 3.2 GB: llama.cpp 7.5, Rowhide 10.6, 1.4 times as fast.">
   </picture>
 </p>
 
-The figure is from an earlier version. The current one writes about 6% slower with half of the experts in memory, because it uses a little more memory and then has to wait longer for the GPU to start each layer. So in that row, it should be 1.9 times as fast as llama.cpp, not 2.0. I calculated that from the 6% and didn't run llama.cpp again. In the other two rows, I found no difference.
-
-In the lower two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. If a model fits into memory, that's always fastest. The SSD helps when it doesn't fit, or when other programs need the memory. MiniCPM5 would fit into my 16&nbsp;GB. I limited the memory on purpose, and I haven't run a model yet that is too large for it.
+In the lower two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. With three quarters of them in memory, which isn't in the figure, it wrote 24 tokens per second and Rowhide 46. If a model fits into memory, that's always fastest. The SSD helps when it doesn't fit, or when other programs need the memory. MiniCPM5 would fit into my 16&nbsp;GB. I limited the memory on purpose, and I haven't run a model yet that is too large for it.
 
 The figure is only about writing the answer. Before that, the model has to read the question, and with a long text that takes a while, too. These are the seconds for 2,048 tokens:
 
 | Experts in memory | llama.cpp | Rowhide |
 |---|---|---|
-| all | 3.1 | 2.9 |
+| all | 3.0 | 3.0 |
 | half | 4.3 | 3.0 |
-| a quarter | 4.8 | 3.0 |
+| a quarter | 4.8 | 3.1 |
 
-With 512 tokens, Rowhide's lead is smaller. And right after the program has started, it can be slower: with half of the experts in memory, the first text of 512 tokens took Rowhide 2.7 seconds and llama.cpp 1.9. I haven't compared the time for reading more than 2,048 tokens.
+With short texts, Rowhide is sometimes the slower one. The first text after the program has started takes longer than the others. When that text had 512 tokens and half of the experts were in memory, Rowhide needed 2.8 seconds and llama.cpp 1.9. With all experts in memory, it was 0.9 and 0.8. I haven't compared the time for reading more than 2,048 tokens.
 
 ## Why it's faster
 
@@ -41,7 +39,7 @@ With half of the experts on the SSD, most of the time goes into waiting for it. 
 
 You need an Apple silicon Mac and the Xcode command line tools (`xcode-select --install`). It should work from macOS 15 on, but I've only tested 27.
 
-This downloads [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF), the smaller model, not the one in the figure. The file is 5.2&nbsp;GB, and the model has a license of its own. Rowhide gains less with this model: it writes 1.25 to 1.45 times as fast as llama.cpp.
+This downloads [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF), the smaller model, not the one in the figure. The file is 5.2&nbsp;GB, and the model has a license of its own. Rowhide gains less with this model: it writes 1.2 to 1.45 times as fast as llama.cpp.
 
 ```bash
 git clone https://github.com/koshibatRL/rowhide
@@ -93,7 +91,7 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 
 llama.cpp reads 512 tokens at a time unless you change it. I let it read the whole text at once, because that was faster.
 
-`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). The figure shows version `a238e88`. The times for reading and for LFM2.5 are from `6464d07`. With the current version, I measured only two speeds, both with MiniCPM5: the speed after 8,000 tokens, and, with three questions, how fast it writes compared with the version published before it, `4ad2644`.
+`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). Only the times after 8,000 tokens aren't there. They are from one or two runs of a slightly older version, and written down in the [log](docs/log.md).
 
 ## Does it calculate correctly?
 
