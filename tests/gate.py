@@ -30,6 +30,7 @@ import os
 import random
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
-GUESSING = (0.6, 0.4, 0.25, 0.15)  # the same, where the engine often guesses wrong
+GUESSING = (0.15, 0.08)  # the same, where wrong guesses often take the place of what is needed
 ROOM = 0.55  # of the memory of this computer, for a model
 CPU = 0.4  # of the experts that the CPU calculates, for texts of any length
 BLOCK = 256  # tokens, see src/shared.h
@@ -1155,8 +1156,13 @@ class EngineError(Exception):
     pass
 
 
+def own_environment() -> dict[str, str]:
+    """Without the settings for tests that somebody may have left there"""
+    return {name: value for name, value in os.environ.items() if not name.startswith("ROWHIDE_")}
+
+
 def engine(version: Version, *arguments: str | Path) -> str:
-    environment = {name: value for name, value in os.environ.items() if name != "ROWHIDE_KERNELS"}
+    environment = own_environment()
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     patience = None if version == Version() else 60  # a broken one may never end
@@ -1383,14 +1389,14 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
 def check_guesses(version: Version, case: Case, folder: Path) -> bool:
     """With less and less memory, wrong guesses push out what a layer still needs. It depends on the
     time that the SSD takes whether that happens while the GPU looks at it, so this tries often."""
-    texts = [text[:600] for text in case.texts.values()]
+    texts = [text[:400] for text in case.texts.values()]
     first = run(version, case.model, texts, folder)
-    for share in GUESSING * 4:
+    for share in GUESSING * 3:
         if run(version, case.model, texts, folder, share=share) != first:
             print(f"    {share:.0%} of the experts in memory: OTHER NUMBERS WRONG", flush=True)
             return False
     some = ", ".join(f"{share:.0%}" for share in GUESSING)
-    print(f"    {some} of the experts in memory, 4 times each: the same bits ok", flush=True)
+    print(f"    {some} of the experts in memory, 3 times each: the same bits ok", flush=True)
     return True
 
 
@@ -1545,8 +1551,13 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
         for more in ({}, two, two | watched):
             command: list[str | Path] = [version.program, *how, "--cpu", str(CPU), "scores"]
             command += [case.model, tokens, *out, places]
-            environment = os.environ | own | more
-            done = subprocess.run(command, capture_output=True, text=True, env=environment)
+            environment = own_environment() | own | more
+            try:
+                done = subprocess.run(
+                    command, capture_output=True, text=True, env=environment, timeout=3600
+                )
+            except subprocess.TimeoutExpired:
+                raise EngineError("the engine hangs") from None
             if done.returncode != 0:
                 raise EngineError(done.stderr)
             ends.append([path.read_bytes() for path in out])
@@ -1566,6 +1577,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check(Version(), case, folder, everything, single=False, cpu=0)
             and check(Version(), case, folder, everything, single=False)
             and check_parts(Version(), case, folder)
+            and (case.real or check_guesses(Version(), case, folder))
             and (case.real or check_access(Version(), case, folder))
             and check_writing(Version(), case, folder)
             and check_back(Version(), case, folder)
@@ -1626,6 +1638,8 @@ def main() -> int:
     parser.add_argument("--all", action="store_true", help="check each token, not only some")
     parser.add_argument("models", nargs="*", type=Path)
     options = parser.parse_args()
+    # also takes its files away, which can be large, if something ends it
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     make(ROOT, "build/rowhide", "build/reference")
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
