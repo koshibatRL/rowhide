@@ -55,8 +55,9 @@ class Store {
   void prepare(int layer, std::span<const int> experts);
 
   // The next step of a layer needs these experts, each named once. Tells where they are or will be,
-  // and asks the reader for those that are missing. Never waits for the SSD. They stay there until
-  // the next prepare() or take() for the same layer, which only comes after wait().
+  // and asks the reader for those that are missing. Waits for the SSD only if it still writes into all
+  // slots that could be free, because of wrong guesses. They stay there until the next prepare() or
+  // take() for the same layer, which only comes after wait().
   // A missing expert takes an empty slot of the layer, or else that of the expert with the lowest
   // score among all layers with equally large ones, but not of one that must stay, and not the last
   // slot of another layer. The score is the number of steps of its layer that named it, where a step
@@ -95,7 +96,8 @@ class Store {
 
   size_t spares() const;
 
-  // Ends the sweep, wherever it is. The store forgets what is not in the slot of a layer.
+  // Ends the sweep, wherever it is. The store forgets what is not in the slot of a layer. Layers that
+  // had not begun count its steps too, as ones that named nothing.
   void stop();
 
   struct Counts {

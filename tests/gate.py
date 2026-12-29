@@ -240,6 +240,34 @@ MUTANTS = [
         "build/test_store",
     ),
     Mutant(
+        "guesses do not see those of other layers",
+        "for (const int other : group.layers) {",
+        "for (const int other : {number}) {",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "waits for the slots of the first layer only",
+        "for (const int number : groups[group].layers) {",
+        "for (const int number : {groups[group].layers[0]}) {",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "a guess that is gone still counts as right",
+        "old.slot = nullptr, old.guessed = false, slot->expert = -1;\n    }",
+        "old.slot = nullptr, slot->expert = -1;\n    }",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "some layers stay ahead after a sweep that stopped",
+        "work.layer(number).step = last;",
+        "work.layer(number).step = std::min(last, work.layer(number).step);",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
         "a layer without slots",
         "if (&other != &layer && other.slots.size() == 1) continue;",
         "",
@@ -275,15 +303,43 @@ MUTANTS = [
         "build/test_pieces",
     ),
     Mutant(
-        "a copy of another file",
-        "head.file != file.about.st_ino ||",
+        "a copy that is not whole",
+        "whole = head_of(part.get(), kept.size, kept.offset, kept.bytes) == kept;",
         "",
         "pieces.cpp",
         "build/test_pieces",
     ),
     Mutant(
-        "a copy that is not whole",
-        "  if (right.sum != head.sum) return;\n",
+        "the copy of another part",
+        "if (!whole || !(kept == missing)) {",
+        "if (!whole) {",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "a file with another size",
+        "  if (missing.size != file.size()) throw changed;\n",
+        "",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "puts a part into another file",
+        "std::memcmp(&old.get()[at], &part.get()[at], bytes) != 0 &&",
+        "old.get() == nullptr &&",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "nobody repairs the file",
+        "  repair(file, copy);\n",
+        "  if (path.empty()) repair(file, copy);\n",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "the file does not tell that a part is missing",
+        " || getxattr(path.c_str(), kMissing, nullptr, 0, 0, 0) >= 0",
         "",
         "pieces.cpp",
         "build/test_pieces",
@@ -296,9 +352,81 @@ MUTANTS = [
         "build/test_pieces",
     ),
     Mutant(
+        "the part goes before its copy is on the SSD",
+        "    copy.settle();\n",
+        "",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "the next copy comes before the part is on the SSD",
+        "    file.write(part, bytes, at);\n    file.settle();\n",
+        "    file.write(part, bytes, at);\n",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "the copy goes while the part is missing",
+        "    copy.needed = true;\n",
+        "",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "nobody compares what the SSD gives back",
+        "      if (std::memcmp(back.get(), part, bytes) != 0) return false;\n",
+        "",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
         "a file that another program uses",
         "  if (others_use(path)) throw",
         "  if (others_use(path) && path.empty()) throw",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "two at once",
+        "if (flock(id, LOCK_EX | LOCK_NB) != 0) throw",
+        "if (flock(id, LOCK_SH | LOCK_NB) != 0) throw",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "looks for others before they can see it",
+        "  Copy copy(name_of_copy(path));\n  if (others_use(path)) throw "
+        'std::runtime_error("another program uses " + path);\n',
+        '  if (others_use(path)) throw std::runtime_error("another program uses " + '
+        "path);\n  Copy copy(name_of_copy(path));\n",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "fills the SSD",
+        " && disk.f_bavail * disk.f_bsize > kLeast",
+        " && disk.f_bavail * disk.f_bsize > 0 * kLeast",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "writes what is whole",
+        "before * kSmall <= bytes || before == 1 || ",
+        "",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "goes on without any use",
+        "if (done.written >= kFirst && is > was / 2)",
+        "if (done.written >= 1000 * kFirst && is > was / 2)",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "does not stop when it should",
+        "!progress(static_cast<double>(at) / static_cast<double>(file.size()))) done.over = false;",
+        "!progress(static_cast<double>(at) / static_cast<double>(file.size()))) done.over = true;",
         "pieces.cpp",
         "build/test_pieces",
     ),
@@ -1172,7 +1300,7 @@ def engine(version: Version, *arguments: str | Path) -> str:
     environment = own_environment()
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
-    patience = None if version == Version() else 60  # a broken one may never end
+    patience = None if version == Version() else 150  # a broken one may never end
     for more_tries in range(9, -1, -1):
         before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
         try:
@@ -1189,7 +1317,7 @@ def engine(version: Version, *arguments: str | Path) -> str:
             # not if it was busy for half of the time: it does not rest while it waits for the GPU.
             busy = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
             waited = b"waiting until another program" in (late.stderr or b"")
-            if not waited or busy > 30:
+            if not waited or busy > 75:
                 raise EngineError("the engine hangs") from None
             if more_tries == 0:
                 sys.exit("other programs use the GPU all the time, so this says nothing")

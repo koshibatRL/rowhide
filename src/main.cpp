@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -252,14 +253,19 @@ void warn_of_pieces(const Gguf &file, double share) {
                scattered * 100, file.path().c_str());
 }
 
+volatile std::sig_atomic_t stopped = 0;
+
 void put_together(const std::string &path) {
   const bool seen = isatty(STDERR_FILENO) != 0;
+  // Ctrl-C ends it when the part that it is at is done.
+  std::signal(SIGINT, [](int) { stopped = 1; });
   const rowhide::Tidied done = rowhide::tidy(path, [&](double part) {
-    if (seen) std::fprintf(stderr, "\r%3.0f%%", part * 100);
+    if (seen && stopped == 0) std::fprintf(stderr, "\r%3.0f%%", part * 100);
+    return stopped == 0;
   });
   if (seen) std::fprintf(stderr, "\r    \r");
   std::printf("%zu pieces, before %zu\n", done.after, done.before);
-  if (!done.over) {
+  if (!done.over && stopped == 0) {
     std::printf("macOS finds no larger places for the rest. With more free space on the SSD, try again.\n");
   }
 }
@@ -309,11 +315,14 @@ int run(int argc, char **argv) {
     put_together(argv[2]);
     return 0;
   }
-  if (rowhide::is_half_tidy(argv[2])) {
+  const auto check_pieces = [&] {
+    if (!rowhide::is_half_tidy(argv[2])) return;
     throw std::runtime_error(std::string("rowhide tidy is not done with this file, or was stopped. ") +
                              "If it does not run any more, start it again: rowhide tidy \"" + argv[2] + "\"");
-  }
+  };
+  check_pieces();
   const Gguf file(argv[2]);
+  check_pieces();  // it may have begun just now, see tidy()
   if (what == "share") {
     std::printf("%.2f\n", choose_share(Needs(file, options.context), number(argv[3]), INFINITY));
     return 0;

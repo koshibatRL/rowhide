@@ -1,14 +1,21 @@
-// Makes a file that lies in many pieces, and puts them together: also if that is killed at any time.
+// Makes a file that lies in many pieces, and puts them together: also if that ends before any of its
+// steps, if the computer loses its power, or if somebody has changed the file since then.
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <csignal>
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <numeric>
@@ -22,55 +29,185 @@
 
 namespace {
 
-constexpr size_t kStep = 16384, kSteps = 1600, kSize = kSteps * kStep + 12345;  // a little over 3 parts
+constexpr size_t kStep = 16384, kPart = 16 * kStep, kSize = 3 * kPart + 12345;
+constexpr const char *kMark = "rowhide.tidy";
 std::string path = temporary("test_pieces");
 std::vector<char> truth;
 
-bool refuses(const std::function<void()> &what) {
-  try {
-    what();
-  } catch (const std::runtime_error &) {
-    return true;
-  }
-  return false;
+// What tidy() asks the system to do goes through the functions below, which take the place of those
+// of macOS.
+struct Op {
+  enum Kind { kWrite, kHole, kMark, kUnmark, kSettle, kUnlink } kind;
+  bool copy;  // or the file itself
+  uint64_t offset = 0;
+  std::vector<char> data;
+};
+std::vector<Op> ops;
+off_t all_pieces = 0;  // if not 0, the pieces of all files seem to have this many bytes
+size_t die_before = SIZE_MAX;  // this one of the ops
+bool noting = false;
+bool quick = false;  // leaves out what takes most of the time: settling, and the look at all processes
+bool no_holes = false, no_places = false, full = false, spoil = false;  // what goes wrong
+
+template <typename F> F *real(const char *name) {
+  static_assert(std::is_function_v<F>);
+  return reinterpret_cast<F *>(dlsym(RTLD_NEXT, name));
 }
 
-std::vector<char> now() {
-  std::vector<char> all(kSize + 1);
-  const int file = open(path.c_str(), O_RDONLY);
+void note(Op::Kind kind, int file, uint64_t offset = 0, std::vector<char> data = {}) {
+  if (!noting) return;
+  if (ops.size() == die_before) kill(getpid(), SIGKILL);
+  char name[PATH_MAX];
+  const bool known = file >= 0 && real<int(int, int, ...)>("fcntl")(file, F_GETPATH, name) == 0;
+  ops.push_back({kind, !known || std::string(name).ends_with(".tidy"), offset, std::move(data)});
+}
+
+}  // namespace
+
+extern "C" {
+ssize_t pwrite(int file, const void *from, size_t bytes, off_t offset) {
+  const auto *const data = static_cast<const char *>(from);
+  note(Op::kWrite, file, static_cast<uint64_t>(offset), {data, data + bytes});
+  std::vector<char> wrong(data, data + bytes);
+  if (spoil && !ops.back().copy) wrong[bytes / 2] ^= 1, spoil = false, from = wrong.data();
+  return real<ssize_t(int, const void *, size_t, off_t)>("pwrite")(file, from, bytes, offset);
+}
+int fcntl(int file, int what, ...) {
+  va_list more;
+  va_start(more, what);
+  void *const with = va_arg(more, void *);
+  va_end(more);
+  if ((what == F_PUNCHHOLE && no_holes) || (what == F_LOG2PHYS_EXT && no_places)) return errno = ENOTSUP, -1;
+  if (what == F_PUNCHHOLE) {
+    const auto *const hole = static_cast<const fpunchhole_t *>(with);
+    note(Op::kHole, file, static_cast<uint64_t>(hole->fp_offset),
+         std::vector<char>(static_cast<size_t>(hole->fp_length)));
+  }
+  if (what == F_FULLFSYNC) {
+    note(Op::kSettle, file);
+    if (quick) return 0;
+  }
+  if (what == F_LOG2PHYS_EXT && all_pieces > 0) {
+    auto *const place = static_cast<log2phys *>(with);
+    place->l2p_devoffset = 3 * place->l2p_devoffset;  // so that no two are neighbors
+    place->l2p_contigbytes = std::min(place->l2p_contigbytes, all_pieces - place->l2p_devoffset / 3 % all_pieces);
+    return 0;
+  }
+  return real<int(int, int, ...)>("fcntl")(file, what, with);
+}
+int fsetxattr(int file, const char *name, const void *value, size_t bytes, uint32_t at, int how) {
+  const auto *const data = static_cast<const char *>(value);
+  note(Op::kMark, file, 0, {data, data + bytes});
+  return real<int(int, const char *, const void *, size_t, uint32_t, int)>("fsetxattr")(file, name, value, bytes, at, how);
+}
+int fremovexattr(int file, const char *name, int how) {
+  note(Op::kUnmark, file);
+  return real<int(int, const char *, int)>("fremovexattr")(file, name, how);
+}
+int unlink(const char *name) {
+  note(Op::kUnlink, -1);
+  return real<int(const char *)>("unlink")(name);
+}
+int fstatfs(int, struct statfs *disk) {
+  *disk = {};
+  disk->f_bsize = 4096, disk->f_bavail = full ? 1000 : 1000 << 20;
+  return 0;
+}
+int proc_listpidspath(uint32_t type, uint32_t kind, const char *name, uint32_t how, void *to, int bytes) {
+  // Whoever opens the file from now on can see that something is going on.
+  assert(!noting || rowhide::is_half_tidy(name));
+  if (quick) return 0;
+  return real<int(uint32_t, uint32_t, const char *, uint32_t, void *, int)>("proc_listpidspath")(type, kind, name, how,
+                                                                                                to, bytes);
+}
+}
+
+namespace {
+
+std::string why(const std::function<void()> &what) {
+  try {
+    what();
+  } catch (const std::runtime_error &error) {
+    return error.what();
+  }
+  return "";
+}
+
+rowhide::Tidied tidy(const std::string &name = path) {
+  rowhide::Tidied done;
+  const std::string said = why([&] { done = rowhide::tidy(name, {}, kPart); });
+  if (!said.empty()) printf("says '%s'\n", said.c_str());
+  assert(said.empty());
+  return done;
+}
+
+bool refuses(const std::string &reason, const std::string &name = path) {
+  const std::string said = why([&] { rowhide::tidy(name, {}, kPart); });
+  if (said.find(reason) == std::string::npos) printf("says '%s' instead of '%s'\n", said.c_str(), reason.c_str());
+  return (said.find(reason) != std::string::npos);
+}
+
+std::vector<char> now(const std::string &name = path) {
+  const int file = open(name.c_str(), O_RDONLY);
   assert(file >= 0);
-  assert(pread(file, all.data(), all.size(), 0) == static_cast<ssize_t>(kSize));  // not longer, either
+  std::vector<char> all(static_cast<size_t>(lseek(file, 0, SEEK_END)));
+  assert(pread(file, all.data(), all.size(), 0) == static_cast<ssize_t>(all.size()));
   close(file);
-  all.pop_back();
   return all;
 }
 
+// The same file, if it is there
+void put(const std::string &name, const std::vector<char> &data) {
+  const int file = open(name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  assert(file >= 0 && write(file, data.data(), data.size()) == static_cast<ssize_t>(data.size()));
+  close(file);
+}
+
+void mark(const std::vector<char> &value) {
+  if (value.empty()) {
+    removexattr(path.c_str(), kMark, 0);
+  } else {
+    assert(setxattr(path.c_str(), kMark, value.data(), value.size(), 0, 0) == 0);
+  }
+}
+
+const std::string copy_of(const std::string &name = path) { return name + ".tidy"; }
+bool is_there(const std::string &name) { return access(name.c_str(), F_OK) == 0; }
+bool is_clean() { return !rowhide::is_half_tidy(path) && !is_there(copy_of()); }
+
 // What comes later in the file gets a place before. Then neighbors in the file are none on the SSD.
-void scatter() {
+void scatter(size_t size = kSize) {
   static std::mt19937_64 random(1);
-  std::vector<size_t> order(kSteps + 1);
+  std::vector<size_t> order((size + kStep - 1) / kStep);
   std::iota(order.begin(), order.end(), 0);
   std::shuffle(order.begin(), order.end(), random);
-  const int file = open(path.c_str(), O_RDWR | O_TRUNC);
-  assert(file >= 0 && fcntl(file, F_NOCACHE, 1) == 0 && ftruncate(file, kSize) == 0);
+  const int file = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+  assert(file >= 0 && fcntl(file, F_NOCACHE, 1) == 0 && ftruncate(file, static_cast<off_t>(size)) == 0);
   for (const size_t i : order) {
-    const size_t bytes = std::min(kStep, kSize - i * kStep);
-    assert(pwrite(file, &truth[i * kStep], bytes, static_cast<off_t>(i * kStep)) == static_cast<ssize_t>(bytes));
+    const size_t bytes = std::min(kStep, size - i * kStep);
+    const auto at = static_cast<off_t>(i * kStep);
+    assert(pwrite(file, &truth[i * kStep], bytes, at) == static_cast<ssize_t>(bytes));
   }
   assert(fsync(file) == 0);
   close(file);
 }
 
+// With the real size of the parts
 void test_tidy() {
-  scatter();
+  constexpr size_t kWhole = 8 << 20;
+  scatter(truth.size());
   assert(rowhide::scattered(path) == 1);
   struct stat old, young;
   assert(stat(path.c_str(), &old) == 0);
   usleep(20'000);
   double last = -1;
-  const rowhide::Tidied done = rowhide::tidy(path, [&](double part) { assert(part > last && part < 1), last = part; });
-  assert(now() == truth && !rowhide::is_half_tidy(path));
-  assert(done.over && done.written == 3 && done.before > 1000);
+  const rowhide::Tidied done = rowhide::tidy(path, [&](double part) {
+    assert(part > last && part < 1);
+    last = part;
+    return true;
+  });
+  assert(now() == truth && is_clean());
+  assert(done.over && done.written == truth.size() / kWhole && done.before > truth.size() / kStep / 2);
   assert(done.after < done.before / 2);
   assert(stat(path.c_str(), &young) == 0 && young.st_ino == old.st_ino);
   assert(young.st_mtimespec.tv_sec == old.st_mtimespec.tv_sec);
@@ -80,128 +217,246 @@ void test_tidy() {
   assert(again.before == done.after && again.written <= done.written && now() == truth);
 }
 
-// Starts tidy() and kills it after some time.
-void kill_after(useconds_t time) {
+// What is not scattered stays as it is, and so does the rest if there is no use, or no time.
+void test_when_not_to() {
   scatter();
-  const pid_t child = fork();
-  if (child == 0) {
-    rowhide::tidy(path);
-    _exit(0);
-  }
-  usleep(time);
-  kill(child, SIGKILL);
-  assert(waitpid(child, nullptr, 0) == child);
+  no_places = true;
+  assert(refuses("cannot see the pieces") && is_clean() && rowhide::scattered(path) == 0);
+  no_places = false, no_holes = true;
+  assert(refuses("cannot write anew") && is_clean() && now() == std::vector(truth.begin(), truth.begin() + kSize));
+  no_holes = false, full = true;
+  rowhide::Tidied done = tidy();
+  assert(done.written == 0 && !done.over && done.before == done.after && is_clean());
+  full = false;
+  int calls = 0;
+  done = rowhide::tidy(path, [&](double) { return calls++ == 0; }, kPart);
+  assert(done.written == 1 && !done.over && is_clean());
+  done = tidy();
+  assert(done.over && done.written >= 2);
+  scatter(12 * kPart), all_pieces = 1 << 20;  // nothing to do
+  done = tidy();
+  assert(done.written == 0 && done.over && done.before == 12 && done.after == 12);
+  all_pieces = 4096;  // it stays like that, whatever tidy() does
+  done = tidy();
+  assert(done.written == 8 && !done.over && done.before == done.after && done.before == 12 * kPart / 4096);
+  all_pieces = 0;
+  assert(!why([] { rowhide::tidy(path, {}, 4096); }).empty() && !why([] { rowhide::tidy(path, {}, 0); }).empty());
+  assert(refuses("cannot open", path + ".none") && !is_there(copy_of(path + ".none")));
+  assert(!why([] { rowhide::scattered(path + ".none"); }).empty());
+  assert(!rowhide::is_half_tidy(path + ".none"));
 }
 
 void test_kill() {
-  std::mt19937_64 random(2);
-  int half = 0;
-  for (int i = 0; i < 20; i++) {
-    kill_after(static_cast<useconds_t>(random() % 150'000));
-    half += rowhide::is_half_tidy(path);
-    assert(rowhide::is_half_tidy(path) || now() == truth);
-    rowhide::tidy(path);
-    assert(now() == truth && !rowhide::is_half_tidy(path));
+  scatter(), ops.clear(), noting = true, tidy(), noting = false;
+  const size_t count = ops.size();
+  assert(count > 3 * 4);
+  int missing = 0;
+  for (size_t end = 0; end < count; end++) {
+    scatter();
+    const pid_t child = fork();
+    if (child == 0) {
+      ops.clear(), noting = true, die_before = end;
+      tidy();
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+    const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
+    const bool whole = now() == wanted;
+    missing += !whole;
+    assert(whole || rowhide::is_half_tidy(path));
+    tidy();
+    assert(now() == wanted && is_clean());
   }
-  assert(half > 3);
+  assert(missing == 3);
 }
 
-// The worst moment: a part is not in the file any more. Then only a copy that is whole and belongs to
-// this file may get into it.
-void test_missing_part() {
-  const std::string name = path + ".tidy";
-  constexpr size_t kPart = 8 << 20, kHead = 16384;
-  std::vector<char> copy(kHead + kPart);
-  uint64_t offset = 0;
-  for (int tries = 0;; tries++) {
-    assert(tries < 100);
-    kill_after(static_cast<useconds_t>(20'000 + tries * 5'000));
-    const int file = open(name.c_str(), O_RDONLY);
-    if (file < 0) continue;
-    const ssize_t bytes = read(file, copy.data(), copy.size());
-    close(file);
-    std::memcpy(&offset, &copy[24], sizeof(offset));
-    if (bytes == static_cast<ssize_t>(copy.size()) && offset % kPart == 0 && offset + kPart <= kSize &&
-        std::equal(copy.begin() + kHead, copy.end(), truth.begin() + static_cast<std::ptrdiff_t>(offset))) {
-      break;
+// Whatever happens before the last time that a file is settled is on the SSD. Of what comes after it,
+// any blocks of the data can be there, and the other changes up to any of them.
+void test_power_loss() {
+  const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
+  scatter(), ops.clear(), noting = true, tidy(), noting = false;
+  const std::vector<Op> all = ops;
+  std::mt19937_64 random(9);
+  int missing = 0;
+  for (size_t end = 0; end <= all.size(); end++) {
+    size_t settled[2] = {0, 0};
+    bool in_danger = false;
+    for (size_t i = 0; i < end; i++) {
+      if (all[i].kind == Op::kSettle) settled[all[i].copy] = i + 1;
+      in_danger = all[i].kind == Op::kHole || (in_danger && settled[0] != i + 1);
+    }
+    for (int draw = 0; draw < (in_danger ? 16 : 4); draw++) {
+      std::vector<char> file = wanted, copy, value;
+      bool exists = false;
+      size_t until[2] = {end, end};
+      for (const int copies : {0, 1}) {
+        if (random() % 2 == 0) until[copies] = settled[copies] + random() % (end - settled[copies] + 1);
+      }
+      const uint64_t odds = random() % 5;
+      for (size_t i = 0; i < end; i++) {
+        const Op &op = all[i];
+        const bool safe = i < settled[op.copy], ordered = i < until[op.copy];
+        std::vector<char> &to = op.copy ? copy : file;
+        if (op.copy && (safe || ordered)) exists = op.kind != Op::kUnlink;
+        if (op.kind == Op::kUnlink && ordered) copy.clear();
+        if (op.kind == Op::kMark && ordered) value = op.data;
+        if (op.kind == Op::kUnmark && ordered) value.clear();
+        if (op.kind == Op::kHole && ordered) std::fill_n(&to[op.offset], op.data.size(), 0);
+        if (op.kind != Op::kWrite) continue;
+        if (op.copy) to.resize(std::max<size_t>(to.size(), op.offset + op.data.size()));
+        for (size_t at = 0; at < op.data.size(); at += 4096) {
+          if (!safe && random() % 4 < odds) continue;
+          std::memcpy(&to[op.offset + at], &op.data[at], std::min<size_t>(4096, op.data.size() - at));
+        }
+      }
+      const auto lose_power = [&] {
+        put(path, file), mark(value);
+        real<int(const char *)>("unlink")(copy_of().c_str());
+        if (exists) put(copy_of(), copy);
+      };
+      lose_power();
+      if (file != wanted) {
+        missing++;
+        assert(rowhide::is_half_tidy(path));
+      }
+      tidy();
+      assert(now() == wanted && is_clean());
+      if (file == wanted) continue;
+      // The attribute may have got lost, if both files have been on another disk since then.
+      value.clear(), lose_power(), tidy();
+      assert(now() == wanted && is_clean());
     }
   }
-  int file = open(path.c_str(), O_RDWR);
-  fpunchhole_t hole{0, 0, static_cast<off_t>(offset), kPart};
-  assert(file >= 0 && fcntl(file, F_PUNCHHOLE, &hole) == 0);
-  close(file);
-  const std::vector<char> broken = now();
-  assert(broken != truth);
-  const auto put = [&](size_t bytes) {
-    const int to = open(name.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    assert(to >= 0 && write(to, copy.data(), bytes) == static_cast<ssize_t>(bytes));
-    close(to);
-  };
-  // the kind, the file, its size, the place, the bytes, the sum, and two of the bytes themselves
-  for (const size_t change : std::vector<size_t>{0, 8, 16, 24, 32, 40, kHead, copy.size() - 1}) {
-    copy[change] ^= 1;
-    put(copy.size());
-    rowhide::tidy(path);
-    assert(now() == broken && !rowhide::is_half_tidy(path));
-    copy[change] ^= 1;
-  }
-  for (const size_t bytes : {size_t{0}, size_t{100}, kHead, copy.size() - 1}) {
-    put(bytes);
-    rowhide::tidy(path);
-    assert(now() == broken);
-  }
-  put(copy.size());
-  rowhide::tidy(path);
-  assert(now() == truth && !rowhide::is_half_tidy(path));
-  // a new file with the same name and size
-  put(copy.size());
-  const std::vector<char> other(truth.rbegin(), truth.rend());
-  const std::string next = path + ".next";
-  file = open(next.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  assert(write(file, other.data(), kSize) == static_cast<ssize_t>(kSize));
-  close(file);
-  assert(rename(next.c_str(), path.c_str()) == 0);
-  rowhide::tidy(path);
-  assert(now() == other);
+  assert(missing > 20);
 }
 
-void test_others() {
-  int ready[2], over[2];
-  assert(pipe(ready) == 0 && pipe(over) == 0);
-  const pid_t child = fork();
-  if (child == 0) {
-    close(over[1]);  // so that it also ends if this test does
-    char c = 0;
-    const int file = open(path.c_str(), O_RDONLY);
-    if (file < 0 || write(ready[1], &c, 1) != 1 || read(over[0], &c, 1) != 1) _exit(1);
-    _exit(0);
+// A part is missing, and somebody has done something with the files.
+void test_changes() {
+  const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
+  scatter(), ops.clear(), noting = true, tidy(), noting = false;
+  const auto hole = std::find_if(ops.begin(), ops.end(), [](const Op &op) { return op.kind == Op::kHole; });
+  assert(hole != ops.end() && hole[-1].kind == Op::kMark && hole[-3].kind == Op::kWrite && hole[-3].copy);
+  const std::vector<char> value = hole[-1].data, copy = hole[-3].data;
+  std::vector<char> broken = wanted;
+  std::fill_n(&broken[hole->offset], hole->data.size(), 0);
+  const auto start = [&] { put(path, broken), mark(value), put(copy_of(), copy); };
+
+  start(), tidy();
+  assert(now() == wanted && is_clean());
+  // the copy is not there any more, or not as it was: any byte of its head, or of the part
+  start(), assert(unlink(copy_of().c_str()) == 0);
+  assert(refuses("Put it back there") && now() == broken && rowhide::is_half_tidy(path));
+  put(copy_of(), copy), tidy();
+  assert(now() == wanted && is_clean());
+  std::vector<size_t> places(64);
+  std::iota(places.begin(), places.end(), 0);
+  places.push_back(kStep), places.push_back(copy.size() - 1);
+  for (const size_t change : places) {
+    std::vector<char> other = copy;
+    other[change] ^= 1;
+    start(), put(copy_of(), other);
+    assert(refuses("Put it back there") && now() == broken && now(copy_of()) == other);
+    assert(rowhide::is_half_tidy(path));
   }
-  char c = 0;
-  assert(read(ready[0], &c, 1) == 1);
-  assert(refuses([] { rowhide::tidy(path); }) && !rowhide::is_half_tidy(path));
-  assert(write(over[1], &c, 1) == 1 && waitpid(child, nullptr, 0) == child);
-  rowhide::tidy(path);
-  assert(refuses([] { rowhide::tidy(path + ".none"); }) && refuses([] { rowhide::scattered(path + ".none"); }));
-  assert(!rowhide::is_half_tidy(path + ".none"));
+  for (const size_t bytes : {size_t{0}, size_t{100}, kStep, copy.size() - 1}) {
+    start(), put(copy_of(), {copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(bytes)});
+    assert(refuses("Put it back there") && now() == broken && rowhide::is_half_tidy(path));
+  }
+  {  // that of another part
+    const auto next = std::find_if(hole + 1, ops.end(), [](const Op &op) { return op.kind == Op::kHole; });
+    assert(next != ops.end() && next[-3].kind == Op::kWrite && next[-3].copy);
+    start(), put(copy_of(), next[-3].data);
+    assert(refuses("Put it back there") && now() == broken && rowhide::is_half_tidy(path));
+  }
+  {  // It was stopped while it wrote the copy: a new part, but still the old place.
+    std::vector<char> other = copy;
+    const uint64_t place = hole->offset + kStep;
+    std::memcpy(&other[16], &place, sizeof(place));
+    start(), put(path, wanted), mark({}), put(copy_of(), other), tidy();
+    assert(now() == wanted && is_clean());
+  }
+  // another file under the same name, also with the same size
+  std::vector<char> next(truth.rbegin(), truth.rbegin() + kSize), longer = next, shorter = next;
+  longer.push_back(1), shorter.resize(100'000);
+  for (const std::vector<char> &other : {next, longer, shorter}) {
+    for (const bool marked : {true, false}) {
+      start(), put(path, other), mark(marked ? value : std::vector<char>());
+      assert(refuses("is not the file any more") && now() == other && now(copy_of()) == copy);
+      // It says what to do.
+      assert(unlink(copy_of().c_str()) == 0);
+      if (marked) assert(refuses("") && now() == other), mark({});
+      tidy();
+      assert(now() == other && is_clean());
+    }
+  }
+  // another name of the same file
+  start();
+  const std::string link = path + ".link";
+  assert(::link(path.c_str(), link.c_str()) == 0 && rowhide::is_half_tidy(link));
+  assert(refuses("Put it back there", link) && now() == broken);
+  tidy();
+  assert(now() == wanted && !rowhide::is_half_tidy(link) && unlink(link.c_str()) == 0);
+  start(), assert(symlink(path.c_str(), link.c_str()) == 0 && rowhide::is_half_tidy(link));
+  tidy(link);
+  assert(now() == wanted && is_clean() && unlink(link.c_str()) == 0);
+  // what comes back from the SSD is not what was written
+  scatter(), ops.clear(), noting = true, spoil = true;
+  assert(refuses("does not give back") && now() != wanted && rowhide::is_half_tidy(path));
+  noting = false;
+  assert(refuses("is not the file any more"));  // a wrong byte is neither a hole nor right
+  assert(unlink(copy_of().c_str()) == 0);
+  mark({});
+}
+
+// Two at once, or another program that has the file open
+void test_others() {
+  scatter();
+  int ready[2], over[2];
+  for (const bool tidies : {true, false}) {
+    assert(pipe(ready) == 0 && pipe(over) == 0);
+    const pid_t child = fork();
+    if (child == 0) {
+      close(over[1]);  // so that it also ends if this test does
+      char c = 0;
+      const auto wait = [&] { return write(ready[1], &c, 1) == 1 && read(over[0], &c, 1) == 1; };
+      if (tidies) {
+        int calls = 0;
+        rowhide::tidy(path, [&](double) { return calls++ != 1 || wait(); }, kPart);
+      } else if (open(path.c_str(), O_RDONLY) < 0 || !wait()) {
+        _exit(1);
+      }
+      _exit(0);
+    }
+    char c = 0;
+    int status = 0;
+    assert(read(ready[0], &c, 1) == 1);
+    assert(refuses(tidies ? "already runs" : "another program") && is_there(copy_of()) == tidies);
+    assert(write(over[1], &c, 1) == 1 && waitpid(child, &status, 0) == child && status == 0);
+    assert(now() == std::vector(truth.begin(), truth.begin() + kSize) && is_clean());
+    for (const int end : {ready[0], ready[1], over[0], over[1]}) close(end);
+  }
 }
 
 }  // namespace
 
 int main() {
-  struct statfs disk;
-  if (statfs("/tmp", &disk) != 0 || disk.f_bavail * disk.f_bsize < size_t{3} << 30) {
-    puts("pieces: WRONG, there is too little space on the SSD for this test (3 GB)");
-    return 1;
-  }
   std::mt19937_64 random(0);
-  while (truth.size() < kSize) truth.push_back(static_cast<char>(random()));
+  while (truth.size() < (16 << 20) + 12345) truth.push_back(static_cast<char>(random()));
   const int file = mkstemp(path.data());
   assert(file >= 0);
   close(file);
-  std::signal(SIGABRT, [](int) { unlink(path.c_str()), unlink((path + ".tidy").c_str()); });
+  std::signal(SIGABRT, [](int) {
+    noting = false;
+    for (const char *const end : {"", ".tidy", ".link"}) unlink((path + end).c_str());
+  });
   test_tidy();
+  test_when_not_to();
   test_kill();
-  test_missing_part();
+  quick = true;
+  test_power_loss();
+  test_changes();
+  quick = false;
   test_others();
   unlink(path.c_str());
   puts("pieces: ok");

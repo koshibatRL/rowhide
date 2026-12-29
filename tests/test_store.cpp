@@ -1145,6 +1145,86 @@ void test_empty_slots() {
   for (const int each : {0, 1, 2, 3}) assert(store.has(2, each, place));
 }
 
+// The SSD has not begun with wrong guesses when the layer takes others. They leave empty slots, some of
+// them from the next layer, which needs that many.
+void test_dropped_guesses() {
+  std::vector<Experts> two(2);
+  for (size_t l = 0; l < 2; l++) two[l] = {{32 * l, 9000 + 32 * l - 8, 20000}, kBytes[0]};
+  constexpr size_t kBusy = 64;
+  const Store::Setup setup{kExperts, 4};
+  const size_t blocks = Store::bytes_needed(two, setup) / kBlock + 1;
+  const std::unique_ptr<char, decltype(&std::free)> room(
+      static_cast<char *>(std::aligned_alloc(kBlock, blocks * kBlock)), std::free);
+  const std::unique_ptr<char, decltype(&std::free)> other(
+      static_cast<char *>(std::aligned_alloc(kBlock, 1 << 20)), std::free);
+  assert(truth.size() <= 1 << 20);
+  int dropped = 0, all_busy = 0;
+  for (int i = 0; i < 40; i++) {
+    Reader reader(path, {1, 1 << 20});
+    Store store(reader, two, setup, room.get());
+    std::vector<Store::Place> places(4);
+    store.fill();
+    settle(reader);
+    Pending busy;
+    for (size_t n = 0; n < kBusy; n++) reader.read({0, truth.size() / 32 * 32, other.get()}, busy, false);
+    if (i % 2 == 0) {  // guesses for the next layer in all slots but one: the first one waits for them
+      const uint64_t before = store.counts().guessed;
+      for (int each = 4; each < kExperts; each++) store.prepare(1, Names{each});
+      const uint64_t after = store.counts().guessed - before;
+      // As many as a step of two needs stay free, whichever layers have the others.
+      store.prepare(0, Names{10, 11});
+      if (busy.left.load() > 0) assert(after == 7 && store.counts().guessed - before == 7), all_busy++;
+      assert(!refuses([&] { store.take(0, Names{4, 5, 6, 7}, places); }) && store.wait(0, 0));
+      assert(Reader::wait(busy, 0));
+      continue;
+    }
+    store.prepare(0, Names{8, 9, 10});
+    store.take(0, Names{2, 3, 4, 5}, places);
+    dropped += store.counts().dropped == 3;
+    assert(store.wait(0, 0));
+    assert(!refuses([&] { store.take(1, Names{4, 5, 6, 7}, places); }) && store.wait(1, 0));
+    Store::Place place;
+    for (const int each : {4, 5, 6, 7}) assert(store.has(1, each, place));
+    assert(Reader::wait(busy, 0));
+  }
+  assert(dropped > 0 && all_busy > 0);
+  // A guess that another layer has pushed out was not right, even if the layer needs it later.
+  Reader reader(path, {1, 1 << 20});
+  Store store(reader, two, setup, room.get());
+  std::vector<Store::Place> places(4);
+  store.fill();
+  settle(reader);
+  store.take(0, Names{8, 9, 10, 11}, places);  // in place of 0 and 1 of both
+  assert(store.wait(0, 0));
+  store.take(1, Names{0, 1, 2}, std::span(places).first(3));
+  assert(store.wait(1, 0) && store.counts().right == 1);
+}
+
+// After a sweep that only one of two layers has begun, equal uses count the same in both.
+void test_stopped_steps() {
+  std::vector<Experts> two(2);
+  for (size_t l = 0; l < 2; l++) two[l] = {{32 * l, 9000 + 32 * l - 8, 20000}, kBytes[0]};
+  Reader reader(path, {4, 1 << 20});
+  const Store::Setup setup{kExperts, 4, 16, 1};
+  const size_t blocks = Store::bytes_needed(two, setup) / kBlock + 1;
+  const std::unique_ptr<char, decltype(&std::free)> room(
+      static_cast<char *>(std::aligned_alloc(kBlock, blocks * kBlock)), std::free);
+  for (const int first : {0, 1}) {
+    Store store(reader, two, setup, room.get());
+    std::vector<Store::Place> places(4);
+    const auto take = [&](int layer, const Names &named) {
+      store.take(layer, named, std::span(places).first(named.size()));
+      assert(store.wait(layer, 0));
+    };
+    store.begin(first, 64, std::vector<Names>(kExperts));
+    store.stop();
+    take(0, {0, 1, 2, 3}), take(1, {0, 1, 2, 3}), take(0, {0}), take(1, {0});
+    take(0, {4}), take(0, {5});  // in place of 1 of the first layer, and then of the second
+    Store::Place place;
+    for (const int layer : {0, 1}) assert(!store.has(layer, 1, place) && store.has(layer, 2, place));
+  }
+}
+
 void test_setups() {
   Reader reader(path, {1, 1 << 20});
   const Arena arena({kExperts, kExperts});
@@ -1188,6 +1268,8 @@ int main() {
   test_shared_slots();
   test_guesses_wait();
   test_empty_slots();
+  test_dropped_guesses();
+  test_stopped_steps();
   test_random_steps();
   test_a_million_steps();
   test_take_and_destructor();

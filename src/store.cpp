@@ -602,6 +602,12 @@ void Store::stop() {
     if (slot.expert >= 0) work.release(work.layers[static_cast<size_t>(slot.layer)], slot.expert);
   }
   work.sweeps.clear();
+  // If only some of the layers have begun, their scores would stay ahead of the others for good.
+  for (const Work::Group &group : work.groups) {
+    uint64_t last = 0;
+    for (const int number : group.layers) last = std::max(last, work.layer(number).step);
+    for (const int number : group.layers) work.layer(number).step = last;
+  }
 }
 
 size_t Store::spares() const { return work_->spares.size(); }

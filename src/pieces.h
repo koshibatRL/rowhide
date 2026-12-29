@@ -15,15 +15,18 @@ double scattered(const std::string &path);
 
 struct Tidied {
   size_t before = 0, after = 0;  // pieces of the file
-  size_t written = 0;            // parts of 8 MB that it wrote again
-  bool over = true;              // if not, there was too little space on the SSD, or only in small pieces
+  size_t written = 0;            // parts that it wrote again
+  bool over = true;  // if not, there was too little space on the SSD, only in small pieces, or it had to stop
 };
 
-// The bytes stay the same. No other program may use the file meanwhile, and it throws
-// std::runtime_error if one has it open. Tells the progress from 0 to 1.
-// If the computer stops in the middle, a part may be missing, but there is a copy in another file next
-// to this one. Then tidy() has to run again before anybody reads the file.
-Tidied tidy(const std::string &path, const std::function<void(double)> &progress = {});
+// Writes those parts again. The bytes stay the same. Throws std::runtime_error if something goes wrong,
+// also if another program of the same user has the file open.
+// progress gets a number from 0 to 1, and returns whether to go on. The parts are smaller in tests.
+//
+// If the computer stops in the middle, one part of the file may be missing. The file has an attribute
+// then that says so, and there is a copy of the part in another file next to it. The next tidy() puts
+// it back. Nobody may read the file before.
+Tidied tidy(const std::string &path, const std::function<bool(double)> &progress = {}, size_t part = 8 << 20);
 bool is_half_tidy(const std::string &path);
 
 }  // namespace rowhide
