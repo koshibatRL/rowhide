@@ -1,5 +1,7 @@
 #include "batch.h"
 
+#include <sys/sysctl.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -12,6 +14,14 @@ constexpr int kStep = 16;       // a tile has 16, 32, 48 or 64 tokens
 constexpr int kManyTokens = 256;  // that need nearly all experts of a layer
 
 int whole(int count) { return (count + kStep - 1) / kStep * kStep; }
+
+// One less than there are: the thread that feeds the GPU needs one, too.
+int fast_cores() {
+  int count = 0;
+  size_t bytes = sizeof(count);
+  if (sysctlbyname("hw.perflevel0.physicalcpu", &count, &bytes, nullptr, 0) != 0) count = 4;
+  return std::max(1, count - 1);
+}
 
 }  // namespace
 
@@ -34,7 +44,7 @@ Batch::Batch(Model::Inside &model) : in(model) {
       {&scores, all_tokens * static_cast<size_t>(s.experts) * 4},
       {&chosen, all_tokens * MOST_CHOSEN * sizeof(Chosen)}, {&ids, all_tokens * MOST_CHOSEN * 4},
       {&half, std::max(most * hidden, kEntries * small) * 4}, {&results, kEntries * width * 4},
-      {&all, (all_tokens / TILE + 1) * sizeof(Tile)},
+      {&aside, all_tokens * width * 4}, {&all, (all_tokens / TILE + 1) * sizeof(Tile)},
       {&tiles, (all_tokens * parts / TILE + groups) * sizeof(Tile)},
       {&who, (all_tokens * parts + groups * kStep) * 4},
       {&begins, groups * (all_tokens + 1) * 4}, {&items, all_tokens * parts * sizeof(Item)}};
@@ -67,6 +77,10 @@ uint64_t Batch::submit() {
 }
 
 void Batch::let_go() {
+  if (!in.weights.store) return;
+  if (for_cpu > 0) {
+    for (const int e : cores->finished()) in.weights.store->leave(now_on_cpu, e);
+  }
   while (!flights.empty() && in.gpu.done(flights.front().number)) {
     for (const int e : flights.front().experts) in.weights.store->leave(flights.front().layer, e);
     flights.pop_front();
@@ -343,6 +357,25 @@ void Batch::experts(size_t from, size_t to, const Matrices &m) {
   next_begin += static_cast<size_t>(n) + 1, next_item += static_cast<size_t>(count);
 }
 
+// Whether the CPU calculates this expert. It always gets the same ones, because the two processors
+// round in different ways, and spread over all numbers, because they come from the SSD in this order.
+bool Batch::on_cpu(size_t e) const {
+  const size_t all_experts = named.size();
+  return e < all_experts && (e + 1) * for_cpu / all_experts > e * for_cpu / all_experts;
+}
+
+void Batch::give(size_t e, const uint32_t *places) {
+  const auto at = [&](int i) { return in.weights.memory.data + static_cast<size_t>(places[i]) * UNIT; };
+  cores->give({static_cast<int>(e), at(0), at(1), at(2), std::move(uses[e])});
+  uses[e].clear();
+}
+
+void Batch::add_those_of_cpu() {
+  while (!cores->wait(100)) let_go();
+  let_go();
+  add(r, aside);
+}
+
 void Batch::feed(int layer) {
   const Shape &s = in.shape;
   const std::string name = "blk." + std::to_string(layer) + ".";
@@ -368,7 +401,14 @@ void Batch::feed(int layer) {
   const Matrices m{in.file.tensor(name + "ffn_gate_exps.weight").format,
                    in.file.tensor(name + "ffn_down_exps.weight").format, s.expert_hidden,
                    reinterpret_cast<const uint32_t *>(in.work.data + in.tables[l].offset)};
+  if (for_cpu > 0) {
+    cores->begin({m.in, m.out, s.width, m.hidden}, reinterpret_cast<const float *>(room.data + x.offset),
+                 reinterpret_cast<float *>(room.data + aside.offset), n);
+  }
   if (in.weights.store) return feed_from_ssd(layer, m);
+  for (size_t e = 0; e < named.size(); e++) {
+    if (!uses[e].empty() && on_cpu(e)) give(e, m.places + 3 * e);
+  }
   size_t from = 0;
   int entries = 0;
   for (size_t e = 0; e < uses.size(); e++) {
@@ -377,6 +417,7 @@ void Batch::feed(int layer) {
     entries += more;
   }
   experts(from, uses.size(), m);
+  if (for_cpu > 0) submit(), add_those_of_cpu();
 }
 
 // The same with a store: a group of experts begins once all of them are there.
@@ -391,6 +432,7 @@ void Batch::feed_from_ssd(int layer, Matrices m) {
     std::copy_n(m.places + 3 * count, 3, &locations[3 * count]);
   }
   m.places = locations.data();
+  now_on_cpu = l;
   size_t from = 0;
   int entries = 0;
   std::vector<int> group;
@@ -401,7 +443,8 @@ void Batch::feed_from_ssd(int layer, Matrices m) {
   };
   for (size_t e = 0; e < uses.size(); e++) {
     if (uses[e].empty()) continue;
-    const int more = whole(static_cast<int>(uses[e].size()));
+    const bool to_cpu = on_cpu(e);
+    const int more = to_cpu ? 0 : whole(static_cast<int>(uses[e].size()));
     if (entries + more > kEntries || group.size() == store.spares() / 2) send(e);
     entries += more;
     if (e == count) break;  // the shared one
@@ -410,9 +453,20 @@ void Batch::feed_from_ssd(int layer, Matrices m) {
     for (size_t i = 0; i < 3; i++) {
       locations[3 * e + i] = static_cast<uint32_t>((in.weights.store_start + place[i]) / UNIT);
     }
-    group.push_back(static_cast<int>(e));
+    if (to_cpu) {
+      give(e, &locations[3 * e]);
+    } else {
+      group.push_back(static_cast<int>(e));
+    }
   }
   send(uses.size());
+  if (for_cpu > 0) add_those_of_cpu();
+}
+
+// How many experts of a layer the CPU calculates
+size_t Batch::share_of_cpu() const {
+  const double share = in.weights.cpu >= 0 ? in.weights.cpu : n < 128 ? 0 : n < 1024 ? 0.2 : 0.3;
+  return static_cast<size_t>(std::llround(share * in.shape.experts));
 }
 
 void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *traces) {
@@ -425,6 +479,8 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
     if (token < 0 || token >= s.words) throw std::runtime_error("no such token");
   }
   first = 0;
+  for_cpu = s.experts > 0 ? share_of_cpu() : 0;
+  if (for_cpu > 0 && !cores) cores = std::make_unique<Cores>(fast_cores());
   in.doubtful = true;
   if (in.last > 0) in.gpu.wait(in.last);
   if (notes) notes->resize(notes->size() + tokens.size());
@@ -445,6 +501,7 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
     all_layers();
     if (store) wait(in.last);  // until it is ready for other steps
   } catch (...) {
+    if (for_cpu > 0) cores->wait();
     steps.clear(), flights.clear(), inputs.clear();
     if (store) store->stop();
     throw;

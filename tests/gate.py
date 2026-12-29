@@ -55,6 +55,7 @@ TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
+CPU = 0.4  # of the experts that the CPU calculates, for texts of any length
 BLOCK = 256  # tokens, see src/shared.h
 
 
@@ -801,7 +802,7 @@ def engine(version: Version, *arguments: str | Path) -> str:
         before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
         try:
             done = subprocess.run(
-                [version.program, *arguments],
+                [version.program, "--cpu", str(CPU), *arguments],
                 capture_output=True,
                 text=True,
                 env=environment,
@@ -877,6 +878,7 @@ def run(
     wanted: list[list[int]] | None = None,
     share: float = 1,
     single: bool = True,
+    cpu: float = CPU,
 ) -> list[tuple[bytes, bytes]]:
     """For each text, the scores of the engine at the positions wanted (or all), and the trace.
 
@@ -886,7 +888,8 @@ def run(
     write_lines(tokens, texts)
     write_lines(places, wanted or [list(range(len(text))) for text in texts])
     how = ["--single"] if single else []
-    engine(version, *how, "--share", str(share), "scores", model, tokens, scores, trace, places)
+    how += ["--share", str(share), "--cpu", str(cpu)]
+    engine(version, *how, "scores", model, tokens, scores, trace, places)
     with scores.open("rb") as a, trace.open("rb") as b:
         return list(together(pieces(a, wanted or texts), pieces(b, texts)))
 
@@ -908,13 +911,15 @@ def positions(length: int, everything: bool) -> list[int]:
     return sorted(at for at in near if 0 <= at < length)
 
 
-def check(version: Version, case: Case, folder: Path, everything: bool, single: bool) -> bool:
+def check(
+    version: Version, case: Case, folder: Path, everything: bool, single: bool, cpu: float = CPU
+) -> bool:
     """Lets the reference check the engine. Stops at the first token that is wrong."""
     good = True
     model = case.model
     for name, text in case.texts.items():
         wanted = positions(len(text), everything)
-        [ours] = run(version, model, [text], folder, [wanted], single=single)
+        [ours] = run(version, model, [text], folder, [wanted], single=single, cpu=cpu)
         files = [folder / name for name in ("text", "ours", "did")]
         files[0].write_text(" ".join(map(str, text)))
         files[1].write_bytes(ours[0])
@@ -935,7 +940,7 @@ def check(version: Version, case: Case, folder: Path, everything: bool, single: 
                     break
         good = good and count == len(wanted) and program.returncode == 0
         print(
-            f"    {name}, {'one by one' if single else 'many at once'}:",
+            f"    {name}, {'one by one' if single else f'many at once, {cpu:.0%} by the CPU'}:",
             f"{count} of {len(text)} checked,",
             ", ".join(f"{what} {value:.1e}" for what, value in worst.items()),
             "ok" if good else "WRONG",
@@ -1115,6 +1120,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
     try:
         good = (
             check(Version(), case, folder, everything, single=True)
+            and check(Version(), case, folder, everything, single=False, cpu=0)
             and check(Version(), case, folder, everything, single=False)
             and check_parts(Version(), case, folder)
             and check_writing(Version(), case, folder)
