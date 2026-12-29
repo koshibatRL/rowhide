@@ -27,6 +27,7 @@ import json
 import math
 import os
 import random
+import resource
 import shutil
 import subprocess
 import sys
@@ -789,7 +790,8 @@ def engine(version: Version, *arguments: str | Path) -> str:
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     patience = None if version == Version() else 60  # a broken one may never end
-    while True:
+    for more_tries in range(9, -1, -1):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
         try:
             done = subprocess.run(
                 [version.program, *arguments],
@@ -800,8 +802,11 @@ def engine(version: Version, *arguments: str | Path) -> str:
             )
             break
         except subprocess.TimeoutExpired as late:
-            # If it had to wait for another program, that says nothing. Then it gets another try.
-            if b"waiting until another program" not in (late.stderr or b""):
+            # If it had to wait for another program, that says nothing, and it gets another try. But
+            # not if it was busy for half of the time: it does not rest while it waits for the GPU.
+            busy = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
+            waited = b"waiting until another program" in (late.stderr or b"")
+            if not waited or busy > 30 or more_tries == 0:
                 raise EngineError("the engine hangs") from None
     if done.returncode != 0:
         raise EngineError(f"the engine failed with code {done.returncode}: {done.stderr}")
