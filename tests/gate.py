@@ -72,6 +72,7 @@ class Mutant:
     says: tuple[str, ...] = ()  # parts of messages, one of which comes if the engine notices it
 
 
+CORES = ("cores.cpp", "build/test_cores")
 OWN = ("reading", "many", "writing", "again")  # tests, see Mutant
 
 # What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
@@ -269,6 +270,67 @@ MUTANTS = [
         "(high >> 2*k & 0x03030303u)",
         "(high >> 2*(3 - k) & 0x03030303u)",
         "batch.metal",
+        "many",
+    ),
+    Mutant(
+        "one token alone",
+        "return std::max(2, (1 << 15)",
+        "return std::max(1, 0 * (1 << 15)",
+        *CORES,
+    ),
+    Mutant(
+        "the fifth expert's scale",
+        "(b.scales[j + 8] & 15) | (",
+        "(b.scales[j + 8] >> 4) | (",
+        *CORES,
+    ),
+    Mutant("high bits of the neighbor", "int8_t>(-2 * part)", "int8_t>(-2 * (part ^ 1))", *CORES),
+    Mutant("SiLU of little precision", "1.6666665459e-1f", "1.666e-1f", *CORES),
+    Mutant(
+        "the old sum stays",
+        "there ? vld1q_f32(to + j) : vdupq_n_f32(0)",
+        "vld1q_f32(to + j)",
+        *CORES,
+    ),
+    Mutant(
+        "no zeros without experts", "if (!in.seen[t]) std::fill_n", "if (false) std::fill_n", *CORES
+    ),
+    Mutant(
+        "added as they come",
+        "job.done = true;",
+        "job.done = true; std::stable_partition(jobs.begin(), jobs.end(), "
+        "[](const auto &each) { return each->done; });",
+        *CORES,
+    ),
+    Mutant("named twice", "std::exchange(inside_->finished, {})", "inside_->finished", *CORES),
+    Mutant("does not wait for the sum", "return false;\n  }\n", "return true;\n  }\n", *CORES),
+    Mutant(
+        "an expert of the CPU for the next token",
+        "x + size(e.uses[static_cast<size_t>(i)].token, width)",
+        "x + size(std::max(0, e.uses[static_cast<size_t>(i)].token - 1), width)",
+        "cores.cpp",
+        "many",
+    ),
+    Mutant(
+        "the sum of the CPU comes too early",
+        "while (!cores->wait(100)) let_go();",
+        "cores->wait(1);",
+        "batch.cpp",
+        "many",
+    ),
+    Mutant("nobody adds the sum", "  add(r, aside);\n", "", "batch.cpp", "many"),
+    Mutant(
+        "the number of tokens decides which experts",
+        "in.weights.cpu >= 0 ? in.weights.cpu :",
+        "",
+        "batch.cpp",
+        "many",
+    ),
+    Mutant(
+        "an expert leaves before the CPU has finished",
+        "      give(e, &locations[3 * e]);\n",
+        "      give(e, &locations[3 * e]), store.leave(l, static_cast<int>(e));\n",
+        "batch.cpp",
         "many",
     ),
     Mutant(

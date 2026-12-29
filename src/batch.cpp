@@ -1,7 +1,5 @@
 #include "batch.h"
 
-#include <sys/sysctl.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -14,14 +12,6 @@ constexpr int kStep = 16;       // a tile has 16, 32, 48 or 64 tokens
 constexpr int kManyTokens = 256;  // that need nearly all experts of a layer
 
 int whole(int count) { return (count + kStep - 1) / kStep * kStep; }
-
-// One less than there are: the thread that feeds the GPU needs one, too.
-int fast_cores() {
-  int count = 0;
-  size_t bytes = sizeof(count);
-  if (sysctlbyname("hw.perflevel0.physicalcpu", &count, &bytes, nullptr, 0) != 0) count = 4;
-  return std::max(1, count - 1);
-}
 
 }  // namespace
 
@@ -465,7 +455,7 @@ void Batch::feed_from_ssd(int layer, Matrices m) {
 
 // How many experts of a layer the CPU calculates
 size_t Batch::share_of_cpu() const {
-  const double share = in.weights.cpu >= 0 ? in.weights.cpu : n < 128 ? 0 : n < 1024 ? 0.2 : 0.3;
+  const double share = in.weights.cpu >= 0 ? in.weights.cpu : best_share(chip(), n);
   return static_cast<size_t>(std::llround(share * in.shape.experts));
 }
 
@@ -480,7 +470,9 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   }
   first = 0;
   for_cpu = s.experts > 0 ? share_of_cpu() : 0;
-  if (for_cpu > 0 && !cores) cores = std::make_unique<Cores>(fast_cores());
+  if (for_cpu > 0 && !cores) {  // one core feeds the GPU
+    cores = std::make_unique<Cores>(std::max(1, chip().fast_cores - 1));
+  }
   in.doubtful = true;
   if (in.last > 0) in.gpu.wait(in.last);
   if (notes) notes->resize(notes->size() + tokens.size());

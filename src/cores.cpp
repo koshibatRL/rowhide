@@ -1,8 +1,10 @@
 #include "cores.h"
 
 #include <Accelerate/Accelerate.h>
+#include <IOKit/IOKitLib.h>
 #include <arm_neon.h>
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -19,6 +22,7 @@ namespace rowhide {
 namespace {
 
 constexpr int kRows = 256;     // of a matrix that a core calculates at once
+constexpr size_t kMostTokens = 512;  // for which it does so, as they all need memory
 constexpr int kWeights = 256;  // in a block of either format
 
 struct BlockQ4K {
@@ -99,15 +103,27 @@ void widen(const char *from, Format format, int width, int rows, float *to) {
   std::memcpy(to, from, static_cast<size_t>(rows) * row_bytes(format, width));
 }
 
+// Accelerate calculates small products in another way than large ones, with other bits: a single
+// token always, and several if there are fewer than about 25,000 multiplications. So a product with
+// this matrix gets at least so many tokens. Those that are not needed are zeros.
+int least_tokens(int width, int rows) {
+  const int last = rows % kRows == 0 ? kRows : rows % kRows;
+  return std::max(2, (1 << 15) / (width * last) + 1);
+}
+
 size_t size(int a, int b) { return static_cast<size_t>(a) * static_cast<size_t>(b); }
 
-// An expert on its way: first its inputs come together, then gate and up, a few rows at a time,
-// and when all of these are there, down.
+struct Room {
+  std::vector<float> x, half, result;
+};
+
+// An expert on its way, for some of its tokens: first the inputs come together, then gate and up, a
+// few rows at a time, and when all of these are there, down.
 struct Job {
   Cores::Expert expert;
-  int tokens = 0;  // rows of the following
-  std::vector<float> x, half, result;
-  int left = 0;    // pieces until the next stage
+  std::unique_ptr<Room> room;  // from the first stage until the result is in the sum
+  int tokens = 0;              // rows of what is in the room
+  int left = 0;                // pieces until the next stage
   bool done = false;
 };
 enum Stage { kGather, kIn, kOut };
@@ -122,12 +138,43 @@ struct Scratch {
 
 }  // namespace
 
+Chip chip() {
+  static const Chip here = [] {
+    Chip c;
+    size_t bytes = sizeof(int);
+    sysctlbyname("hw.perflevel0.physicalcpu", &c.fast_cores, &bytes, nullptr, 0);
+    sysctlbyname("hw.perflevel0.cpusperl2", &c.for_each_unit, &bytes, nullptr, 0);
+    const io_service_t gpu =
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (gpu == IO_OBJECT_NULL) return c;
+    const CFTypeRef count =
+        IORegistryEntryCreateCFProperty(gpu, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    if (count && CFGetTypeID(count) == CFNumberGetTypeID()) {
+      CFNumberGetValue(static_cast<CFNumberRef>(count), kCFNumberIntType, &c.gpu_cores);
+    }
+    if (count) CFRelease(count);
+    IOObjectRelease(gpu);
+    return c;
+  }();
+  return here;
+}
+
+double best_share(const Chip &chip, int tokens) {
+  // The best of some shares on an M2 Pro, with two models. For few tokens, the CPU needs most of its
+  // time to turn the weights into 32-bit numbers.
+  const double share = tokens < 64 ? 0.1 : tokens < 512 ? 0.2 : 0.3;
+  // It has 8 GPU cores for each unit. With more of them, the CPU gets less; I couldn't try that.
+  const int units = std::max(1, chip.fast_cores / std::max(1, chip.for_each_unit));
+  return share * std::min(1.0, 8.0 * units / std::max(1, chip.gpu_cores));
+}
+
 struct Cores::Inside {
   std::mutex mutex, adding;
   std::condition_variable news, end;
   std::deque<Task> tasks;                   // those of the experts that came first are in front
   std::deque<std::unique_ptr<Job>> jobs;    // that are not in the sum yet, in their order
-  std::vector<std::unique_ptr<Job>> spare;  // for their memory
+  std::vector<std::unique_ptr<Room>> rooms;  // that are free
+  std::map<int, size_t> parts;              // of each expert, those that still need its matrices
   std::vector<int> finished;
   bool stops = false;
   Sizes sizes{};
@@ -156,30 +203,31 @@ void Cores::Inside::product(const char *w, Format format, const float *from, int
 
 void Cores::Inside::run(const Task &task, Scratch &s) const {
   Job &job = *task.job;
+  Room &room = *job.room;
   const Expert &e = job.expert;
   const int width = sizes.width, hidden = sizes.hidden, row = task.row;
   if (task.stage == kGather) {
-    // Accelerate calculates a single row in another way, with other bits, so there are always two.
-    job.tokens = std::max(static_cast<int>(e.uses.size()), 2);
-    job.x.resize(size(job.tokens, width)), job.half.resize(size(job.tokens, hidden));
-    job.result.resize(size(job.tokens, width));
-    for (size_t i = 0; i < e.uses.size(); i++) {
-      std::copy_n(x + size(e.uses[i].token, width), width, job.x.data() + size(static_cast<int>(i), width));
+    const int count = static_cast<int>(e.uses.size());
+    job.tokens = std::max({count, least_tokens(width, hidden), least_tokens(hidden, width)});
+    room.x.resize(size(job.tokens, width)), room.half.resize(size(job.tokens, hidden));
+    room.result.resize(size(job.tokens, width));
+    for (int i = 0; i < count; i++) {
+      std::copy_n(x + size(e.uses[static_cast<size_t>(i)].token, width), width, room.x.data() + size(i, width));
     }
-    if (e.uses.size() == 1) std::fill_n(job.x.data() + width, width, 0.f);
+    std::fill_n(room.x.data() + size(count, width), size(job.tokens - count, width), 0.f);
   } else if (task.stage == kIn) {
     const int rows = std::min(kRows, hidden - row);
     s.gate.resize(size(job.tokens, rows)), s.up.resize(size(job.tokens, rows));
-    product(e.gate, sizes.in, job.x.data(), job.tokens, width, row, rows, s.weights, s.gate.data(), rows);
-    product(e.up, sizes.in, job.x.data(), job.tokens, width, row, rows, s.weights, s.up.data(), rows);
+    product(e.gate, sizes.in, room.x.data(), job.tokens, width, row, rows, s.weights, s.gate.data(), rows);
+    product(e.up, sizes.in, room.x.data(), job.tokens, width, row, rows, s.weights, s.up.data(), rows);
     for (int t = 0; t < job.tokens; t++) {
       const float *gate = s.gate.data() + size(t, rows), *up = s.up.data() + size(t, rows);
-      float *to = job.half.data() + size(t, hidden) + row;
+      float *to = room.half.data() + size(t, hidden) + row;
       for (int i = 0; i < rows; i += 4) vst1q_f32(to + i, vmulq_f32(silu(vld1q_f32(gate + i)), vld1q_f32(up + i)));
     }
   } else {
-    product(e.down, sizes.out, job.half.data(), job.tokens, hidden, row, std::min(kRows, width - row), s.weights,
-            job.result.data() + row, width);
+    product(e.down, sizes.out, room.half.data(), job.tokens, hidden, row, std::min(kRows, width - row), s.weights,
+            room.result.data() + row, width);
   }
 }
 
@@ -187,7 +235,7 @@ void Cores::Inside::add(const Job &job) {
   const int width = sizes.width;
   for (size_t i = 0; i < job.expert.uses.size(); i++) {
     const Use &use = job.expert.uses[i];
-    const float *from = job.result.data() + size(static_cast<int>(i), width);
+    const float *from = job.room->result.data() + size(static_cast<int>(i), width);
     float *to = sum + size(use.token, width);
     char &there = seen[static_cast<size_t>(use.token)];
     for (int j = 0; j < width; j += 4) {
@@ -208,7 +256,7 @@ void Cores::Inside::add_those_in_order() {
     lock.unlock();
     add(job);
     lock.lock();
-    spare.push_back(std::move(jobs.front()));
+    rooms.push_back(std::move(job.room));
     jobs.pop_front();
     if (jobs.empty()) end.notify_all();
   }
@@ -224,14 +272,16 @@ void Cores::Inside::work() {
     if (stops) return;
     const Task task = tasks.front();
     tasks.pop_front();
+    Job &job = *task.job;
+    if (task.stage == kGather && !rooms.empty()) job.room = std::move(rooms.back()), rooms.pop_back();
     lock.unlock();
+    if (!job.room) job.room = std::make_unique<Room>();
     run(task, scratch);
     lock.lock();
-    Job &job = *task.job;
     if (task.stage != kGather && --job.left > 0) continue;
     if (task.stage == kOut) {
       job.done = true;
-      finished.push_back(job.expert.name);
+      if (const int name = job.expert.name; --parts[name] == 0) finished.push_back(name);
       lock.unlock();
       add_those_in_order();
       lock.lock();
@@ -262,24 +312,25 @@ void Cores::begin(const Sizes &sizes, const float *x, float *sum, int n) {
   Inside &in = *inside_;
   in.sizes = sizes, in.x = x, in.sum = sum;
   in.seen.assign(static_cast<size_t>(n), 0);
-  in.finished.clear();
+  in.finished.clear(), in.parts.clear();
 }
 
 void Cores::give(Expert expert) {
   Inside &in = *inside_;
   {
     const std::lock_guard lock(in.mutex);
-    std::unique_ptr<Job> job;
-    if (in.spare.empty()) {
-      job = std::make_unique<Job>();
-    } else {
-      job = std::move(in.spare.back()), in.spare.pop_back();
+    const auto &uses = expert.uses;
+    for (size_t from = 0; from < uses.size(); from += kMostTokens) {
+      const auto begin = uses.begin() + static_cast<ptrdiff_t>(from);
+      auto job = std::make_unique<Job>();
+      job->expert = {expert.name, expert.gate, expert.up, expert.down,
+                     {begin, begin + static_cast<ptrdiff_t>(std::min(kMostTokens, uses.size() - from))}};
+      in.tasks.push_back({job.get(), kGather});
+      in.jobs.push_back(std::move(job));
+      in.parts[expert.name]++;
     }
-    job->expert = std::move(expert), job->left = 0, job->done = false;
-    in.tasks.push_back({job.get(), kGather});
-    in.jobs.push_back(std::move(job));
   }
-  in.news.notify_one();
+  in.news.notify_all();
 }
 
 bool Cores::wait(int most_us) {

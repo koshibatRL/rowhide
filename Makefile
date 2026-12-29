@@ -36,6 +36,7 @@ $(OUT)/test_reader: $(OUT)/reader.o
 $(OUT)/test_store: $(OUT)/store.o $(OUT)/reader.o
 $(OUT)/test_shelf: $(OUT)/shelf.o
 $(OUT)/test_watch: $(OUT)/watch.o
+$(OUT)/test_cores: $(OUT)/cores.o $(OUT)/gguf.o
 $(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_sampling: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_%: tests/test_%.cpp

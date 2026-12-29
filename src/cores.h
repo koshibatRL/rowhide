@@ -9,6 +9,15 @@
 
 namespace rowhide {
 
+struct Chip {
+  int fast_cores = 4, for_each_unit = 4;  // that share a cache, and a unit for matrices
+  int gpu_cores = 10;
+};
+Chip chip();  // this one
+
+// Which share of the experts the CPU should calculate, so that both finish at about the same time
+double best_share(const Chip &chip, int tokens);
+
 class Cores {
  public:
   struct Use {

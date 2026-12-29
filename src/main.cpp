@@ -236,7 +236,7 @@ int run(int argc, char **argv) {
                          "  --share S        share of the experts that stays in memory, up to 1\n"
                          "                   (as many as fit)\n"
                          "  --cpu S          share of the experts that the CPU calculates while the\n"
-                         "                   model reads a text (0 to 0.3, more for a long text)\n"
+                         "                   model reads a text (up to 0.3, more for a long text)\n"
                          "  --temperature T  0 always takes the most likely token, 1 draws one by\n"
                          "                   its probability (0)\n"
                          "  --min-p P        leaves out tokens that are less than P times as likely\n"
