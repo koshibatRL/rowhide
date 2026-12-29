@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "temporary.h"
 #include "tokenizer.h"
 #include "unicode.h"
 
@@ -257,8 +258,8 @@ std::string refusal(const std::string &model, const std::string &split) {
   put_text("tokenizer.ggml.model"), put(uint32_t{8}), put_text(model);
   put_text("tokenizer.ggml.pre"), put(uint32_t{8}), put_text(split);
   bytes.append(32, '\0');
-  char path[] = "/tmp/test_tokenizer.XXXXXX";
-  close(mkstemp(path));
+  std::string path = temporary("test_tokenizer");
+  close(mkstemp(path.data()));
   std::ofstream(path, std::ios::binary) << bytes;
   std::string message;
   try {
@@ -267,7 +268,7 @@ std::string refusal(const std::string &model, const std::string &split) {
   } catch (const std::runtime_error &error) {
     message = error.what();
   }
-  std::remove(path);
+  std::remove(path.c_str());
   return message;
 }
 

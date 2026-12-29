@@ -46,6 +46,8 @@ TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.s
 
 # The largest values of a good engine so far are 3e-11, 0 and 5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
+TALKS = 100  # conversations
+APART = 1e-3  # between two honest ways to read a text; the scores of all words spread by about 1
 AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
 PARTS = (1024, 513, 100, 7)  # tokens at once, at most 40 times and then the rest
@@ -608,6 +610,68 @@ MUTANTS = [
         "server start",
     ),
     Mutant(
+        "marks of a text that is gone",
+        "drop_marks(block * BLOCK);",
+        "",
+        "talk.cpp",
+        "again",
+    ),
+    Mutant(
+        "inputs that never came from the SSD",
+        "in.length = in.inputs_from = length, in.scored = false;",
+        "in.length = length, in.scored = false;",
+        "model.cpp",
+        "again",
+    ),
+    Mutant(
+        "what another model remembers",
+        "mark + all_of_program()",
+        "all_of_program()",
+        "main.cpp",
+        "server shelf",
+    ),
+    Mutant(
+        "what other kernels have found",
+        "mark + all_of_program()",
+        "mark + all_of_program().substr(0, 0)",
+        "main.cpp",
+        "server shelf",
+    ),
+    Mutant(
+        "a head with another size",
+        "head->bytes == bytes && ",
+        "",
+        "shelf.cpp",
+        "build/test_shelf",
+    ),
+    Mutant(
+        "all experts, however little memory is free",
+        "there > 0 ? share_that_fits(needs, std::min(there, most)) : 1;",
+        "there < 0 ? share_that_fits(needs, std::min(there, most)) : 1;",
+        "main.cpp",
+        "broken wrong_shares",
+    ),
+    Mutant(
+        "a random number that rounds to 1",
+        ", 0x1.fffffep-1f);",
+        ", 2.0f);",
+        test="build/test_sampling",
+    ),
+    Mutant(
+        "nobody can turn something off",
+        "off.contains(name) && value.kind",
+        "value.kind",
+        "server.cpp",
+        "server refusals",
+    ),
+    Mutant(
+        "a wish that a greedy answer ignores",
+        '(name == "top_p" || name == "top_k") && best',
+        '(name == "top_p" || name == "top_k") && (best || !name.empty())',
+        "server.cpp",
+        "server refusals",
+    ),
+    Mutant(
         "a text needs no memory",
         "static_cast<double>(rowhide::memory_for_text(file, context))",
         "0 * static_cast<double>(rowhide::memory_for_text(file, context))",
@@ -912,6 +976,25 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
     return good
 
 
+def check_talks(version: Version, case: Case, folder: Path) -> bool:
+    """Random conversations that go on, go back, start again and use the SSD, against a model that
+    reads each of them anew. The same text in other parts gives other rounding, so the scores can
+    be a little apart."""
+    tokens = folder / "tokens"
+    write_lines(tokens, [[1]])
+    with tempfile.TemporaryDirectory(dir=folder) as place:
+        out = engine(version, "talks", case.model, tokens, place, str(TALKS))
+    found = json.loads(out)
+    good = bool(found["apart"] <= APART and found["kept"] > 0.2)
+    print(
+        f"    {TALKS} random conversations, {found['kept']:.0%} of the tokens known already:",
+        f"the scores are {found['apart']:.1e} apart,",
+        "ok" if good else "WRONG",
+        flush=True,
+    )
+    return good
+
+
 def random_bits(c: tuple[int, int, int, int], key: tuple[int, int]) -> tuple[int, int, int, int]:
     """Philox 4x32 with 10 rounds, see also tests/test_sampling.cpp"""
     low = 0xFFFFFFFF
@@ -968,6 +1051,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check_writing(Version(), case, folder)
             and check_back(Version(), case, folder)
             and check_shelf(Version(), case, folder)
+            and check_talks(Version(), case, folder)
             and check_drawing(Version(), case, folder)
         )
     except EngineError as error:
@@ -996,6 +1080,7 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = good and check_parts(version, case, folder)
             elif mutant.test == "again":
                 good = check_back(version, case, folder) and check_shelf(version, case, folder)
+                good = good and check_talks(version, case, folder)
                 good = good and check_drawing(version, case, folder)
             else:
                 good = check_writing(version, case, folder)

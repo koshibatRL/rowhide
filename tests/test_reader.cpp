@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "reader.h"
+#include "temporary.h"
 
 namespace {
 
@@ -29,13 +30,13 @@ constexpr size_t kMega = 1 << 20;
 constexpr size_t kSize = 48 * kMega + 12345;  // the last block of the file is not a whole one
 constexpr char kGuard = 0x5a;
 
-char path[] = "/tmp/test_reader.XXXXXX";
+std::string path = temporary("test_reader");
 std::vector<char> truth(kSize);  // what is in the file
 
 void make_file() {
-  const int file = mkstemp(path);
+  const int file = mkstemp(path.data());
   assert(file >= 0);
-  std::signal(SIGABRT, [](int) { unlink(path); });  // also if an assert fails
+  std::signal(SIGABRT, [](int) { unlink(path.c_str()); });  // also if an assert fails
   std::mt19937_64 random(1);
   for (size_t i = 0; i + 8 <= kSize; i += 8) {
     const uint64_t value = random();
@@ -52,7 +53,7 @@ void make_file() {
 
 // Drops the file from the page cache, or only counts its pages that are there.
 size_t cached_pages(bool drop) {
-  const int file = open(path, O_RDONLY);
+  const int file = open(path.c_str(), O_RDONLY);
   void *const map = mmap(nullptr, kSize, PROT_READ, MAP_SHARED, file, 0);
   assert(map != MAP_FAILED);
   close(file);
@@ -167,7 +168,7 @@ void test_end_of_file() {
 
 void test_shorter_than_it_was() {
   Reader reader(path, {4, 65536});
-  assert(truncate(path, 20 * kMega + 5) == 0);
+  assert(truncate(path.c_str(), 20 * kMega + 5) == 0);
   Arena arena(3 * kMega);
   // the good one ends with the file, and the others do so after a while or before they begin
   Pending good, half, none;
@@ -178,7 +179,7 @@ void test_shorter_than_it_was() {
   reader.read({19 * kMega + 7, kMega, &arena.room[7]}, half, false);
   reader.read({30 * kMega, kMega, &arena.room[kMega + 100]}, none, false);
   assert(!Reader::wait(half, 0) && half.left == 0 && !Reader::wait(none, 0) && none.left == 0);
-  const int file = open(path, O_WRONLY);
+  const int file = open(path.c_str(), O_WRONLY);
   for (size_t at = 20 * kMega; at < kSize;) {
     const ssize_t n = pwrite(file, &truth[at], kSize - at, static_cast<off_t>(at));
     assert(n > 0);
@@ -326,8 +327,8 @@ int main() {
   test_many_callers();
   test_overtaking();
   test_destructor();
-  assert(refuses(std::string(path) + ".not", {}) && refuses("/tmp", {}));
+  assert(refuses(path + ".not", {}) && refuses("/tmp", {}));
   assert(refuses(path, {0, kMega}) && refuses(path, {1, 0}) && refuses(path, {1, ~size_t{0}}));
-  unlink(path);
+  unlink(path.c_str());
   puts("reader: ok");
 }

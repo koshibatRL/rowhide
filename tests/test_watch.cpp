@@ -3,6 +3,7 @@
 // notes.
 // Others may work at the same time, so the checks compare with what this program did itself, as
 // getrusage(), wait4(), read() and Metal tell it, and take the rest of the note as it is.
+#include "temporary.h"
 #include "watch.h"
 
 #include <fcntl.h>
@@ -216,8 +217,8 @@ bool read_part(const std::string &path, size_t offset, size_t bytes, bool from_d
 }
 
 std::string make_file(size_t bytes) {
-  char path[] = "/tmp/test_watch.XXXXXX";
-  const int file = mkstemp(path);
+  std::string path = temporary("test_watch");
+  const int file = mkstemp(path.data());
   check(file >= 0, "no temporary file");
   files.push_back(path);
   std::vector<uint32_t> part(kPart / sizeof(uint32_t));

@@ -17,6 +17,7 @@
 
 #include "shared.h"
 #include "shelf.h"
+#include "temporary.h"
 
 using rowhide::Shelf;
 
@@ -138,7 +139,6 @@ void test_damage() {
       // One bit, in what the head says or in the numbers. The rest of the page is empty.
       const size_t place = i % 4 == 1 ? random_number() % (56 + BLOCK * 4)
                                       : kOwn + random_number() % (kFile - kOwn);
-      if (place >= 8 && place < 16) continue;  // how many bytes follow; the size of the file says it, too
       std::fstream change(file, std::ios::in | std::ios::out | std::ios::binary);
       change.seekg(static_cast<std::streamoff>(place));
       const char byte = static_cast<char>(change.get() ^ (1 << random_number() % 8));
@@ -206,7 +206,8 @@ void test_limit() {
   shelf.save(d, written.memory());
   assert(files(folder).size() == 5 && shelf.find(d) == 5);
   Shelf small(folder, kFile - 1, "a model");
-  small.save(a, written.memory());  // The limit has changed, and holds for what is there, too.
+  // The limit has changed, and holds for what is there, too. Nothing fits any more, so it says that.
+  assert(refusal([&] { small.save(a, written.memory()); }).find("too small") != std::string::npos);
   assert(small.find(a) == 0 && files(folder).empty());
 
   // Two models share a folder, and its limit.
@@ -252,9 +253,8 @@ void test_folder() {
 }  // namespace
 
 int main() {
-  char name[] = "/tmp/test_shelf.XXXXXX";
-  assert(mkdtemp(name));
-  home = name;
+  home = temporary("test_shelf");
+  assert(mkdtemp(home.data()));
   test_going_on();
   test_damage();
   test_limit();

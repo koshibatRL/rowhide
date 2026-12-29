@@ -133,7 +133,7 @@ std::string mark_of_file(const std::string &path) {
          std::to_string(info.st_mtimespec.tv_sec) + " " + std::to_string(info.st_mtimespec.tv_nsec);
 }
 
-Shelf::Shelf(const std::string &folder, uint64_t most, const std::string &model)
+Shelf::Shelf(const std::string &folder, uint64_t most, const std::string &mark)
     : folder_(folder), most_(most) {
   // Texts are private: nobody else on this Mac can read them.
   for (size_t end = folder.find('/', 1);; end = folder.find('/', end + 1)) {
@@ -142,7 +142,7 @@ Shelf::Shelf(const std::string &folder, uint64_t most, const std::string &model)
     }
     if (end == std::string::npos) break;
   }
-  const std::string all = std::string(kKind, sizeof(kKind)) + model;
+  const std::string all = std::string(kKind, sizeof(kKind)) + mark;
   CC_SHA256(all.data(), static_cast<CC_LONG>(all.size()), first_.data());
 
   const std::unique_ptr<DIR, int (*)(DIR *)> list(opendir(folder.c_str()), closedir);
@@ -233,7 +233,7 @@ int Shelf::load(std::span<const int> tokens, int from, int to, const Memory &mem
       uint64_t sum = 0;
       for (const std::span<char> piece : pieces) sum = add_up(sum, piece);
       const Name &before = b == 0 ? first_ : all[b - 1];
-      right = std::memcmp(head->kind, kKind, sizeof(kKind)) == 0 && head->sum == sum &&
+      right = std::memcmp(head->kind, kKind, sizeof(kKind)) == 0 && head->bytes == bytes && head->sum == sum &&
               std::memcmp(head->before, before.data(), before.size()) == 0 &&
               std::memcmp(head->tokens, &tokens[b * BLOCK], sizeof(head->tokens)) == 0;
     }
@@ -273,6 +273,10 @@ void Shelf::save(std::span<const int> tokens, const Memory &memory) {
     });
     if (oldest == files_.end()) break;
     remove(std::string(oldest->first));
+  }
+  if (each > most_) {
+    throw std::runtime_error("--keep is too small: " + std::to_string(BLOCK) + " tokens need " +
+                             std::to_string(each / 1'000'000 + 1) + " MB");
   }
 
   std::vector<std::string> errors(missing.size());

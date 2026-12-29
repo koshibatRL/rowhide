@@ -19,23 +19,31 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from broken import ENGINE, MARKS, Q4_K, Model, gguf, numbers, tiny
 
+SOURCES = Path(__file__).resolve().parent.parent / "src"
+KERNELS = ("shared.h", "kernels.metal", "batch.metal")
 CONTEXT = 1500
 BLOCK = 256  # tokens, see src/shared.h
 Answer = tuple[int, dict[str, Any]]
 
 
 @contextmanager
-def server(model: Path, *options: str, home: Path | None = None) -> Iterator[int]:
+def server(
+    model: Path,
+    *options: str,
+    home: Path | None = None,
+    extra: Mapping[str, str] = MappingProxyType({}),
+) -> Iterator[int]:
     """The port of a server with this model"""
-    environment = os.environ | ({"HOME": str(home)} if home else {})
+    environment = os.environ | ({"HOME": str(home)} if home else {}) | dict(extra)
     how: list[str | Path] = [
         ENGINE,
         "--port",
@@ -172,8 +180,19 @@ def test_answers(port: int) -> None:
         "stop": None,
         "user": "me",
         "tools": [],
+        "tool_choice": "auto",
+        "modalities": ["text"],
+        "echo": False,
+        "seed": -1,
     }
     assert said(ask(port, question, **usual)) == text
+    # the most likely token is never one that these leave out
+    assert said(ask(port, question, temperature=0, top_p=0.5, top_k=40)) == text
+    assert ask(port, question, temperature=1, top_k=-1, max_tokens=1)[0] == 200
+    longest = ask(port, question, max_tokens=-1)  # as many as fit
+    assert said(longest).startswith(text)
+    done = longest[1]["choices"][0]["finish_reason"], longest[1]["usage"]["total_tokens"]
+    assert done[0] == "stop" or done == ("length", CONTEXT), done
 
 
 def test_conversation(port: int) -> None:
@@ -252,8 +271,9 @@ def test_refusals(port: int) -> None:
         ({"temperature": -1}, "temperature"),
         ({"temperature": "hot"}, "temperature"),
         ({"min_p": 2}, "min-p"),
-        ({"seed": -1}, "seed"),
-        ({"top_p": 0.9}, "top_p"),
+        ({"seed": -2}, "seed"),
+        ({"max_tokens": -2}, "max_tokens"),
+        ({"temperature": 0.1, "top_p": 0.9}, "top_p"),
         ({"n": 2}, "n is not"),
         ({"stream": 1}, "stream"),
         ({"stop": [""]}, "stop"),
@@ -269,6 +289,15 @@ def test_refusals(port: int) -> None:
         ({"stop_token_ids": [3]}, "stop_token_ids"),
         ({"chat_template_kwargs": {"enable_thinking": False}}, "chat_template_kwargs"),
         ({"some_new_thing": 0.5}, "some_new_thing"),
+        ({"enable_thinking": False}, "enable_thinking"),
+        ({"skip_special_tokens": False}, "skip_special_tokens"),
+        ({"tool_choice": "required"}, "tool_choice"),
+        ({"tool_choice": {"type": "function"}}, "tool_choice"),
+        ({"modalities": ["text", "audio"]}, "only be text"),
+        ({"modalities": ["audio"]}, "only be text"),
+        ({"temperature": 1, "top_p": 0.5}, "top_p"),
+        ({"temperature": 1, "top_k": 5}, "top_k"),
+        ({"messages": [{**good[0], "prefix": False}]}, "prefix"),
         ({"messages": [{**good[0], "tool_calls": [{"id": "1"}]}]}, "tool_calls"),
         ({"messages": good, "metadata": [0] * 150_000}, "too many"),
     ):
@@ -435,8 +464,9 @@ def test_start(path: Path) -> None:
             assert done.returncode == 1 and "another program uses port" in done.stderr, done
 
 
-def test_shelf(model: Path) -> None:
-    """With --keep, a new server goes on with old texts, and the answers stay the same."""
+def test_shelf(model: Model) -> None:
+    """With --keep, a new server goes on with old texts, and the answers stay the same. But it uses
+    nothing that another model or other kernels have left."""
     long = [user("Tell me about the rain. " * 30)]
     asked = [
         long,
@@ -454,28 +484,42 @@ def test_shelf(model: Path) -> None:
         said(ask(port, [user("ok")]))  # after that, the last one is on the SSD
         return texts, known
 
-    with server(model) as port:
-        texts, known = ask_all(port)
-        assert max(known) < 20, known
+    # like the model, but with other numbers in one place
+    strange = model.matrix("blk.1.attn_output.weight", spread=0.5)
     with tempfile.TemporaryDirectory() as place:
         home = Path(place)
-        with server(model, "--keep", "1", home=home) as port:
-            again, known = ask_all(port)
-            assert again == texts and max(known[:2]) < 20 and known[2] >= BLOCK, known
+        path, other, kernels = (home / name for name in ("model.gguf", "other.gguf", "kernels"))
+        path.write_bytes(gguf(model))
+        other.write_bytes(gguf(strange))
+        source = "".join((SOURCES / name).read_text() for name in KERNELS)
+        turn = "turns[args.at*(D/2) + "
+        assert turn in source
+        kernels.write_text(source.replace(turn, "turns["))  # the same for all positions
+        answers = []
+        for each, how in ((path, {}), (other, {}), (path, {"ROWHIDE_KERNELS": str(kernels)})):
+            with server(each, extra=how) as port:
+                texts, known = ask_all(port)
+                assert max(known) < 20, known
+                answers.append(texts)
+            with server(each, "--keep", "1", home=home, extra=how) as port:
+                again, known = ask_all(port)
+                assert again == texts and max(known[:2]) < 20 and known[2] >= BLOCK, known
+        assert answers[0] != answers[1] and answers[0] != answers[2], "nobody could notice it"
+        texts = answers[0]
         shelf = home / "Library" / "Caches" / "rowhide"
         files = sorted(shelf.iterdir())
         assert files and all(len(file.name) == 64 for file in files), files
-        with server(model, "--keep", "1", home=home) as port:
+        with server(path, "--keep", "1", home=home) as port:
             again, known = ask_all(port)
             assert again == texts and all(k >= BLOCK and k % BLOCK == 0 for k in known), known
         for file in files[::2]:
             file.write_bytes(file.read_bytes()[:-1] + b"?")
-        with server(model, "--keep", "1", home=home) as port:
+        with server(path, "--keep", "1", home=home) as port:
             assert ask_all(port)[0] == texts
         for file in shelf.iterdir():
             file.unlink()
         shelf.chmod(0o500)  # it cannot write there now
-        with server(model, "--keep", "1", home=home) as port:
+        with server(path, "--keep", "1", home=home) as port:
             assert ask_all(port)[0] == texts
         shelf.chmod(0o700)
 
@@ -519,7 +563,7 @@ def main() -> int:
             for own, start in (
                 (test_ends, partial(test_ends, model)),
                 (test_start, partial(test_start, path)),
-                (test_shelf, partial(test_shelf, path)),
+                (test_shelf, partial(test_shelf, model)),
             ):
                 if not own.__name__.endswith(only):
                     continue

@@ -14,6 +14,8 @@ namespace rowhide {
 
 class Gpu;
 
+std::string source_of_kernels();
+
 // Memory for both processors, filled with zeros.
 struct Memory {
   char *data = nullptr;
