@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <sys/file.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -124,11 +125,21 @@ struct Needs {
   }
 };
 
+// What a model may use, so that enough is left for macOS and the other programs. On a Mac with 16 GB,
+// a token took as long as ever while 7.6 GB were left, and twice as long with 7.3 GB. How it is with
+// more or less memory than that is only a guess.
+double most_for_model() {
+  uint64_t all = 0;
+  size_t size = sizeof(all);
+  if (sysctlbyname("hw.memsize", &all, &size, nullptr, 0) != 0 || all == 0) return INFINITY;
+  return std::max(static_cast<double>(all) - 7.6e9, 0.55 * static_cast<double>(all));
+}
+
 // The share of the experts that fits into so much memory. With less than a tenth, a token might not
 // have all of its experts at once.
 constexpr double kLeastShare = 0.1;
+constexpr double kSpare = 1e9;  // for reading many tokens at once, and for other programs
 double share_that_fits(const Needs &needs, double room) {
-  constexpr double kSpare = 1e9;  // for reading many tokens at once, and for other programs
   const double share = needs.experts > 0 ? (room - needs.others - kSpare) / needs.experts : 1;
   return std::clamp(std::floor(100 * share) / 100, kLeastShare, 1.0);
 }
@@ -137,20 +148,25 @@ double share_that_fits(const Needs &needs, double room) {
 // without a word when the memory runs out, or, before that, compresses some of it, which makes
 // everything slow.
 void warn_of_memory(const Needs &needs, double share) {
-  const double needed = needs.others + share * needs.experts;
+  const double needed = needs.others + share * needs.experts, most = most_for_model();
   const auto there = static_cast<double>(rowhide::take_note().free_bytes);
-  if (there <= 0 || needed < there) return;
-  std::fprintf(stderr, "only %.1f GB of memory are free now, and this needs %.1f GB; if macOS stops "
-                       "it, close other programs or try a smaller --share or --context\n",
-               there / 1e9, needed / 1e9);
+  if (there > 0 && needed >= there) {
+    std::fprintf(stderr, "only %.1f GB of memory are free now, and this needs %.1f GB; if macOS stops "
+                         "it, close other programs or try a smaller --share or --context\n",
+                 there / 1e9, needed / 1e9);
+  } else if (needed > most) {
+    std::fprintf(stderr, "this needs %.1f GB of memory; with more than %.1f GB, this Mac may become "
+                         "slow, and a smaller --share may be faster\n", needed / 1e9, most / 1e9);
+  }
 }
 
 // With so much free memory; 0 if nobody knows.
 double choose_share(const Needs &needs, double there, double most) {
   const double share = there > 0 ? share_that_fits(needs, std::min(there, most)) : 1;
   if (share < 1) {
-    std::fprintf(stderr, "%.1f GB of memory are free now, so %.0f%% of the experts stay there and the "
-                         "others on the SSD (--share changes that)\n", there / 1e9, 100 * share);
+    std::fprintf(stderr, "a model may use %.1f GB of memory now, so %.0f%% of the experts stay there and "
+                         "the others on the SSD (--share changes that)\n",
+                 std::min(there, most) / 1e9, 100 * share);
   }
   return share;
 }
@@ -290,7 +306,7 @@ int run(int argc, char **argv) {
     const Needs needs(file, size);
     if (options.share == 0) {
       share = choose_share(needs, static_cast<double>(rowhide::take_note().free_bytes),
-                           static_cast<double>(gpu.most_memory()));
+                           std::min(static_cast<double>(gpu.most_memory()), most_for_model() + kSpare));
     }
     warn_of_memory(needs, share);
     const std::string mark = rowhide::mark_of_file(file.path());
