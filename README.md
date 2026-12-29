@@ -1,26 +1,47 @@
 # Rowhide
 
-Rowhide runs large language models on a MacBook, and a part of the model can stay on the SSD.
+Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. With MiniCPM5 on my M2 Pro, it writes answers 1.4 to 1.9 times as fast as llama.cpp. So far it runs two models, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
 
-MiniCPM5-15B-A2.5B is a 9.1 GB file. On my M2 Pro, Rowhide can keep half of the model's experts in memory, read the others from the SSD when a token needs them, and still write 22 tokens per second. llama.cpp writes 11 if it may keep as many experts.
+It's made for mixture-of-experts models. Such a model consists mostly of *experts*, small networks of which each token uses only a few. In MiniCPM5, it's 16 of the 160 experts in a layer. The others can wait on the SSD.
 
-| Experts in memory | Memory of Rowhide | llama.cpp | Rowhide | |
-|---|---|---|---|---|
-| all | 9.2 GB | 67.8 tokens/s | 105.2 tokens/s | 1.55 times |
-| half | 5.1 GB | 11.2 | 22.5 | 2.01 times |
-| a quarter | 3.0 GB | 7.5 | 10.7 | 1.44 times |
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (min-width: 1160px)" srcset="docs/speed-dark.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark-narrow.svg">
+    <source media="(max-width: 1159px)" srcset="docs/speed-light-narrow.svg">
+    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer with MiniCPM5-15B-A2.5B, a 9.1 GB file, on a MacBook Pro with M2 Pro. With all experts in memory, Rowhide uses 9.2 GB: llama.cpp 67.8, Rowhide 105.1, 1.6 times as fast. With half of them in memory and half on the SSD, 5.1 GB: llama.cpp 11.2, Rowhide 22.5, 2.0 times as fast. With a quarter in memory and the rest on the SSD, 3.0 GB: llama.cpp 7.5, Rowhide 10.7, 1.4 times as fast.">
+  </picture>
+</p>
 
-That's the speed of writing an answer, one token after the other, without speculative decoding.
+The figure is from an earlier version. The current one writes about 6% slower with half of the experts in memory, because it uses a little more memory and then has to wait longer for the GPU to start each layer. So in that row, it should be 1.9 times as fast as llama.cpp, not 2.0. I calculated that from the 6% and didn't run llama.cpp again. In the other two rows, I found no difference.
 
-This model would fit into my 16 GB. I limited the memory to see what happens when a model doesn't, and I haven't run a larger one yet. llama.cpp got space for the same number of experts (I didn't measure its memory in all), and it had to read from the SSD, not from the copy of the file that macOS likes to keep in spare memory.
+In the lower two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. If a model fits into memory, that's always fastest. The SSD helps when it doesn't fit, or when other programs need the memory. MiniCPM5 would fit into my 16&nbsp;GB. I limited the memory on purpose, and I haven't run a model yet that is too large for it.
 
-This works for mixture-of-experts models. They consist mostly of experts, and each token uses only a few of them, in MiniCPM5 16 of 160 per layer.
+The figure is only about writing the answer. Before that, the model has to read the question, and with a long text that takes a while, too. These are the seconds for 2,048 tokens:
 
-I wrote it with Claude, from scratch in C++ and Metal, without MLX or ggml. It's young. Two models run so far, and a lot is missing (see below).
+| Experts in memory | llama.cpp | Rowhide |
+|---|---|---|
+| all | 3.1 | 2.9 |
+| half | 4.3 | 3.0 |
+| a quarter | 4.8 | 3.0 |
+
+With 512 tokens, Rowhide's lead is smaller. And right after the program has started, it can be slower: with half of the experts in memory, the first text of 512 tokens took Rowhide 2.7 seconds and llama.cpp 1.9. I haven't compared the time for reading more than 2,048 tokens.
+
+## Why it's faster
+
+With half of the experts on the SSD, most of the time goes into waiting for it. The SSD reads about 3.3 GB per second, the memory about 193 GB. Both programs ask for several experts at once, and both keep the ones that were used most lately. These are the differences I know of:
+
+- **The GPU stays awake.** While it waits for the SSD, the GPU has nothing to do, and it slows down. So Rowhide gives it some useless work. In a trial with half of the experts in memory, writing took about 1.4 times as long without this. [MiniMesh](https://arxiv.org/abs/2612.03838) had reported something similar on an M4.
+- **Experts go straight to their place.** llama.cpp reads them into a buffer first and copies them from there. I haven't measured what this brings.
+- **Fewer steps on the GPU.** The GPU loses time between steps, so Rowhide merges small ones into large ones. This helps most when everything is in memory. The code of the steps is faster, too. I worked out both in an earlier project, [dram-per-token](https://github.com/koshibatRL/dram-per-token).
+- **The SSD reads ahead in long texts.** Both programs can take a long text through the model one layer at a time, so that each expert is read only once. In Rowhide, the SSD already reads the experts of the next layer while the GPU still works on this one.
+- **A CPU core stays awake as well,** while it waits for the GPU. In my earlier project, the same trick made llama.cpp 6% faster and cost about 3 watts.
 
 ## Try it
 
-You need an Apple silicon Mac and the Xcode command line tools. I've only tested it on that one M2 Pro, with macOS 27.
+You need an Apple silicon Mac and the Xcode command line tools (`xcode-select --install`). It should work from macOS 15 on, but I've only tested 27.
+
+This downloads [LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF), the smaller model, not the one in the figure. The file is 5.2&nbsp;GB, and the model has a license of its own. Rowhide gains less with this model: it writes 1.25 to 1.45 times as fast as llama.cpp.
 
 ```bash
 git clone https://github.com/koshibatRL/rowhide
@@ -30,50 +51,59 @@ curl -L -O https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.
 build/rowhide ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 ```
 
-That's a 5.2 GB download, and the model has its own license. The other one that works is [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF), also as Q4_K_M.
+Rowhide looks at how much memory is free and keeps as many experts there as fit. With all of them, this model needs 5.4&nbsp;GB. To try the SSD anyway, keep only half of them in memory, which needs 3.4&nbsp;GB:
 
-Rowhide looks at how much memory is free and keeps as many experts there as fit. If you want another share, say so, for example `--share 0.5`.
+```bash
+build/rowhide --share 0.5 ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
+```
 
-`chat` remembers what you said before, one question per line:
+For a conversation, use `chat`. It reads one question per line and remembers the ones before:
 
 ```bash
 build/rowhide chat LFM2.5-8B-A1B-Q4_K_M.gguf
 ```
 
-`serve` is for other programs. It speaks a part of OpenAI's API at `http://127.0.0.1:8080/v1`, and only programs on the same Mac can reach it:
+Other programs can use the model through `serve`. It speaks a part of OpenAI's API at `http://127.0.0.1:8080/v1`, and only programs on the same Mac can reach it:
 
 ```bash
 build/rowhide serve LFM2.5-8B-A1B-Q4_K_M.gguf
 ```
 
-It always takes the most likely token, unless you give it a `--temperature`. `build/rowhide` without anything else lists the options.
+After a restart, `chat` and `serve` have to read a long text again. With `--keep`, they read only the end of it, because they save what the model remembers in `~/Library/Caches/rowhide`, here up to 10&nbsp;GB. Your texts are in these files, so Rowhide only writes them if you ask for it.
 
-With `--keep 10`, `chat` and `serve` write what the model remembers of long texts to `~/Library/Caches/rowhide`, up to 10 GB, and go on with them after a restart instead of reading them again. These files contain your texts, so nothing is kept unless you ask for it.
+```bash
+build/rowhide --keep 10 serve LFM2.5-8B-A1B-Q4_K_M.gguf
+```
 
-## What's missing
+Rowhide always picks the most likely token, unless you set a `--temperature`. `ask` stops after 1,024 tokens at the latest, or after the number that you put behind the question. In `chat` and `serve`, a conversation can have 8,192 tokens, unless you choose another `--context`. `build/rowhide` alone lists the options.
 
-- Other models. Anything but these two is refused.
-- Many parts of the API: tools, JSON output, images, top-p. The server refuses what it can't do and says so.
-- More than one answer at a time. Requests wait for each other.
+## What it can't do yet
 
-## Why it's faster
+- **Two models only:** LFM2.5-8B-A1B and [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF), both as Q4_K_M files. There's code for Qwen3 and Llama models, but I've only tried it with tiny ones made of random numbers, and Llama's chat format is still missing.
+- **Writing gets slower after a long text.** With MiniCPM5 and all experts in memory, a new token takes about 11 ms after a short text, but 15 ms after 8,000 tokens. llama.cpp slows down as well there, from 15 to 21 ms.
+- **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so. Only top-p is accepted at temperature 0, where it changes nothing.
+- **One answer at a time.** Other requests wait.
+- **One Mac tested,** an M2 Pro with 16 GB.
 
-Most of the time goes into waiting for the SSD. In my trials it read about 3.3 GB per second, while the memory reads 193. So Rowhide asks the SSD for several experts at once, and keeps those in memory that were used most in the recent text.
+## How I measured
 
-One thing surprised me. While the GPU waits for the SSD, it has nothing to do, and it slows down. In my trials the next layer then took about twice as long. So Rowhide gives it some useless work in the meantime. [MiniMesh](https://arxiv.org/abs/2612.03838) had reported something similar on an M4.
+For writing, both programs answered the same 12 questions, and each answer was 128 tokens long. For reading, they got four texts: English, Japanese, C++ and Python. They took turns, and everything ran twice. llama.cpp is b13728 from December 27, 2026, with `--moe-cache-mib` set to the size of Rowhide's space for experts. I didn't measure how much memory it used in all. Both always took the most likely token, without speculative decoding.
 
-With all experts in memory, there is no SSD to wait for. There the gain comes from merging small steps on the GPU, which I worked out in [dram-per-token](https://github.com/koshibatRL/dram-per-token), my measurements of how this MacBook uses its memory.
+macOS likes to keep a copy of files in spare memory. When experts were on the SSD, neither program could get them from that copy.
 
-The name comes from the rows of DRAM, and from an idea that isn't built yet: hide the reads behind the calculation. If something can guess early which experts the next layers need, the SSD can fetch them while the GPU is still busy. It would take good guesses, though, and my first simple try found only 38% of the missing experts. [SP-MoE](https://arxiv.org/abs/2510.10302) and others do this between a GPU and its host memory.
+llama.cpp reads 512 tokens at a time unless you change it. I let it read the whole text at once, because that was faster.
 
-## Can I trust the answers?
+`python3 bench/speed.py LLAMA_SERVER MODEL.gguf` repeats the measurement for writing, and with `--read 2048` the one for reading. The first argument is the path to your `llama-server`. All times are in [bench](bench), for writing with [MiniCPM5](bench/MiniCPM5-15B-A2.5B-Q4_K_M.json) and [LFM2.5](bench/LFM2.5-8B-A1B-Q4_K_M.json), and for reading [2,048](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-2048.json) and [512 tokens](bench/MiniCPM5-15B-A2.5B-Q4_K_M-read-512.json). The figure shows version `a238e88`. The times for reading and for LFM2.5 are from `6464d07`. With the current version, I measured only two speeds, both with MiniCPM5: the speed after 8,000 tokens, and, with three questions, how fast it writes compared with the version published before it, `4ad2644`.
 
-The numbers are checked against a slow second program that calculates the same model in double precision. With a part of the experts on the SSD, the results have to be the same down to the last bit. To see whether the tests would notice a mistake, I put 40 mistakes into the engine on purpose, one at a time, and they noticed each of them. (An earlier version of this page said so about 29. A review then showed that one of them got through, and that others were missing.)
+## Does it calculate correctly?
 
-`make check` runs the tests with tiny models that it makes itself, in about a minute. `python3 tests/gate.py MODEL.gguf` does the comparison with a real one, which takes a few minutes.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two at some of the tokens, each on its own. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 126 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with LFM2.5 and at 19 with MiniCPM5.
 
-The measurements in the table come from `bench/speed.py`: 12 questions, 128 tokens each, both programs in turn. The llama.cpp is b13728 from December 27, 2026, with its cache for experts set to the same size and reading directly from the SSD.
+`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which can take half an hour.
 
-The [design notes](docs/design.md) and the [log](docs/log.md) of what I calculated, tried and measured are in Japanese.
+## More
 
-MIT license. The tokenizer and the block formats of the weights follow llama.cpp, which has the same license (Copyright 2023-2026 The ggml authors).
+- [Design notes](docs/design.md) and a [log](docs/log.md) of what I calculated, tried and measured, both in Japanese
+- The name comes from the *rows* of DRAM, and from *hiding* the time that the SSD takes behind the calculation. Rowhide already does this when it reads a long text, but not yet when it writes.
+
+I wrote Rowhide with Claude, from scratch in C++ and Metal, without MLX or ggml. MIT license. The tokenizer and the block formats of the weights follow llama.cpp, which has the same license (Copyright 2023-2026 The ggml authors).

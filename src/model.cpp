@@ -93,6 +93,7 @@ Shape shape_of(const Gguf &file) {
   // what the kernels do anyway
   must_be("attention.value_length", s.head_width);
   must_be("rope.dimension_count", s.head_width);
+  must_be("expert_shared_feed_forward_length", s.shared_expert ? s.expert_hidden : 0);
   must_be("vocab_size", s.words);
   const std::string table = "tokenizer.ggml.tokens";
   if (file.has(table) && file.texts(table).size() != static_cast<size_t>(s.words)) {

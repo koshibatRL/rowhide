@@ -33,7 +33,6 @@ struct Gpu::Inside {
   // finished. The fence stops it.
   id<MTLFence> fence;
   id<MTLSharedEvent> done;  // the number of the last steps that the GPU has finished
-  id<MTLResidencySet> resident;
   std::vector<id<MTLBuffer>> memories;
   std::vector<id<MTLComputePipelineState>> kernels;
   std::map<std::string, Kernel> known;
@@ -84,11 +83,6 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
     add_library(source_of_kernels());
-    NSError *error = nil;
-    in.resident = [in.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
-                                                     error:&error];
-    if (in.resident == nil) fail("no residency set", error);
-    [in.queue addResidencySet:in.resident];
     in.idle_queue = [in.device newCommandQueue];
     in.idle_result = [in.device newBufferWithLength:sizeof(uint32_t)
                                             options:MTLResourceStorageModePrivate];
@@ -116,14 +110,12 @@ int Gpu::add_library(const std::string &source) {
 Memory Gpu::allocate(size_t bytes) {
   Inside &in = *inside_;
   @autoreleasepool {
-    // we order the steps ourselves
+    // We order the steps ourselves. No residency set: with one on the queue and more than about
+    // 5 GB in it, the driver needed 0.3 ms more before each command buffer could start.
     const MTLResourceOptions how =
         MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
     id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
     if (buffer == nil) throw std::runtime_error("no memory for " + std::to_string(bytes) + " bytes");
-    [in.resident addAllocation:buffer];
-    [in.resident commit];
-    [in.resident requestResidency];
     in.memories.push_back(buffer);
     return {static_cast<char *>(buffer.contents), bytes, static_cast<int>(in.memories.size()) - 1};
   }

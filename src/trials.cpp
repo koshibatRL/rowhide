@@ -6,10 +6,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <random>
 #include <span>
@@ -211,9 +213,42 @@ bool again(Model &model, const std::vector<int> &tokens, bool single) {
   return true;
 }
 
+// A number that changes with any bit of what the model keeps of a block
+uint64_t number_of(const Model &model, int block) {
+  uint64_t sum = 0;
+  for (const std::span<char> &part : model.memory(block)) {
+    for (size_t i = 0; i < part.size(); i += sizeof(uint64_t)) {
+      uint64_t bits = 0;
+      std::memcpy(&bits, part.data() + i, std::min(sizeof(bits), part.size() - i));
+      sum = (sum ^ bits) * 0x9E3779B97F4A7C15ull;
+      sum ^= sum >> 32;
+    }
+  }
+  return sum;
+}
+
+// Reads a text from its beginning, the tokens that are alone one by one, and the others together
+void read_like(Model &model, std::span<const int> tokens, const std::vector<bool> &alone) {
+  model.forget();
+  for (size_t from = 0, to = 0; from < tokens.size(); from = to) {
+    while (to < tokens.size() && alone[to] == alone[from]) to++;
+    if (alone[from]) {
+      for (size_t i = from; i < to; i++) model.read(tokens[i]), model.wait();
+    } else if (to - from > 1) {
+      model.read(tokens.subspan(from, to - from));
+    } else {  // it has been read together with a token that is gone
+      model.read(std::vector<int>{tokens[from], 0});
+      if (!model.back_to(static_cast<int>(to))) throw std::runtime_error("cannot forget a token");
+    }
+  }
+  model.finish();
+}
+
 // Random conversations like those of chat and serve: they go on, go back, or begin anew, and sometimes
-// the program starts again. A second model reads each one from its beginning. Prints the largest
-// difference between the scores of the two, and how many tokens did not have to be read again.
+// the program starts again. A second model reads each one from its beginning, and has to find the same
+// scores, bit for bit. As a token that is read alone gets another rounding, it reads those alone that
+// the first one has read alone. Prints how many conversations were the same, and how many tokens did
+// not have to be read again.
 void talks(const Weights &weights, const Tokenizer &tokenizer, const std::string &folder, int rounds) {
   std::mt19937 random(5);
   const auto below = [&](size_t end) { return static_cast<int>(random() % end); };
@@ -230,7 +265,11 @@ void talks(const Weights &weights, const Tokenizer &tokenizer, const std::string
   std::vector<std::vector<int>> earlier;
   bool back_a_little = false;
   long kept = 0, all = 0;
-  double worst = 0;
+  int same = 0;
+  // Which tokens the model has read alone: those that it knows now, and those of each block that it
+  // knew at some time, as it may get the block back from the SSD
+  std::vector<bool> alone;
+  std::map<uint64_t, std::vector<bool>> blocks;
   for (int i = 0; i < rounds; i++) {
     std::vector<int> text;
     // One of the last few is often still on the SSD, and what the model found in between is not of it.
@@ -272,23 +311,33 @@ void talks(const Weights &weights, const Tokenizer &tokenizer, const std::string
       text.resize(std::min(text.size(), text.size() / BLOCK * BLOCK + 1 + random() % 8));
       back_a_little = text.size() > BLOCK;
     }
-    kept += talk->answer(text, below(10), [](const std::string &) { return true; }).kept;
-    all += static_cast<long>(text.size());
+    const auto known =
+        static_cast<size_t>(talk->answer(text, below(10), [](const std::string &) { return true; }).kept);
+    kept += static_cast<long>(known), all += static_cast<long>(text.size());
+    alone.resize(known);
+    alone.resize(static_cast<size_t>(model.length()), true);  // what it wrote
+    for (size_t k = known; k < text.size(); k++) alone[k] = text.size() - known == 1;
+    for (size_t k = 0; k + BLOCK <= alone.size(); k += BLOCK) {
+      const auto begin = alone.begin() + static_cast<std::ptrdiff_t>(k);
+      const uint64_t number = number_of(model, static_cast<int>(k / BLOCK));
+      if (k + BLOCK > known) {
+        blocks[number] = {begin, begin + BLOCK};
+      } else if (const auto found = blocks.find(number); found != blocks.end()) {
+        std::copy(found->second.begin(), found->second.end(), begin);
+      } else {
+        throw std::runtime_error("the model knows a block that it has never read");
+      }
+    }
 
     std::vector<int> now;
     for (int k = 0; k < model.length(); k++) now.push_back(model.written(k));
-    fresh.forget();
-    fresh.read(now);
-    fresh.finish();
-    for (int w = 0; w < model.words(); w++) {
-      const double apart = std::abs(double{model.scores()[w]} - double{fresh.scores()[w]});
-      worst = apart <= worst ? worst : apart;  // also if it is no number
-    }
+    read_like(fresh, now, alone);
+    same += std::memcmp(model.scores(), fresh.scores(), static_cast<size_t>(model.words()) * sizeof(float)) == 0;
     talk->keep();
     earlier.push_back(std::move(text));
     if (below(8) == 0 && !back_a_little) start();
   }
-  std::printf("{\"apart\": %.3g, \"kept\": %.3f}\n", worst, static_cast<double>(kept) / static_cast<double>(all));
+  std::printf("{\"same\": %d, \"kept\": %.3f}\n", same, static_cast<double>(kept) / static_cast<double>(all));
 }
 
 }  // namespace
@@ -332,7 +381,9 @@ int context_for(const std::string &what, const std::vector<std::vector<int>> &te
   if (what == "talks") return kContext;
   size_t longest = 0;
   for (const std::vector<int> &text : texts) longest = std::max(longest, text.size());
-  return static_cast<int>(longest) + (what == "write" ? count_in(others[0]) : 64) + 1;
+  // For scores no more than needed, so that a step that writes behind the last token has no room.
+  const int more = what == "write" ? count_in(others[0]) : what == "scores" ? 0 : 64;
+  return static_cast<int>(longest) + more + 1;
 }
 
 int try_out(const Weights &weights, const Gguf &file, const std::string &what,

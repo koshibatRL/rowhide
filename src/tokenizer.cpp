@@ -430,6 +430,10 @@ std::string Tokenizer::decode(int token) const {
 }
 
 std::vector<int> Tokenizer::conversation(std::span<const Message> messages) const {
+  for (const char *const mark : {"<|im_start|>", "<|im_end|>"}) {
+    if (encode(mark, false, true).size() == 1) continue;
+    throw std::runtime_error("the model wants another form of conversation than Rowhide knows");
+  }
   std::vector<int> tokens = encode("<|im_start|>", true, true);
   const auto add = [&](std::string_view part, bool special) {
     const std::vector<int> more = encode(part, false, special);

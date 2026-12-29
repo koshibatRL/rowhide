@@ -39,7 +39,9 @@ Batch::Batch(Model::Inside &model) : in(model) {
       {&who, (all_tokens * parts + groups * kStep) * 4},
       {&begins, groups * (all_tokens + 1) * 4}, {&items, all_tokens * parts * sizeof(Item)}};
   size_t sum = 0;
-  for (auto &[to, bytes] : pieces) to->offset = sum, sum += (bytes + 255) / 256 * 256;
+  for (auto &[to, bytes] : pieces) {
+    to->offset = sum, ends.push_back(sum + bytes), sum += (bytes + 255) / 256 * 256;
+  }
   room = in.gpu.allocate(sum);
   for (auto &[to, bytes] : pieces) to->memory = room.id;
   most_begins = groups * (all_tokens + 1);
@@ -81,6 +83,11 @@ void Batch::wait(uint64_t number) {
 void Batch::product(const Tensor &w, Place from, Place to, bool waits) {
   const int width = static_cast<int>(w.shape[0]), rows = static_cast<int>(w.shape[1]);
   if (width % 32 != 0 || rows % 32 != 0) throw std::runtime_error(w.name + ": an unusual size");
+  // The GPU writes behind the end of a piece without a word.
+  const size_t end = to.offset + static_cast<size_t>(whole(n)) * static_cast<size_t>(rows) * sizeof(float);
+  if (end > *std::upper_bound(ends.begin(), ends.end(), to.offset)) {
+    throw std::runtime_error(w.name + ": no room for its products");
+  }
   const auto nsg = static_cast<int16_t>(rows % 128 == 0 ? 8 : rows % 64 == 0 ? 4 : 2);
   const int full = n / TILE, rest = n % TILE;
   for (const bool last : {false, true}) {

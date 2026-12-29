@@ -63,6 +63,7 @@ struct Batch {
 
   Model::Inside &in;
   Memory room;
+  std::vector<size_t> ends;  // of its pieces, in rising order
   std::vector<Step> steps;
   int first = 0, n = 0;  // the tokens that the stages work on now
 
