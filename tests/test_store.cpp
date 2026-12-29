@@ -438,7 +438,10 @@ void test_stop() {
   for (const int until : {0, 2, 9}) {
     store.begin(0, 1, uses), store.expect(1);
     std::vector<Store::Place> places(1);
-    assert(refuses([&] { store.take(0, Names{1}, places); }));
+    for (const int layer : {0, 2}) {  // also one that is not swept
+      assert(refuses([&] { store.take(layer, Names{1}, places); }));
+      assert(refuses([&] { store.prepare(layer, Names{1}); }));
+    }
     assert(refuses([&] { store.expect(0); }) && refuses([&] { store.leave(1, 0); }));
     for (int each = 0; each < until; each++) {
       assert(refuses([&] { store.leave(0, each); }));
