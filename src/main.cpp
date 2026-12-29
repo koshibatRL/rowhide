@@ -3,6 +3,7 @@
 //                                            tokens
 //   rowhide chat MODEL                        the same for each line of the input, in one text
 //   rowhide serve MODEL                       the same for other programs, see server.h
+//   rowhide tidy MODEL                        puts the pieces of the file together, see pieces.h
 // The others are for tests, see trials.h. Before all that, there can be options, see below. Without
 // --share, the tests keep all experts in memory, and the others as many as fit.
 #include <fcntl.h>
@@ -33,6 +34,7 @@
 #include "gguf.h"
 #include "gpu.h"
 #include "model.h"
+#include "pieces.h"
 #include "server.h"
 #include "shelf.h"
 #include "talk.h"
@@ -48,6 +50,8 @@ using rowhide::Gpu;
 using rowhide::Model;
 using rowhide::Shelf;
 
+// With 1 MB at once, as the store reads, pieces of this size take about a tenth longer. TODO
+constexpr double kSmallPiece = 256 * 1024;
 
 double now_ms() { return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e6; }
 
@@ -101,15 +105,21 @@ std::string all_of_program() {
 // Two models at once do not fit into the memory: then the GPU stands still, sometimes for minutes.
 // So each program that loads one waits here for the others. Only small ones, as in the tests, may run
 // together, and as long as one of them runs, a large one has to wait. The lock ends with the program.
+// Whoever waits holds the other lock, so that no new program gets ahead: otherwise a large model could
+// wait forever while small ones come and go.
 void wait_for_turn(const Gguf &model) {
   uint64_t bytes = 0;
   for (const rowhide::Tensor &each : model.tensors()) bytes += each.bytes;
-  const int kind = bytes < 100'000'000 ? LOCK_SH : LOCK_EX;
+  const int kind = bytes < 200'000'000 ? LOCK_SH : LOCK_EX;
   // only to read, because it may belong to another user
-  const int file = open("/tmp/one-model-at-a-time.lock", O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
-  if (file >= 0 && flock(file, kind | LOCK_NB) == 0) return;
-  std::fprintf(stderr, "waiting until another program has finished with its model\n");
-  if (file < 0 || flock(file, kind) != 0) throw std::runtime_error("cannot get the lock");
+  const auto lock = [](const char *path) { return open(path, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); };
+  const int file = lock("/tmp/one-model-at-a-time.lock"), next = lock("/tmp/one-model-at-a-time.next");
+  if (file < 0 || next < 0) throw std::runtime_error("cannot get the lock");
+  if (flock(next, LOCK_EX | LOCK_NB) != 0 || flock(file, kind | LOCK_NB) != 0) {
+    std::fprintf(stderr, "waiting until another program has finished with its model\n");
+    if (flock(next, LOCK_EX) != 0 || flock(file, kind) != 0) throw std::runtime_error("cannot get the lock");
+  }
+  close(next);
 }
 
 // Bytes that all experts need together, and everything else that belongs to the model and its text.
@@ -236,6 +246,27 @@ struct Options {
   }
 };
 
+// Says so if the file lies in so many pieces on the SSD that the experts take much longer to read.
+void warn_of_pieces(const Gguf &file, double share) {
+  const double size = share < 1 ? rowhide::piece_size(file.path()) : 0;
+  if (size == 0 || size > kSmallPiece) return;
+  std::fprintf(stderr, "The file lies on the SSD in pieces of about %.0f KB, which makes the model slower. This puts\n"
+                       "them together, and does not change what is in it: rowhide tidy \"%s\"\n",
+               size / 1024, file.path().c_str());
+}
+
+void put_together(const std::string &path) {
+  const bool seen = isatty(STDERR_FILENO) != 0;
+  const rowhide::Tidied done = rowhide::tidy(path, [&](double part) {
+    if (seen) std::fprintf(stderr, "\r%3.0f%%", part * 100);
+  });
+  if (seen) std::fprintf(stderr, "\r    \r");
+  std::printf("%zu pieces, before %zu\n", done.after, done.before);
+  if (!done.over) {
+    std::printf("macOS finds no larger places for the rest. With more free space on the SSD, try again.\n");
+  }
+}
+
 int run(int argc, char **argv) {
   const Options options(argc, argv);
   double share = options.share > 0 ? options.share : 1;  // for the tests
@@ -245,14 +276,17 @@ int run(int argc, char **argv) {
   };
   if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
   const bool trial = argc > 3 && rowhide::is_trial(what, static_cast<size_t>(argc) - 4);
-  if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve" || what == "drop") && has({3})) &&
+  if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve" || what == "tidy" || what == "drop") && has({3})) &&
       !((what == "tokens" || what == "share") && has({4})) && !trial) {
     std::fprintf(stderr, "usage: rowhide [OPTIONS] ask MODEL \"QUESTION\" [COUNT]\n"
                          "       rowhide [OPTIONS] chat MODEL\n"
-                         "       rowhide [OPTIONS] serve MODEL\n\n"
+                         "       rowhide [OPTIONS] serve MODEL\n"
+                         "       rowhide tidy MODEL\n\n"
                          "MODEL is a GGUF file, and COUNT the most tokens of the answer (1024).\n"
                          "chat reads one question per line and remembers those before.\n"
-                         "serve answers programs that know the API of OpenAI, only on this Mac.\n\n"
+                         "serve answers programs that know the API of OpenAI, only on this Mac.\n"
+                         "tidy writes the parts of the file again that lie in many small pieces on the\n"
+                         "SSD. No program may use the file meanwhile.\n\n"
                          "  --share S        share of the experts that stays in memory, up to 1\n"
                          "                   (as many as fit)\n"
                          "  --cpu S          share of the experts that the CPU calculates while the\n"
@@ -273,6 +307,14 @@ int run(int argc, char **argv) {
   if (what == "drop") {
     std::printf("%.4f\n", rowhide::drop_from_cache(argv[2]));
     return 0;
+  }
+  if (what == "tidy") {
+    put_together(argv[2]);
+    return 0;
+  }
+  if (rowhide::is_half_tidy(argv[2])) {
+    throw std::runtime_error(std::string("rowhide tidy is not done with this file, or was stopped. ") +
+                             "If it does not run any more, start it again: rowhide tidy \"" + argv[2] + "\"");
   }
   const Gguf file(argv[2]);
   if (what == "share") {
@@ -309,6 +351,7 @@ int run(int argc, char **argv) {
                            std::min(static_cast<double>(gpu.most_memory()), most_for_model() + kSpare));
     }
     warn_of_memory(needs, share);
+    warn_of_pieces(file, share);
     const std::string mark = rowhide::mark_of_file(file.path());
     rowhide::Weights weights(gpu, file, share);
     weights.cpu = options.cpu;

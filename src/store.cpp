@@ -361,13 +361,12 @@ void Store::take(int number, std::span<const int> experts, std::span<Place> plac
       }
       if (slot == nullptr) throw std::runtime_error("no slot is free");  // cannot happen
       work.put(layer, experts[i], *slot, true);
-    } else if (!expert.slot->good()) {
-      there = false;  // a guess is still on its way, or could not be read and gets another try
-      if (expert.slot->quiet()) {
-        work.put(layer, experts[i], *expert.slot, true);
-      } else {
-        work.hurry(layer, experts[i]);
-      }
+    } else if (!expert.slot->quiet()) {
+      there = false;  // a guess is still on its way,
+      work.hurry(layer, experts[i]);
+    } else if (expert.slot->lost()) {
+      there = false;  // or could not be read and gets another try
+      work.put(layer, experts[i], *expert.slot, true);
     }
     if (!there) layer.asked.push_back(expert.slot);
     places[i] = Work::places(layer.file, expert.slot->begin, experts[i]);

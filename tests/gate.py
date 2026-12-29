@@ -3,10 +3,10 @@
     python3 tests/gate.py [--all | --mutants [--only PART_OF_A_NAME]] [MODEL.gguf ...]
 
 Without models, it makes tiny ones with random weights, which takes seconds. A real model takes
-minutes, and shows errors that only large sums have. The engine reads texts one token at a time,
-and then again with many at once. For some of the tokens (with --all, for each), a slow program in
-double precision checks the result, see tests/reference.cpp. Then the engine goes on writing. It
-passes if
+about half an hour, and shows errors that only large sums have. The engine reads texts one token at
+a time, and then again with many at once. For some of the tokens (with --all, for each), a slow
+program in double precision checks the result, see tests/reference.cpp. Then the engine goes on
+writing. It passes if
   - the errors of the scores and of what it keeps for later tokens are below LIMITS, except for a
     few tokens of real models, see SPREAD,
   - it never leaves an expert out that is better than a chosen one by more than the limit,
@@ -50,7 +50,8 @@ TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.s
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 # But in real models, a few tokens make every tiny error grow. For these, the limit is SPREAD times
 # the error of the reference when something shakes all of its numbers a little, and at most MOST.
-# docs/log.md tells where the number comes from.
+# docs/log.md tells where the number comes from. Only one token of a text may be like that, and one
+# more for every 20 that are checked.
 SPREAD = 11 * 41
 MOST = 1e-5
 TALKS = 100  # conversations
@@ -61,6 +62,7 @@ TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
 LONG_TEXT = 4096 + 512 + 1  # more than it reads at once, and a single one is left in the end
 WRITTEN = 50  # tokens
 SHARE = 0.25  # of the experts in memory
+GUESSING = (0.6, 0.4, 0.25, 0.15)  # the same, where the engine often guesses wrong
 ROOM = 0.55  # of the memory of this computer, for a model
 CPU = 0.4  # of the experts that the CPU calculates, for texts of any length
 BLOCK = 256  # tokens, see src/shared.h
@@ -72,15 +74,15 @@ class Mutant:
     old: str
     new: str
     file: str = "kernels.metal"
-    # The test that has to notice it: "reading", "many" (at once), "writing" (if it only shows when
-    # the engine writes ahead or needs the SSD) and "again" (it goes back, or draws a token) are the
-    # parts of this one, and the others are programs with arguments.
+    # The test that has to notice it: "reading", "many" (at once), "guesses", "writing" (if it only
+    # shows when the engine writes ahead or needs the SSD) and "again" (it goes back, or draws a
+    # token) are the parts of this one, and the others are programs with arguments.
     test: str = "reading"
     says: tuple[str, ...] = ()  # parts of messages, one of which comes if the engine notices it
 
 
 CORES = ("cores.cpp", "build/test_cores")
-OWN = ("reading", "many", "access", "writing", "again")  # tests, see Mutant
+OWN = ("reading", "many", "guesses", "access", "writing", "again")  # tests, see Mutant
 
 # What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
 # one token or for many
@@ -174,7 +176,13 @@ MUTANTS = [
         "writing",
         NONE,
     ),
-    Mutant("the GPU does not run ahead", "kAhead = 6;", "kAhead = 0;", "model.cpp", "writing"),
+    Mutant(
+        "the GPU does not run ahead",
+        "kLayersAhead = 6;",
+        "kLayersAhead = 0;",
+        "model.cpp",
+        "writing",
+    ),
     Mutant(
         "guesses for the wrong layer",
         "store.prepare(static_cast<int>(next), chosen_ones(next));",
@@ -252,9 +260,23 @@ MUTANTS = [
         "build/test_store",
     ),
     Mutant(
+        "places from before the guesses",
+        "if (!bring(m, part)) prepare(m + 1), submit(",
+        "if (!bring(m, part)) submit(",
+        "model.cpp",
+        "guesses",
+    ),
+    Mutant(
+        "a guess that has begun is dropped",
+        "each.pending == &pending && each.given == 0; };",
+        "each.pending == &pending; };",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
         "a lost guess",
-        "        work.put(layer, experts[i], *expert.slot, true);\n",
-        "",
+        "      work.put(layer, experts[i], *expert.slot, true);\n    }",
+        "    }",
         "store.cpp",
         "build/test_store",
     ),
@@ -1136,9 +1158,9 @@ def real_case(model: Path) -> Case:
 
 
 def tiny_cases(folder: Path) -> list[Case]:
-    """Both kinds of models, with random tokens. The numbers of the first do not lie in the file as
+    """All kinds of models, with random tokens. The numbers of the first do not lie in the file as
     usual. The second has more experts than the store has spare slots. In the third, no expert is
-    good for some of the tokens, and it cannot read many at once. The last one is wider, and its
+    good for some of the tokens, and it cannot read many at once. The fourth is wider, and its
     queries and keys are so small that the smallest numbers in a formula matter."""
     kinds = {
         "lfm2moe": tiny("lfm2moe", align=4096),
@@ -1250,6 +1272,7 @@ def check(
                 over = [what for what, limit in LIMITS.items() if not row[what] <= limit]
                 good = not over or (case.real and all(grows(row, what) for what in over))
                 rough += bool(over)
+                good = good and rough <= 1 + len(wanted) // 20
                 if not good:
                     program.kill()
                     break
@@ -1307,12 +1330,26 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     missing, guessed, right = (
         sum(row[name] for row in rows) for name in ("missing", "guessed", "right")
     )
-    if missing == 0 or model.stem == "no good expert":  # it has no room for guesses
+    if model.stem in ("no good expert", "qwen3", "llama"):  # no room for guesses, or no experts
         return True
     good = guessed > missing / 10 and right > guessed / 2
     print(f"    {missing} experts from the SSD, {guessed} of them guessed, {right} right:", end=" ")
     print("ok" if good else "WRONG", flush=True)
     return good
+
+
+def check_guesses(version: Version, case: Case, folder: Path) -> bool:
+    """With less and less memory, wrong guesses push out what a layer still needs. It depends on the
+    time that the SSD takes whether that happens while the GPU looks at it, so this tries often."""
+    texts = [text[:600] for text in case.texts.values()]
+    first = run(version, case.model, texts, folder)
+    for share in GUESSING * 4:
+        if run(version, case.model, texts, folder, share=share) != first:
+            print(f"    {share:.0%} of the experts in memory: OTHER NUMBERS WRONG", flush=True)
+            return False
+    some = ", ".join(f"{share:.0%}" for share in GUESSING)
+    print(f"    {some} of the experts in memory, 4 times each: the same bits ok", flush=True)
+    return True
 
 
 def check_parts(version: Version, case: Case, folder: Path) -> bool:
@@ -1518,6 +1555,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
             elif mutant.test == "many":
                 good = check(version, case, folder, False, single=False)
                 good = good and check_parts(version, case, folder)
+            elif mutant.test == "guesses":
+                good = check_guesses(version, case, folder)
             elif mutant.test == "access":
                 good = check_access(version, case, folder)
             elif mutant.test == "again":
