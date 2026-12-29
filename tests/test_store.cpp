@@ -1104,7 +1104,8 @@ void test_guesses_wait() {
   for (int i = 0; i < 9; i++) take(1, {1, 2, 3, 4}), take(1, {5, 6, 7, 8}), take(1, {9, 10});
   store.prepare(1, Names{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
   assert(count(1) == 10 && holds(0, {0}) && holds(2, {0}));
-  assert(take(2, {4, 5, 6, 7}) == 4 && holds(0, {0}) && holds(2, {4, 5, 6, 7}) && count(1) == 7);
+  assert(!refuses([&] { assert(take(2, {4, 5, 6, 7}) == 4); }));
+  assert(holds(0, {0}) && holds(2, {4, 5, 6, 7}) && count(1) == 7);
 }
 
 void test_setups() {
