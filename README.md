@@ -22,6 +22,7 @@ There's one thing that llama.cpp does faster: the first long text after a start,
 Writing with half of the experts on the SSD is mostly waiting for it. The SSD reads about 3.3 GB per second, the memory about 193 GB. Both programs ask for several experts at once, and both keep experts that were used often lately. These are the differences I know of:
 
 - **The GPU runs ahead.** When experts are missing, the GPU doesn't stop. It goes on without them, up to six layers further. What it calculates there is wrong, but not by much, so it tells which experts these layers will probably need, and the SSD reads them early. As soon as the missing ones have arrived, the GPU calculates everything again, properly. The answer stays the same to the last bit. In a trial with MiniCPM5 and half of its experts in memory, half of the experts that would have been missing were found this way, and a token took 35 ms instead of 44.
+- **The layers share the space.** An expert that has to go can come from any layer, not only from the one that needs room. In a trial with MiniCPM5 and 75% of its experts in memory, a token took 8% less time than with a fixed number for each layer. With 25%, it made no difference.
 - **The GPU stays awake.** Without work, it slows down within a fraction of a millisecond. So if it still has to wait for the SSD, Rowhide gives it something useless to do. Before the GPU could run ahead, writing with half of the experts took about 1.4 times as long without this. I haven't measured how much power it costs.
 - **Experts go straight to their place.** llama.cpp reads them into a buffer first and copies them from there. I haven't measured what this brings.
 - **Fewer steps on the GPU.** The GPU loses time between steps, so Rowhide merges small ones into large ones. This helps most when everything is in memory. The code of the steps is faster, too. I worked out both in an earlier project, [dram-per-token](https://github.com/koshibatRL/dram-per-token).
@@ -49,6 +50,19 @@ Rowhide looks at how much memory is free and keeps as many experts there as fit.
 
 ```bash
 build/rowhide --share 0.5 ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+[Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF) is the model that Rowhide is really for, because it doesn't fit into 16&nbsp;GB. The file is 18.6&nbsp;GB:
+
+```bash
+curl -L -O https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf
+build/rowhide ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading an expert took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and it also makes the file faster for other programs:
+
+```bash
+build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
 ```
 
 For a conversation, use `chat`. It reads one question per line and remembers the ones before:
@@ -129,7 +143,7 @@ Every single time is in [bench](bench). The [log](docs/log.md) has more, but it'
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 166 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 182 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5.
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which takes about half an hour.
 
