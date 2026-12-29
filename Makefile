@@ -49,7 +49,7 @@ check: $(TESTS) $(OUT)/rowhide
 	python3 tests/server.py
 	python3 tests/gate.py
 
-# with the real models in models/NAME/, a few minutes
+# with the real models in models/NAME/, about half an hour for each
 gate: $(OUT)/rowhide
 	python3 tests/gate.py models/*/*-Q4_K_M.gguf
 

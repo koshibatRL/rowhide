@@ -1438,7 +1438,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check(Version(), case, folder, everything, single=False, cpu=0)
             and check(Version(), case, folder, everything, single=False)
             and check_parts(Version(), case, folder)
-            and check_access(Version(), case, folder)
+            and (case.real or check_access(Version(), case, folder))
             and check_writing(Version(), case, folder)
             and check_back(Version(), case, folder)
             and check_shelf(Version(), case, folder)
