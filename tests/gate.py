@@ -77,7 +77,7 @@ class Mutant:
 
 
 CORES = ("cores.cpp", "build/test_cores")
-OWN = ("reading", "many", "writing", "again")  # tests, see Mutant
+OWN = ("reading", "many", "access", "writing", "again")  # tests, see Mutant
 
 # What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
 # one token or for many
@@ -949,6 +949,43 @@ MUTANTS = [
         "model.cpp",
         "broken qwen3",
     ),
+    Mutant(
+        "only the first buffer",
+        "place < second ? w + (long)place*UNIT",
+        "true ? w + (long)place*UNIT",
+        test="access",
+    ),
+    Mutant(
+        "the second buffer begins later",
+        "(long)(place - second)*UNIT",
+        "(long)(place - second + 1)*UNIT",
+        test="access",
+        says=NONE,
+    ),
+    Mutant(
+        "the two buffers do not overlap",
+        "const size_t second = first > both ? first - both : 0;",
+        "const size_t second = first > both ? first : 0;",
+        "gpu.mm",
+        "access",
+        NONE,
+    ),
+    Mutant(
+        "a step only knows the first buffer",
+        "const bool second = place.offset >= from.second_begins;",
+        "const bool second = false;",
+        "gpu.mm",
+        "access",
+        NONE,
+    ),
+    Mutant(
+        "the memory for the work in two buffers, too",
+        "if (bytes <= most || longest == 0 || second == 0",
+        "if (bytes <= most || second == 0",
+        "gpu.mm",
+        "access",
+        NONE,
+    ),
 ]
 
 
@@ -1353,6 +1390,36 @@ def check_drawing(version: Version, case: Case, folder: Path) -> bool:
     return fine
 
 
+def check_access(version: Version, case: Case, folder: Path) -> bool:
+    """Puts the weights into two buffers. Then lets Metal look at each access of the kernels, as the
+    GPU itself says nothing about a wrong one. That takes long, so only for small models."""
+    texts = [text[:600] for text in case.texts.values() if len(text) > 1]
+    tokens, places, *out = (folder / name for name in ("tokens", "places", "s", "t"))
+    write_lines(tokens, texts)
+    write_lines(places, [[len(text) - 1] for text in texts])
+    two = {"ROWHIDE_BUFFER": "0.7"}
+    watched = {"MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
+    watched |= {"MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog"}
+    own = {"ROWHIDE_KERNELS": str(version.kernels)} if version.kernels else {}
+    same = clean = True
+    for how in (["--share", "1"], ["--share", str(SHARE)], ["--share", str(SHARE), "--single"]):
+        ends = []
+        for more in ({}, two, two | watched):
+            command: list[str | Path] = [version.program, *how, "--cpu", str(CPU), "scores"]
+            command += [case.model, tokens, *out, places]
+            environment = os.environ | own | more
+            done = subprocess.run(command, capture_output=True, text=True, env=environment)
+            if done.returncode != 0:
+                raise EngineError(done.stderr)
+            ends.append([path.read_bytes() for path in out])
+        same = same and ends[0] == ends[1]  # Metal watches other kernels, which round differently
+        clean = clean and "GPU Validation Enabled" in done.stderr
+        clean = clean and "Invalid" not in done.stderr and "missing" not in done.stderr
+    print("    in two buffers:", "the same bits," if same else "OTHER NUMBERS,", end=" ")
+    print("no access outside ok" if same and clean else f"clean: {clean} WRONG", flush=True)
+    return same and clean
+
+
 def passes(case: Case, folder: Path, everything: bool) -> bool:
     print(f"== {case.model.name}", flush=True)
     try:
@@ -1361,6 +1428,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check(Version(), case, folder, everything, single=False, cpu=0)
             and check(Version(), case, folder, everything, single=False)
             and check_parts(Version(), case, folder)
+            and check_access(Version(), case, folder)
             and check_writing(Version(), case, folder)
             and check_back(Version(), case, folder)
             and check_shelf(Version(), case, folder)
@@ -1391,6 +1459,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
             elif mutant.test == "many":
                 good = check(version, case, folder, False, single=False)
                 good = good and check_parts(version, case, folder)
+            elif mutant.test == "access":
+                good = check_access(version, case, folder)
             elif mutant.test == "again":
                 good = check_back(version, case, folder) and check_shelf(version, case, folder)
                 good = good and check_talks(version, case, folder)

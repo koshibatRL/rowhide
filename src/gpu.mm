@@ -56,7 +56,6 @@ struct Gpu::Inside {
   // finished. The fence stops it.
   id<MTLFence> fence;
   id<MTLSharedEvent> done;  // the number of the last steps that the GPU has finished
-  size_t longest_buffer = 0;
   std::vector<Region> regions;  // must outlive their buffers
   std::vector<Buffers> memories;
   std::vector<id<MTLComputePipelineState>> kernels;
@@ -104,10 +103,6 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
   @autoreleasepool {
     in.device = MTLCreateSystemDefaultDevice();
     if (in.device == nil) throw std::runtime_error("no GPU");
-    in.longest_buffer = in.device.maxBufferLength;
-    if (const char *const bytes = std::getenv("ROWHIDE_BUFFER")) {  // for tests with small models
-      in.longest_buffer = std::strtoull(bytes, nullptr, 10);
-    }
     in.queue = [in.device newCommandQueue];
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
@@ -145,17 +140,21 @@ Memory Gpu::allocate(size_t bytes, size_t longest) {
         MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
     const auto id_of_next = static_cast<int>(in.memories.size());
     const std::string none = "no memory for " + std::to_string(bytes) + " bytes";
-    if (bytes <= in.longest_buffer || longest == 0) {
+    // If it is too much for one buffer, two of them see the same memory. They overlap, so that
+    // whatever a kernel needs from a place lies in one of them.
+    const size_t page = NSPageSize(), all = (bytes + page - 1) / page * page;
+    size_t most = in.device.maxBufferLength;
+    if (const char *const part = std::getenv("ROWHIDE_BUFFER")) {  // for tests with small models
+      most = static_cast<size_t>(std::strtod(part, nullptr) * static_cast<double>(all));
+    }
+    const size_t first = most / page * page, both = (longest + page - 1) / page * page;
+    const size_t second = first > both ? first - both : 0;
+    if (bytes <= most || longest == 0 || second == 0 || all - second > first) {
       id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
       if (buffer == nil) throw std::runtime_error(none);
       in.memories.push_back({buffer, nil, SIZE_MAX});
       return {static_cast<char *>(buffer.contents), bytes, id_of_next};
     }
-    // Two buffers for the same memory. They overlap, so that whatever a kernel needs lies in one.
-    const size_t page = NSPageSize(), all = (bytes + page - 1) / page * page;
-    const size_t first = in.longest_buffer / page * page, both = (longest + page - 1) / page * page;
-    if (both >= first || all - (first - both) > first) throw std::runtime_error(none);
-    const size_t second = first - both;
     char *const data = in.regions.emplace_back(all).data;
     in.memories.push_back(
         {[in.device newBufferWithBytesNoCopy:data length:first options:how deallocator:nil],
