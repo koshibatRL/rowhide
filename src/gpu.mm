@@ -111,7 +111,7 @@ Memory Gpu::allocate(size_t bytes) {
   Inside &in = *inside_;
   @autoreleasepool {
     // We order the steps ourselves. No residency set: with one on the queue and more than about
-    // 5 GB in it, the driver needed 0.3 ms more before each command buffer could start.
+    // 5 GB in it, the driver needed up to 0.3 ms more before each command buffer could start.
     const MTLResourceOptions how =
         MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
     id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
