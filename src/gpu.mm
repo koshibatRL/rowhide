@@ -142,7 +142,7 @@ int Gpu::add_library(const std::string &source) {
   }
 }
 
-Memory Gpu::allocate(size_t bytes, size_t longest) {
+Memory Gpu::allocate(size_t bytes, size_t longest, size_t written) {
   Inside &in = *inside_;
   @autoreleasepool {
     // We order the steps ourselves. No residency set: with one on the queue and more than about
@@ -159,7 +159,7 @@ Memory Gpu::allocate(size_t bytes, size_t longest) {
       most = static_cast<size_t>(std::strtod(part, nullptr) * static_cast<double>(all));
     }
     const size_t first = most / page * page, both = (longest + page - 1) / page * page;
-    const size_t second = first > both ? first - both : 0;
+    const size_t second = first > both ? std::min(first - both, written / page * page) : 0;
     if (bytes <= most || longest == 0 || second == 0 || all - second > first) {
       id<MTLBuffer> buffer = [in.device newBufferWithLength:bytes options:how];
       if (buffer == nil) throw std::runtime_error(none);

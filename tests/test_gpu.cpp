@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -138,6 +139,36 @@ void test_trials() {
   assert(now[100] == 101);
 }
 
+// More memory than one buffer can have. What the GPU writes to must be in one of the two only, or a
+// kernel may find the old numbers there.
+void test_two_buffers() {
+  setenv("ROWHIDE_BUFFER", "0.7", 1);
+  constexpr size_t kPage = 16384, kAll = 100 * kPage, kLongest = 4 * kPage;
+  Gpu gpu;
+  assert(gpu.allocate(kAll).second == SIZE_MAX);  // the caller knows of no limit
+  assert(gpu.allocate(kAll, kLongest).second == 66 * kPage);
+  assert(gpu.allocate(kAll, kLongest, 80 * kPage).second == 66 * kPage);
+  assert(gpu.allocate(kAll, kLongest, 20 * kPage).second == SIZE_MAX);  // would be too long
+  const size_t written = 40 * kPage + 256;
+  const Memory memory = gpu.allocate(kAll, kLongest, written);
+  assert(memory.second == 40 * kPage && memory.bytes == kAll);
+  unsetenv("ROWHIDE_BUFFER");
+  std::memset(memory.data, 0, memory.bytes);
+  const Kernel add = gpu.kernel("add_one", {}, gpu.add_library(kSource));
+  std::vector<Step> steps;
+  for (const size_t place : {size_t{0}, 39 * kPage, written, 69 * kPage, 99 * kPage}) {
+    steps.push_back(step_of(add, memory, 32)), steps.back().places[0].offset = place;
+  }
+  gpu.wait(gpu.submit(steps));
+  for (size_t i = 0; i < kAll / 4; i++) {
+    uint32_t value;
+    std::memcpy(&value, memory.data + 4 * i, sizeof(value));
+    bool one = false;
+    for (const Step &step : steps) one = one || (4 * i >= step.places[0].offset && 4 * i < step.places[0].offset + 128);
+    assert(value == one);
+  }
+}
+
 // While the GPU runs ahead without some experts, a token may leave anything in its row of the cache,
 // and then the same token comes once more. The rows after it have no meaning, either.
 void test_old_rows(int width) {
@@ -194,6 +225,7 @@ void test_old_rows(int width) {
 int main() {
   test_order_and_limits();
   test_trials();
+  test_two_buffers();
   test_old_rows(64), test_old_rows(128);
   std::printf("gpu: ok\n");
 }

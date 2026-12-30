@@ -48,11 +48,6 @@ size_t Batch::bytes_needed(const Shape &shape, int context) {
   return sum;
 }
 
-size_t Batch::longest_piece(const Shape &shape, int context) {
-  const std::vector<size_t> all = pieces(shape, context);
-  return *std::max_element(all.begin(), all.end());
-}
-
 Batch::Batch(Model::Inside &model) : in(model) {
   const Shape &s = in.shape;
   const auto all_tokens = static_cast<size_t>(whole(std::min(kMost, in.context)));

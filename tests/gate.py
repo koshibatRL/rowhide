@@ -1289,9 +1289,16 @@ MUTANTS = [
         says=NONE,
     ),
     Mutant(
+        "the GPU writes through both buffers",
+        "std::min(first - both, written / page * page)",
+        "std::min(first - both, written + first)",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
         "the two buffers do not overlap",
-        "const size_t second = first > both ? first - both : 0;",
-        "const size_t second = first > both ? first : 0;",
+        "std::min(first - both, written / page * page)",
+        "std::min(first, written / page * page)",
         "gpu.mm",
         "access",
         NONE,
@@ -1309,8 +1316,7 @@ MUTANTS = [
         "if (bytes <= most || longest == 0 || second == 0",
         "if (bytes <= most || second == 0",
         "gpu.mm",
-        "access",
-        NONE,
+        "build/test_gpu",
     ),
     Mutant(
         "what was lent is only taken back if the part covers it",
