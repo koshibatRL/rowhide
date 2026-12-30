@@ -174,7 +174,7 @@ def tiny(
     used, head = (4, 64) if lfm else (16 if minicpm else 8, 64 if llama else 128)
     layers = 4 if lfm else layers or 3
     heads = width // head if lfm or llama else HEADS
-    heads_kv = [0, 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
+    heads_kv = [0, heads // 2, 0, 1] if lfm else [1] * layers  # 0: a short convolution
     settings: dict[str, Value] = {
         "block_count": layers,
         "context_length": 8192,

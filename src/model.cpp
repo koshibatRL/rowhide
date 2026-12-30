@@ -678,18 +678,14 @@ void Lending::begin(const std::vector<Kept> &kept, int context) {
   Store &store = *weights.store;
   // For tests: a small model would need no SSD any more if it had all of the memory.
   const char *const given = std::getenv("ROWHIDE_LEND");
-  const double share = given ? std::strtod(given, nullptr) : 1;
-  const auto end_of = [&](Store::Part all) {
-    const auto bytes = static_cast<size_t>(share * static_cast<double>(all.end - all.begin));
-    return Store::Part{all.end - bytes, all.end};
-  };
-  store.add(end_of(weights.text_room)), store.add(end_of(store.spare_part()));
+  const size_t most = given ? std::strtoul(given, nullptr, 10) : SIZE_MAX;  // slots in each part
+  store.add(weights.text_room, most), store.add(store.spare_part(), most);
   for (const Kept &each : kept) {
     if (each.inputs) continue;
     for (int i = 0; i < each.count; i++) {
       const auto count = static_cast<int>(rows_in_cache(context));
       const Rows &added = rows.emplace_back(Rows{each.places[i].offset, each.bytes, count, count});
-      store.add(end_of(part(added.begin, added.begin + static_cast<size_t>(count) * added.bytes)));
+      store.add(part(added.begin, added.begin + static_cast<size_t>(count) * added.bytes), most);
     }
   }
   lend(0);

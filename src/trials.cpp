@@ -381,18 +381,18 @@ int count_in(const std::string &text) {
 }
 
 int context_for(const std::string &what, const std::vector<std::vector<int>> &texts,
-                const std::vector<std::string> &others) {
+                const std::vector<std::string> &others, int wanted) {
   if (what == "talks") return kContext;
   size_t longest = 0;
   for (const std::vector<int> &text : texts) longest = std::max(longest, text.size());
   // For scores no more than needed, so that a step that writes behind the last token has no room.
   const int more = what == "write" ? count_in(others[0]) : what == "scores" ? 0 : 64;
-  return static_cast<int>(longest) + more + 1;
+  return std::max(static_cast<int>(longest) + more + 1, wanted);
 }
 
 int try_out(const Weights &weights, const Gguf &file, const std::string &what,
             const std::vector<std::vector<int>> &texts, const std::vector<std::string> &others,
-            const Sampling &sampling, bool single) {
+            const Sampling &sampling, bool single, int context) {
   if (what == "compare") {
     std::vector<Contender> contenders{{"now", ""}};
     for (const std::string &path : std::span(others).subspan(1)) {
@@ -407,7 +407,7 @@ int try_out(const Weights &weights, const Gguf &file, const std::string &what,
     talks(weights, Tokenizer(file), others[0], count_in(others[1]));
     return 0;
   }
-  Model model(weights, context_for(what, texts, others));
+  Model model(weights, context);
   if (what == "shelf") {
     Shelf shelf(others[0], 1 << 30, mark_of_file(file.path()));
     for (const std::vector<int> &text : texts) from_shelf(model, shelf, text, single);

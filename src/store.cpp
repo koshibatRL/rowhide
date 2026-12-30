@@ -642,7 +642,7 @@ void Store::stop() {
 
 size_t Store::spares() const { return work_->spares.size(); }
 
-void Store::add(Part part) {
+void Store::add(Part part, size_t most) {
   Work &work = *work_;
   // A part goes to one group as a whole. Slots of different sizes would leave more of it unused.
   Work::Group *least = nullptr;
@@ -651,9 +651,10 @@ void Store::add(Part part) {
     if (least == nullptr || group.more * least->own < least->more * group.own) least = &group;
   }
   if (least == nullptr) return;
-  for (size_t at = part.begin; at + least->bytes <= part.end; at += least->bytes, least->more++) {
+  for (size_t end = part.end; most > 0 && end - part.begin >= least->bytes; end -= least->bytes, most--) {
     Work::Slot &slot = work.more.emplace_back();
-    slot.begin = at, slot.end = at + least->bytes;
+    slot.begin = end - least->bytes, slot.end = end;
+    least->more++;
     slot.group = static_cast<size_t>(least - work.groups.data());
   }
 }

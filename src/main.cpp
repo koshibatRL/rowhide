@@ -189,11 +189,13 @@ double number(const char *text) {
 struct Options {
   double share = 0;  // 0: as much as fits
   double cpu = -1;   // see Weights
-  int context = 8192;
+  int context = 0;   // tokens; 0: as many as usual
   int port = 8080;
   bool single = false, seeded = false;
   uint64_t keep = 0;  // bytes on the SSD for texts
   rowhide::Sampling sampling;
+
+  int context_of_talk() const { return context > 0 ? context : 8192; }
 
   Options(int &argc, char **&argv) {
     for (; argc > 1 && std::strncmp(argv[1], "--", 2) == 0; argc--, argv++) {
@@ -326,7 +328,7 @@ int run(int argc, char **argv) {
   const Gguf file(argv[2]);
   check_pieces();  // it may have begun just now, see tidy()
   if (what == "share") {
-    std::printf("%.2f\n", choose_share(Needs(file, options.context), number(argv[3]), INFINITY));
+    std::printf("%.2f\n", choose_share(Needs(file, options.context_of_talk()), number(argv[3]), INFINITY));
     return 0;
   }
   if (what == "tokens") {
@@ -352,7 +354,7 @@ int run(int argc, char **argv) {
     const int count = argc == 5 ? count_in(argv[4]) : 1024;
     Gpu gpu;
     wait_for_turn(file);
-    const int size = what == "ask" ? static_cast<int>(question.size()) + count + 1 : options.context;
+    const int size = what == "ask" ? static_cast<int>(question.size()) + count + 1 : options.context_of_talk();
     const Needs needs(file, size);
     if (options.share == 0) {
       share = choose_share(needs, static_cast<double>(rowhide::take_note().free_bytes),
@@ -392,14 +394,15 @@ int run(int argc, char **argv) {
   Gpu gpu;
   const double start = now_ms();
   wait_for_turn(file);
-  warn_of_memory(Needs(file, rowhide::context_for(what, texts, others)), share);
-  rowhide::Weights weights(gpu, file, share, rowhide::context_for(what, texts, others));
+  const int context = rowhide::context_for(what, texts, others, options.context);
+  warn_of_memory(Needs(file, context), share);
+  rowhide::Weights weights(gpu, file, share, context);
   weights.cpu = options.cpu;
   const size_t all = weights.text_start > 0 ? weights.text_start : weights.memory.bytes;
   const size_t experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
                (now_ms() - start) / 1e3, all >> 20, experts >> 20);
-  return rowhide::try_out(weights, file, what, texts, others, options.sampling, options.single);
+  return rowhide::try_out(weights, file, what, texts, others, options.sampling, options.single, context);
 }
 
 }  // namespace

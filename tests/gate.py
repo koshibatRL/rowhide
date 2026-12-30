@@ -1425,7 +1425,7 @@ MUTANTS = [
         "",
         "model.cpp",
         "lent",
-        NONE,
+        (*NONE, "the model knows a block that it has never read"),
     ),
     Mutant(
         "the cache gets its rows too late",
@@ -1444,8 +1444,9 @@ class Version:
 
     program: Path = ROOT / "build" / "rowhide"
     kernels: Path | None = None
-    lent: float = 0  # of the memory that lies idle. All of it, as usual, only with real models:
-    # it is so much that small ones would not need the SSD any more.
+    # So many experts may be in each part of the memory that lies idle. Only real models get as many
+    # as there is room for, as usual: small ones would not need the SSD any more.
+    lent: int | None = 0
 
 
 def together(*lists: Sequence[Any]) -> Iterator[Any]:
@@ -1499,7 +1500,8 @@ def engine(version: Version, *arguments: str | Path) -> str:
     environment = own_environment()
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
-    environment["ROWHIDE_LEND"] = str(version.lent)
+    if version.lent is not None:
+        environment["ROWHIDE_LEND"] = str(version.lent)
     good = version.program == Version().program and not version.kernels
     patience = None if good else 150  # a broken one may never end
     for more_tries in range(9, -1, -1):
@@ -1592,6 +1594,7 @@ def run(
     share: float | None = None,
     single: bool = True,
     cpu: float = CPU,
+    context: int = 0,
 ) -> list[tuple[bytes, bytes]]:
     """For each text, the scores of the engine at the positions wanted (or all), and the trace.
     With as many experts in memory as possible, unless there is a share.
@@ -1603,6 +1606,7 @@ def run(
     write_lines(places, wanted or [list(range(len(text))) for text in texts])
     how = ["--single"] if single else []
     how += ["--share", str(share or most(model)), "--cpu", str(cpu)]
+    how += ["--context", str(context)] if context else []
     engine(version, *how, "scores", model, tokens, scores, trace, places)
     with scores.open("rb") as a, trace.open("rb") as b:
         return list(together(pieces(a, wanted or texts), pieces(b, texts)))
@@ -1906,16 +1910,22 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
 
 
 def check_lent(version: Version, case: Case, folder: Path) -> bool:
-    """Memory that lies idle holds experts until a text needs it. Reads, and writes until the end of
-    the cache, with some or all of it. Goes back in the texts, too."""
-    texts = [text[:700] for text in case.texts.values()]
+    """Memory that lies idle holds experts until a text needs it. Reads in parts, and writes until
+    the text has reached those in the cache, with up to so many in each part of the memory. Then it
+    goes back in the texts, too."""
+    model, every = case.model, [token for text in case.texts.values() for token in text]
+    every = (4 * every)[:1100]
+    texts = [every, every[100:140], every[200:900]]
+    parts = [[*range(99, len(text) - 1, 100), len(text) - 1] for text in texts]
     tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
+    context = 1200  # tokens; the last text ends with 1100
+    how = ["--share", str(SHARE), "--context", str(context)]
     ends, missing = [], []
-    for lent in (0, 0.02, 0.2, 1):
+    for lent in (0, 1, 2, None):
         its = replace(version, lent=lent)
-        read = run(its, case.model, texts, folder, share=SHARE, single=False)
-        write_lines(tokens, texts[1:3])
-        said = engine(its, "--share", str(SHARE), "write", case.model, tokens, "500", *out)
+        read = run(its, model, texts, folder, parts, SHARE, single=False, context=context)
+        write_lines(tokens, texts[1:])
+        said = engine(its, *how, "write", model, tokens, "400", *out)
         rows = [json.loads(line) for line in said.splitlines()]
         ends.append([read, [row["tokens"] for row in rows], *(path.read_bytes() for path in out)])
         missing.append(sum(row["missing"] for row in rows))
@@ -1923,15 +1933,14 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     less = missing[-1] < missing[0] / 2 or missing[0] == 0
     print(f"    in idle memory: {', '.join(map(str, missing))} experts from the SSD,", end=" ")
     print("the same bits ok" if good and less else "OTHER NUMBERS, OR NO USE WRONG", flush=True)
-    some = replace(version, lent=0.05)
-    return (
-        good and less and check_back(some, case, folder) and check_talks(some, case, folder, SHARE)
-    )
+    some = replace(version, lent=1)
+    good = good and less and check_back(some, case, folder)
+    return good and check_talks(some, case, folder, SHARE)
 
 
 def passes(case: Case, folder: Path, everything: bool) -> bool:
     print(f"== {case.model.name}", flush=True)
-    now = Version(lent=1) if case.real else Version()
+    now = Version(lent=None) if case.real else Version()
     try:
         good = (
             check(now, case, folder, everything, single=True)

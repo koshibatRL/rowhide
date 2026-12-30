@@ -101,8 +101,9 @@ class Store {
   struct Part {
     size_t begin = 0, end = 0;
   };
-  // Cuts such a part into slots, for layers that got the least so far. Nobody uses them before lend().
-  void add(Part part);
+  // Cuts such a part into slots, for layers that got the least so far, but not more than `most`. They
+  // lie at its end, as a text fills its memory from the beginning. Nobody uses them before lend().
+  void add(Part part, size_t most = SIZE_MAX);
   // From now on, slots that lie in the part as a whole hold experts.
   void lend(Part part);
   // The store does not touch the part any more. An expert that is there moves to the slot of the one

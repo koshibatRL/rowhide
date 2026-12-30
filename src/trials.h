@@ -38,13 +38,13 @@ std::vector<std::vector<int>> texts_in(const std::string &path);  // throws std:
 // Whether there is such a command, with so many others after TOKENS
 bool is_trial(const std::string &what, size_t others);
 
-// How many tokens its model has to keep
+// How many tokens its model has to keep, or more if somebody wants so
 int context_for(const std::string &what, const std::vector<std::vector<int>> &texts,
-                const std::vector<std::string> &others);
+                const std::vector<std::string> &others, int wanted);
 
 // Runs it. Returns the code for the end of the program.
 int try_out(const Weights &weights, const Gguf &file, const std::string &what,
             const std::vector<std::vector<int>> &texts, const std::vector<std::string> &others,
-            const Sampling &sampling, bool single);
+            const Sampling &sampling, bool single, int context);
 
 }  // namespace rowhide

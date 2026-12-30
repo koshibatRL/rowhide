@@ -1150,7 +1150,9 @@ void test_lent() {
       const size_t slot = bytes[0] + bytes[1] + bytes[2] + 3 * kBlock;
       size_t count = kSlots * (second ? 1 : 3);
       const auto lent = [&](const Store::Part &part) {
-        for (size_t at = part.begin; at + slot <= part.end; at += slot) count += at >= store->first_lent(part);
+        for (size_t end = part.end; end - part.begin >= slot; end -= slot) {
+          count += end - slot >= store->first_lent(part);
+        }
       };
       for (size_t p = 0; p < kParts; p++) {
         if ((p == 1) == second) lent(parts[p].part);
@@ -1230,7 +1232,6 @@ void test_lent() {
             store->leave(layer, each);
           }
           step[layer] += 9;
-          for (Names &each : last) each.clear();
         } else {
           store->lend(spares);
         }
