@@ -265,7 +265,9 @@ void put_together(const std::string &path) {
   });
   if (seen) std::fprintf(stderr, "\r    \r");
   std::printf("%zu pieces, before %zu\n", done.after, done.before);
-  if (!done.over && stopped == 0) {
+  if (stopped != 0) {
+    std::printf("Stopped. The file is complete. To go on with the rest, start it again.\n");
+  } else if (!done.over) {
     std::printf("macOS finds no larger places for the rest. With more free space on the SSD, try again.\n");
   }
 }

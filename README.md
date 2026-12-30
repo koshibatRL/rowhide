@@ -59,7 +59,7 @@ curl -L -O https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B
 build/rowhide ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?"
 ```
 
-If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading an expert took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and it also makes the file faster for other programs:
+If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading an expert took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and it also makes the file faster for other programs. Don't use the file for anything else meanwhile:
 
 ```bash
 build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
@@ -143,7 +143,7 @@ Every single time is in [bench](bench). The [log](docs/log.md) has more, but it'
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 200 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 203 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5.
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which takes about half an hour.
 

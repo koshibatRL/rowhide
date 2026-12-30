@@ -125,9 +125,16 @@ std::string name_of_copy(const std::string &path) {
 
 // Goes in the end, unless a part may be missing in the file.
 struct Copy : File {
-  bool needed;
-  explicit Copy(const std::string &name) : File(name, O_RDWR | O_CREAT | O_NOFOLLOW), needed(size() > 0) {
-    if (flock(id, LOCK_EX | LOCK_NB) != 0) throw std::runtime_error("rowhide tidy already runs for this file");
+  bool needed = true;
+  explicit Copy(const std::string &name) : File(name, O_RDWR | O_CREAT | O_NOFOLLOW) {
+    if (flock(id, LOCK_EX | LOCK_NB) != 0) {
+      if (errno == EWOULDBLOCK) throw std::runtime_error("rowhide tidy already runs for this file");
+      const std::runtime_error error = cannot("lock", path);
+      if (size() == 0) unlink(name.c_str());
+      throw error;
+    }
+    if (fstat(id, &about) != 0) throw cannot("open", path);  // again, as nobody else changes it now
+    needed = size() > 0;
     struct stat now {};
     if (stat(name.c_str(), &now) != 0 || now.st_ino != about.st_ino) {  // the other took it away just now
       throw std::runtime_error("rowhide tidy has just ended for this file, so try again");
@@ -183,15 +190,28 @@ void repair(const File &file, const Copy &copy) {
     copy.read(part.get(), kept.bytes, kPage);
     whole = head_of(part.get(), kept.size, kept.offset, kept.bytes) == kept;
   }
-  if (!marked && !whole) return;  // it stopped before it changed the file, or while all of it was there
-  if (!marked) missing = kept;    // the attribute gets lost on the way through some other file systems
+  const auto fits = [&](const Head &head) {  // whether this part of the file is there
+    if (head.size != file.size()) return false;
+    file.read(old.get(), head.bytes, head.offset);
+    return head_of(old.get(), head.size, head.offset, head.bytes) == head;
+  };
+  if (!marked && !whole) {
+    // It stopped while it wrote the copy: then the file still has the part that the beginning of the copy
+    // tells, whether that is the old or the new one.
+    if (copy.size() < kPage || !is_head(kept) || fits(kept)) return;
+    throw std::runtime_error("a part of " + file.path + " may be missing, because rowhide tidy was stopped, and " +
+                             "the copy of it, " + copy.path + ", is damaged. Download the model again");
+  }
+  // The attribute gets lost on the way through some other file systems, or may be that of the part before.
+  if (!marked || (whole && !(kept == missing) && fits(missing))) missing = kept;
+  if (fits(missing)) return;
 
-  const std::runtime_error changed(file.path + " is not the file any more that rowhide tidy worked on when it was " +
-                                   "stopped. If you are sure that this one is complete, delete " + copy.path +
-                                   (marked ? ", and run: xattr -d " + std::string(kMissing) + " \"" + file.path + "\"" : ""));
+  const std::runtime_error changed(
+      file.path + " does not fit " + copy.path + ", which rowhide tidy left there when it was stopped. If you have " +
+      "another file under this name now and it is complete, delete " + copy.path +
+      (marked ? " and run: xattr -d " + std::string(kMissing) + " \"" + file.path + "\"" : "") +
+      ". If not, download the model again");
   if (missing.size != file.size()) throw changed;
-  file.read(old.get(), missing.bytes, missing.offset);
-  if (head_of(old.get(), missing.size, missing.offset, missing.bytes) == missing) return;
   if (!whole || !(kept == missing)) {
     throw std::runtime_error("a part of " + file.path + " is missing, because rowhide tidy was stopped. The copy of " +
                              "it is not in " + copy.path + ". Put it back there, or download the model again");
@@ -283,8 +303,14 @@ Tidied tidy(const std::string &path, const std::function<bool(double)> &progress
       is_there();  // probably all of it, as there is no hole
       throw error;
     }
-    file.write(part, bytes, at);
-    file.settle();
+    try {
+      file.write(part, bytes, at);
+      file.settle();
+    } catch (const std::runtime_error &error) {
+      throw std::runtime_error(std::string(error.what()) + ". A part of the file is missing now, so no program can " +
+                               "use it. The part is in " + copy.path + ". Make some room on the SSD, and start " +
+                               "rowhide tidy again");
+    }
     if (!is_there()) {
       throw std::runtime_error("the SSD does not give back what was written; the right bytes are in " + copy.path);
     }

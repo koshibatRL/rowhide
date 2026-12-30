@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -47,7 +48,7 @@ off_t all_pieces = 0;  // if not 0, the pieces of all files seem to have this ma
 size_t die_before = SIZE_MAX;  // this one of the ops
 bool noting = false;
 bool quick = false;  // leaves out what takes most of the time: settling, and the look at all processes
-bool no_holes = false, no_places = false, full = false, spoil = false;  // what goes wrong
+bool no_holes = false, no_places = false, no_locks = false, full = false, no_room = false, spoil = false;  // what goes wrong
 
 template <typename F> F *real(const char *name) {
   static_assert(std::is_function_v<F>);
@@ -68,6 +69,7 @@ extern "C" {
 ssize_t pwrite(int file, const void *from, size_t bytes, off_t offset) {
   const auto *const data = static_cast<const char *>(from);
   note(Op::kWrite, file, static_cast<uint64_t>(offset), {data, data + bytes});
+  if (no_room && !ops.back().copy) return errno = ENOSPC, -1;
   std::vector<char> wrong(data, data + bytes);
   if (spoil && !ops.back().copy) wrong[bytes / 2] ^= 1, spoil = false, from = wrong.data();
   return real<ssize_t(int, const void *, size_t, off_t)>("pwrite")(file, from, bytes, offset);
@@ -95,6 +97,11 @@ int fcntl(int file, int what, ...) {
   }
   return real<int(int, int, ...)>("fcntl")(file, what, with);
 }
+int flock(int file, int how) {
+  if (no_locks) return errno = ENOTSUP, -1;
+  return real<int(int, int)>("flock")(file, how);
+}
+int usleep(useconds_t time) { return no_room ? 0 : real<int(useconds_t)>("usleep")(time); }
 int fsetxattr(int file, const char *name, const void *value, size_t bytes, uint32_t at, int how) {
   const auto *const data = static_cast<const char *>(value);
   note(Op::kMark, file, 0, {data, data + bytes});
@@ -224,7 +231,13 @@ void test_when_not_to() {
   assert(refuses("cannot see the pieces") && is_clean() && rowhide::scattered(path) == 0);
   no_places = false, no_holes = true;
   assert(refuses("cannot write anew") && is_clean() && now() == std::vector(truth.begin(), truth.begin() + kSize));
-  no_holes = false, full = true;
+  no_holes = false, no_locks = true;
+  assert(refuses("cannot lock") && is_clean());
+  no_locks = false, noting = no_room = true;
+  assert(refuses("Make some room") && rowhide::is_half_tidy(path));
+  noting = no_room = false, tidy();
+  assert(is_clean() && now() == std::vector(truth.begin(), truth.begin() + kSize));
+  scatter(), full = true;
   rowhide::Tidied done = tidy();
   assert(done.written == 0 && !done.over && done.before == done.after && is_clean());
   full = false;
@@ -271,64 +284,77 @@ void test_kill() {
   assert(missing == 3);
 }
 
-// Whatever happens before the last time that a file is settled is on the SSD. Of what comes after it,
-// any blocks of the data can be there, and the other changes up to any of them.
-void test_power_loss() {
-  const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
-  scatter(), ops.clear(), noting = true, tidy(), noting = false;
-  const std::vector<Op> all = ops;
-  std::mt19937_64 random(9);
-  int missing = 0;
-  for (size_t end = 0; end <= all.size(); end++) {
-    size_t settled[2] = {0, 0};
-    bool in_danger = false;
-    for (size_t i = 0; i < end; i++) {
-      if (all[i].kind == Op::kSettle) settled[all[i].copy] = i + 1;
-      in_danger = all[i].kind == Op::kHole || (in_danger && settled[0] != i + 1);
-    }
-    for (int draw = 0; draw < (in_danger ? 16 : 4); draw++) {
-      std::vector<char> file = wanted, copy, value;
-      bool exists = false;
-      size_t until[2] = {end, end};
-      for (const int copies : {0, 1}) {
-        if (random() % 2 == 0) until[copies] = settled[copies] + random() % (end - settled[copies] + 1);
-      }
-      const uint64_t odds = random() % 5;
-      for (size_t i = 0; i < end; i++) {
-        const Op &op = all[i];
-        const bool safe = i < settled[op.copy], ordered = i < until[op.copy];
-        std::vector<char> &to = op.copy ? copy : file;
-        if (op.copy && (safe || ordered)) exists = op.kind != Op::kUnlink;
-        if (op.kind == Op::kUnlink && ordered) copy.clear();
-        if (op.kind == Op::kMark && ordered) value = op.data;
-        if (op.kind == Op::kUnmark && ordered) value.clear();
-        if (op.kind == Op::kHole && ordered) std::fill_n(&to[op.offset], op.data.size(), 0);
-        if (op.kind != Op::kWrite) continue;
-        if (op.copy) to.resize(std::max<size_t>(to.size(), op.offset + op.data.size()));
-        for (size_t at = 0; at < op.data.size(); at += 4096) {
-          if (!safe && random() % 4 < odds) continue;
-          std::memcpy(&to[op.offset + at], &op.data[at], std::min<size_t>(4096, op.data.size() - at));
-        }
-      }
-      const auto lose_power = [&] {
-        put(path, file), mark(value);
-        real<int(const char *)>("unlink")(copy_of().c_str());
-        if (exists) put(copy_of(), copy);
-      };
-      lose_power();
-      if (file != wanted) {
-        missing++;
-        assert(rowhide::is_half_tidy(path));
-      }
-      tidy();
-      assert(now() == wanted && is_clean());
-      if (file == wanted) continue;
-      // The attribute may have got lost, if both files have been on another disk since then.
-      value.clear(), lose_power(), tidy();
-      assert(now() == wanted && is_clean());
+// What is on the SSD
+struct State {
+  std::vector<char> file, copy, value;  // the value of the attribute
+  bool copy_exists = false;
+};
+
+void set(const State &state) {
+  put(path, state.file), mark(state.value);
+  real<int(const char *)>("unlink")(copy_of().c_str());
+  if (state.copy_exists) put(copy_of(), state.copy);
+}
+
+// The computer loses its power after the first of these steps. What comes before the last time that a
+// file is settled is on the SSD. Of what comes after it, any blocks of the data can be there, and the
+// other changes up to any of them.
+State after(State state, const std::vector<Op> &all, size_t end, std::mt19937_64 &random) {
+  size_t settled[2] = {0, 0}, until[2] = {end, end};
+  for (size_t i = 0; i < end; i++) {
+    if (all[i].kind == Op::kSettle) settled[all[i].copy] = i + 1;
+  }
+  for (const int copies : {0, 1}) {
+    if (random() % 2 == 0) until[copies] = settled[copies] + random() % (end - settled[copies] + 1);
+  }
+  const uint64_t odds = random() % 5;
+  for (size_t i = 0; i < end; i++) {
+    const Op &op = all[i];
+    const bool safe = i < settled[op.copy], ordered = i < until[op.copy];
+    std::vector<char> &to = op.copy ? state.copy : state.file;
+    if (op.copy && ordered) state.copy_exists = op.kind != Op::kUnlink;
+    if (op.kind == Op::kUnlink && ordered) state.copy.clear();
+    if (op.kind == Op::kMark && ordered) state.value = op.data;
+    if (op.kind == Op::kUnmark && ordered) state.value.clear();
+    if (op.kind == Op::kHole && ordered) std::fill_n(&to[op.offset], op.data.size(), 0);
+    if (op.kind != Op::kWrite) continue;
+    if (op.copy) to.resize(std::max<size_t>(to.size(), op.offset + op.data.size()));
+    for (size_t at = 0; at < op.data.size(); at += 4096) {
+      if (!safe && random() % 4 < odds) continue;
+      std::memcpy(&to[op.offset + at], &op.data[at], std::min<size_t>(4096, op.data.size() - at));
     }
   }
-  assert(missing > 20);
+  return state;
+}
+
+void test_power_loss() {
+  const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
+  std::mt19937_64 random(9);
+  State start{wanted, {}, {}};
+  int missing = 0;
+  for (int time = 0; time < 2; time++) {  // the second time while tidy() repairs the file
+    set(start);
+    all_pieces = 4096;  // so that it writes all parts
+    ops.clear(), noting = true, tidy(), noting = false;
+    const std::vector<Op> all = ops;
+    assert(all.size() > 3 * 4);
+    State next;
+    for (size_t end = 0; end <= all.size(); end++) {
+      for (int draw = 0; draw < 12; draw++) {
+        State state = after(start, all, end, random);
+        set(state), tidy();
+        assert(now() == wanted && is_clean());
+        if (state.file == wanted) continue;
+        missing++, next = state;
+        set(state), assert(rowhide::is_half_tidy(path));
+        // The attribute may have got lost, if both files have been on another disk since then.
+        if (state.copy_exists) mark({}), tidy(), assert(now() == wanted && is_clean());
+      }
+    }
+    start = next;
+    all_pieces = 0;
+  }
+  assert(missing > 50);
 }
 
 // A part is missing, and somebody has done something with the files.
@@ -368,13 +394,21 @@ void test_changes() {
     assert(next != ops.end() && next[-3].kind == Op::kWrite && next[-3].copy);
     start(), put(copy_of(), next[-3].data);
     assert(refuses("Put it back there") && now() == broken && rowhide::is_half_tidy(path));
-  }
-  {  // It was stopped while it wrote the copy: a new part, but still the old place.
-    std::vector<char> other = copy;
-    const uint64_t place = hole->offset + kStep;
-    std::memcpy(&other[16], &place, sizeof(place));
-    start(), put(path, wanted), mark({}), put(copy_of(), other), tidy();
+    // The hole is in that one, and only the attribute is still that of the first one.
+    std::vector<char> other = wanted;
+    std::fill_n(&other[next->offset], next->data.size(), 0);
+    put(path, other), mark(value), tidy();
     assert(now() == wanted && is_clean());
+  }
+  // The attribute got lost, and the copy is not right: also if only the place where it belongs is not
+  for (const size_t change : {size_t{17}, size_t{40}, copy.size() - 1}) {
+    std::vector<char> other = copy;
+    other[change] ^= 0x40;
+    start(), mark({}), put(copy_of(), other);
+    assert(refuses("may be missing") && now() == broken && now(copy_of()) == other);
+    // But it can be like that if tidy() was stopped while it wrote the copy.
+    put(path, wanted);
+    if (change > 64) tidy(), assert(now() == wanted && is_clean());
   }
   // another file under the same name, also with the same size
   std::vector<char> next(truth.rbegin(), truth.rbegin() + kSize), longer = next, shorter = next;
@@ -382,7 +416,7 @@ void test_changes() {
   for (const std::vector<char> &other : {next, longer, shorter}) {
     for (const bool marked : {true, false}) {
       start(), put(path, other), mark(marked ? value : std::vector<char>());
-      assert(refuses("is not the file any more") && now() == other && now(copy_of()) == copy);
+      assert(refuses("does not fit") && now() == other && now(copy_of()) == copy);
       // It says what to do.
       assert(unlink(copy_of().c_str()) == 0);
       if (marked) assert(refuses("") && now() == other), mark({});
@@ -404,7 +438,7 @@ void test_changes() {
   scatter(), ops.clear(), noting = true, spoil = true;
   assert(refuses("does not give back") && now() != wanted && rowhide::is_half_tidy(path));
   noting = false;
-  assert(refuses("is not the file any more"));  // a wrong byte is neither a hole nor right
+  assert(refuses("does not fit"));  // a wrong byte is neither a hole nor right
   assert(unlink(copy_of().c_str()) == 0);
   mark({});
 }
