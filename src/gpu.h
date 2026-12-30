@@ -68,8 +68,10 @@ class Gpu {
   Gpu &operator=(const Gpu &) = delete;
 
   // With `longest`, it may be more than a kernel can reach from one start. No kernel must need more
-  // bytes than that from a place.
-  Memory allocate(size_t bytes, size_t longest = 0);
+  // bytes than that from a place before `written`, and none may write to one. From there on, all
+  // places are in the second buffer: what a kernel writes through one buffer may still look old to the
+  // next one through the other, even behind a barrier.
+  Memory allocate(size_t bytes, size_t longest = 0, size_t written = SIZE_MAX);
   size_t most_memory() const;  // bytes that the GPU can use in all
 
   // A set of kernels from other source code than that of the program, for comparisons. Returns a

@@ -512,7 +512,6 @@ void Model::Inside::send(bool choose) {
 namespace {
 size_t work_for(const Shape &s, int context);
 size_t rows_in_cache(int context) { return static_cast<size_t>((context + 31) / 32 * 32); }
-size_t bytes_of_heads(const Shape &s, int heads_kv) { return static_cast<size_t>(heads_kv * s.head_width) * 2; }
 }  // namespace
 
 Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), file(f) {
@@ -577,12 +576,6 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
     work = pages(work_for(shape, context));
     room = Batch::can(shape) ? Batch::bytes_needed(shape, context) : 0;
     bytes = text_start + work + room;
-    if (room > 0) largest = std::max(largest, Batch::longest_piece(shape, context));
-    for (const int heads : shape.heads_kv) {
-      largest = std::max(largest, bytes_of_heads(shape, heads) * rows_in_cache(context));
-    }
-    const size_t turns = static_cast<size_t>(context) * static_cast<size_t>(shape.head_width);
-    largest = std::max({largest, turns * sizeof(float), static_cast<size_t>(shape.words) * sizeof(float)});
   }
   if (bytes > gpu.most_memory()) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
@@ -597,7 +590,7 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
     const auto count = static_cast<size_t>(parts ? shape.experts : 1);
     largest = std::max(largest, static_cast<size_t>(tensor->bytes) / count);
   }
-  memory = gpu.allocate(bytes, largest);
+  memory = gpu.allocate(bytes, largest, text_start > 0 ? text_start : SIZE_MAX);
   second_ = memory.second == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(memory.second / UNIT);
 
   reader = std::make_unique<Reader>(file.path(), Reader::Setup{});
