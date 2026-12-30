@@ -1273,6 +1273,63 @@ void test_lent() {
   assert(losses > 300);
 }
 
+// The same, with one part and one thing at a time
+void test_lending_examples() {
+  const Store::Setup setup{kExperts, 3, 16};
+  const std::vector<Experts> two = {layers[0], layers[0]};  // they share six slots
+  const size_t slot = kBytes[0][0] + kBytes[0][1] + kBytes[0][2] + 3 * kBlock;
+  const size_t own = (Store::bytes_needed(two, setup) + kBlock - 1) / kBlock * kBlock, bytes = 5 * slot;
+  const std::unique_ptr<char, decltype(&std::free)> room(
+      static_cast<char *>(std::aligned_alloc(kBlock, own + 40 * kBlock)), std::free);
+  char *const begin = room.get();
+  Reader reader(path, {1, 1 << 20});
+  Store store(reader, two, setup, begin);
+  const Store::Part part{own, own + bytes};
+  store.add(part);
+  assert(store.first_lent(part) == part.end);
+
+  // Only whole slots are lent.
+  store.lend({part.begin, part.begin + slot - 1}), store.lend({part.begin + 1, part.begin + slot});
+  store.lend({part.begin + slot + 1, part.begin + 3 * slot - 1});
+  assert(store.first_lent(part) == part.end);
+  store.lend({part.begin + slot, part.begin + 2 * slot});
+  assert(store.first_lent(part) == part.begin + slot);
+  store.take_back({part.begin + 2 * slot - 1, part.end});
+  assert(store.first_lent(part) == part.end);
+
+  // Guesses leave slots for a step of as many others. With the slots that are lent, there is room for them.
+  const Names nine = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+  store.prepare(0, nine);
+  assert(store.counts().guessed == 0);
+  store.lend(part);
+  store.prepare(0, nine);
+  const uint64_t guessed = store.counts().guessed;
+  assert(guessed > 0);
+  settle(reader);
+  store.take_back(part);
+  store.prepare(1, nine);
+  assert(store.counts().guessed == guessed);
+
+  // The memory comes back while the SSD writes there, and nobody writes there after that.
+  std::mt19937_64 random(12);
+  for (int i = 0; i < 400; i++) {
+    store.lend(part);
+    for (const int layer : {0, 1}) store.prepare(layer, random_names(random, 4, i));
+    for (volatile uint64_t wait = random() % 20000; wait > 0;) wait = wait - 1;
+    store.take_back(part);
+    std::memset(begin + own, i % 100, bytes);
+    settle(reader);
+    assert(std::all_of(begin + own, begin + own + bytes, [&](char c) { return c == i % 100; }));
+    // so that the next guesses need the SSD again
+    for (const int layer : {0, 1}) {
+      std::vector<Store::Place> places(3);
+      const Names named = random_names(random, 3, i + 6);
+      store.take(layer, named, places);
+      assert(store.wait(layer, 0));
+    }
+  }
+}
+
 // What has been guessed for a layer waits for its step, whatever other layers need until then. But
 // if they have nothing else left, it goes.
 void test_guesses_wait() {
@@ -1472,6 +1529,7 @@ int main() {
   test_slots_that_come_late();
   test_shared_slots();
   test_lent();
+  test_lending_examples();
   test_guesses_wait();
   test_empty_slots();
   test_dropped_guesses();

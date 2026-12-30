@@ -83,7 +83,7 @@ class Mutant:
 
 
 CORES = ("cores.cpp", "build/test_cores")
-OWN = ("reading", "many", "guesses", "access", "writing", "again")  # tests, see Mutant
+OWN = ("reading", "many", "guesses", "access", "writing", "again", "lent")  # tests, see Mutant
 
 # What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
 # one token or for many
@@ -1309,6 +1309,132 @@ MUTANTS = [
         "access",
         NONE,
     ),
+    Mutant(
+        "what was lent is only taken back if the part covers it",
+        "if (slot.lent && slot.begin < part.end && slot.end > part.begin) work.give_back(slot);",
+        "if (slot.lent && slot.begin >= part.begin && slot.end <= part.end) work.give_back(slot);",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "an expert that loses its slot is forgotten",
+        "rank(*other, to.expert) < rank(*owner, number);",
+        "false;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "an expert that loses its slot always gets another",
+        "rank(*other, to.expert) < rank(*owner, number);",
+        "true;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "memory goes back while the SSD writes there",
+        "  Reader::wait(slot.pending, 0);\n  const bool good",
+        "  const bool good",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "a slot that is lent only in part",
+        "if (slot.lent || slot.begin < part.begin || slot.end > part.end) continue;",
+        "if (slot.lent || slot.begin < part.begin || slot.begin >= part.end) continue;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "only two matrices move",
+        "for (size_t m = 0; m < 3; m++) std::memcpy(memory + there[m]",
+        "for (size_t m = 0; m < 2; m++) std::memcpy(memory + there[m]",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "the spare slots are lent during a sweep",
+        "  work_->check_spares();\n",
+        "",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "guesses count on slots that are gone",
+        "slot.lent = false, groups[slot.group].slots--;",
+        "slot.lent = false;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "the end does not wait for lent memory",
+        "  for (Work::Slot &slot : work_->more) Reader::wait(slot.pending, 0);\n",
+        "",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "the first lent slot is overlooked",
+        "if (slot.lent && slot.end > part.begin) first",
+        "if (slot.lent && slot.begin > part.begin) first",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "old experts in the cache",
+        "    std::memset(weights.memory.data + begin, 0, next - begin);\n",
+        "",
+        "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "old experts after the last token",
+        "static_cast<size_t>(whole(n) - n) * row);",
+        "0 * row);",
+        "batch.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "a text grows into lent memory",
+        "  need(length + 1);\n",
+        "",
+        "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "many tokens go into lent memory",
+        "  in.need(in.length + n);\n",
+        "",
+        "batch.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "the room for reading stays lent",
+        "    store->take_back(in.weights.text_room);\n",
+        "",
+        "batch.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "a text from the SSD goes into lent memory",
+        "    inside_->need(end);\n",
+        "",
+        "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "the cache gets its rows too late",
+        "return (tokens / 64 + 2) * 64;",
+        "return tokens;",
+        "inside.h",
+        "lent",
+        NONE,
+    ),
 ]
 
 
@@ -1847,6 +1973,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = good and check_parts(version, case, folder)
             elif mutant.test == "guesses":
                 good = check_guesses(version, case, folder)
+            elif mutant.test == "lent":
+                good = check_lent(version, case, folder)
             elif mutant.test == "access":
                 good = check_access(version, case, folder)
             elif mutant.test == "again":
