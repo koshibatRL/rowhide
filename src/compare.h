@@ -9,7 +9,9 @@
 
 namespace rowhide {
 
-constexpr int kComparedTokens = 72;  // after the text, in each round; the context needs room for them
+// After the text, in each round; the context needs room for them. The times are for comparing kernels:
+// as the text goes in token by token, the room for reading always holds experts, unlike in a chat.
+constexpr int kComparedTokens = 72;
 
 struct Contender {
   std::string name;

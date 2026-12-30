@@ -1452,8 +1452,9 @@ MUTANTS = [
     ),
     Mutant(
         "experts that never came count",
-        "    counts.missing--, counts.dropped++;\n    if (expert.guessed) counts.guessed--;\n",
-        "",
+        "guessed--;\n    expert.guessed = false, slot.expert = -1;",
+        "guessed--;\n    expert.guessed = false, slot.expert = -1;\n"
+        "    counts.missing++, counts.dropped--;",
         "store.cpp",
         "build/test_store",
     ),
@@ -1491,6 +1492,15 @@ MUTANTS = [
         "if (weights.text_context == context && !weights.text_used) {",
         "if (weights.text_context == context) {",
         "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "a new model lends what the last one has lent",
+        "explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }",
+        "explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }\n"
+        "  ~Lending() { weights.text_used = false; }",
+        "inside.h",
         "lent",
         NONE,
     ),
@@ -1993,9 +2003,11 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
         ends.append([read, [row["tokens"] for row in rows], *(path.read_bytes() for path in out)])
         missing.append(sum(row["missing"] for row in rows))
     good = all(each == ends[0] for each in ends)
-    less = missing[-1] < missing[0] / 2 or missing[0] == 0
+    # Small models have room for most of the others there, real ones only for a few more.
+    less = missing[-1] < missing[0] * (1 if case.real else 0.5) or missing[0] == 0
     print(f"    in idle memory: {', '.join(map(str, missing))} experts from the SSD,", end=" ")
-    print("the same bits ok" if good and less else "OTHER NUMBERS, OR NO USE WRONG", flush=True)
+    print("the same bits" if good else "OTHER NUMBERS", end=" ")
+    print("ok" if good and less else "WRONG" if less else "but NO USE WRONG", flush=True)
     good = good and less
     if case.real:  # what follows comes anyway
         return good

@@ -21,8 +21,8 @@ class Weights {
   // share: of the experts of each layer that fit into the memory. If it is 1, all are there from
   // the start, and the SSD is not needed later. Throws std::runtime_error.
   // context: that of the first Model that will use the weights. If not all experts are in memory, that
-  // model gets its own memory from here, and what it does not need yet holds experts meanwhile. Every
-  // other one gets memory of its own, even if the first is gone.
+  // model gets its own memory from here, and what it does not need yet holds experts meanwhile. A later
+  // one gets memory of its own, even if the first is gone, or shares that of another model.
   Weights(Gpu &gpu, const Gguf &file, double share = 1, int context = 0);
   ~Weights();
 

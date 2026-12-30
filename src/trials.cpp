@@ -252,18 +252,20 @@ void read_like(Model &model, std::span<const int> tokens, const std::vector<bool
 // the program starts again. A second model reads each one from its beginning, and has to find the same
 // scores, bit for bit. As a token that is read alone gets another rounding, it reads those alone that
 // the first one has read alone. Prints how many conversations were the same, and how many tokens did
-// not have to be read again.
+// not have to be read again. Shortly before the end, a new model takes the place of the first one, and
+// must not use memory again that the first one has lent.
 void talks(const Weights &weights, const Tokenizer &tokenizer, const std::string &folder, int rounds) {
   std::mt19937 random(5);
   const auto below = [&](size_t end) { return static_cast<int>(random() % end); };
-  Model model(weights, kContext), fresh(weights, kContext);
+  auto first = std::make_unique<Model>(weights, kContext);
+  Model fresh(weights, kContext);
   std::unique_ptr<Shelf> shelf;
   std::unique_ptr<Talk> talk;
   const auto start = [&] {
     const uint64_t most = below(2) ? 1 << 30 : 2 << 20;  // so small that old blocks have to go
-    model.forget();
+    first->forget();
     shelf = std::make_unique<Shelf>(folder, most, "");
-    talk = std::make_unique<Talk>(model, tokenizer, shelf.get());
+    talk = std::make_unique<Talk>(*first, tokenizer, shelf.get());
   };
   start();
   std::vector<std::vector<int>> earlier;
@@ -275,6 +277,13 @@ void talks(const Weights &weights, const Tokenizer &tokenizer, const std::string
   std::vector<bool> alone;
   std::map<uint64_t, std::vector<bool>> blocks;
   for (int i = 0; i < rounds; i++) {
+    if (i == rounds * 3 / 4) {
+      talk.reset(), first.reset();
+      first = std::make_unique<Model>(weights, kContext);
+      start();
+      back_a_little = false;
+    }
+    Model &model = *first;
     std::vector<int> text;
     // One of the last few is often still on the SSD, and what the model found in between is not of it.
     const auto one_of_the_last = [&](size_t few) {
