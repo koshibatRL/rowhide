@@ -386,7 +386,7 @@ int context_for(const std::string &what, const std::vector<std::vector<int>> &te
   size_t longest = 0;
   for (const std::vector<int> &text : texts) longest = std::max(longest, text.size());
   // For scores no more than needed, so that a step that writes behind the last token has no room.
-  const int more = what == "write" ? count_in(others[0]) : what == "scores" ? 0 : 64;
+  const int more = what == "write" ? count_in(others[0]) : what == "scores" ? 0 : kComparedTokens;
   return std::max(static_cast<int>(longest) + more + 1, wanted);
 }
 
@@ -401,7 +401,7 @@ int try_out(const Weights &weights, const Gguf &file, const std::string &what,
       if (source.empty()) throw std::runtime_error("no kernels in " + path);
       contenders.push_back({path, source});
     }
-    return compare(weights, contenders, texts[0], count_in(others[0])) ? 0 : 3;
+    return compare(weights, contenders, texts[0], count_in(others[0]), context) ? 0 : 3;
   }
   if (what == "talks") {
     talks(weights, Tokenizer(file), others[0], count_in(others[1]));

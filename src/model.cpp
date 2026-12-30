@@ -581,7 +581,8 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
     for (const int heads : shape.heads_kv) {
       largest = std::max(largest, bytes_of_heads(shape, heads) * rows_in_cache(context));
     }
-    largest = std::max(largest, static_cast<size_t>(shape.words) * sizeof(float));
+    const size_t turns = static_cast<size_t>(context) * static_cast<size_t>(shape.head_width);
+    largest = std::max({largest, turns * sizeof(float), static_cast<size_t>(shape.words) * sizeof(float)});
   }
   if (bytes > gpu.most_memory()) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
@@ -691,15 +692,6 @@ void Lending::begin(const std::vector<Kept> &kept, int context) {
   lend(0);
   store.lend(weights.text_room), store.lend(store.spare_part());
   store.fill();
-}
-
-Lending::~Lending() {
-  Store &store = *weights.store;
-  for (const Rows &each : rows) {
-    store.take_back(part(each.begin, each.begin + static_cast<size_t>(each.count) * each.bytes));
-  }
-  store.take_back(weights.text_room), store.take_back(store.spare_part());
-  weights.text_used = false;
 }
 
 // The caches of all layers grow alike. So that not all of them need their memory at the same token, one

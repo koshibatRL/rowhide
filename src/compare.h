@@ -9,6 +9,8 @@
 
 namespace rowhide {
 
+constexpr int kComparedTokens = 72;  // after the text, in each round; the context needs room for them
+
 struct Contender {
   std::string name;
   std::string source;  // of the kernels; empty: those of the program
@@ -21,6 +23,6 @@ struct Contender {
 // The result is valid, and this returns true, if at least 8 rounds and most of them were good, all
 // wrote the same tokens, and the interval of the first one against itself contains 1.
 bool compare(const Weights &weights, const std::vector<Contender> &contenders,
-             const std::vector<int> &text, int rounds);
+             const std::vector<int> &text, int rounds, int context);
 
 }  // namespace rowhide

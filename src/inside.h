@@ -60,15 +60,14 @@ struct Batch;
 // Taking turns is not new: servers do it with the memory of their GPUs, see arXiv 2604.02715.
 struct Lending {
   explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }
-  ~Lending();
   struct Rows {
     size_t begin = 0;  // in the memory of the weights
     size_t bytes = 0;  // of a row
     int count = 0;
     int kept = 0;  // so many rows from the first on hold no experts
   };
-  // As far as the kernels go when the text has so many tokens: they work on up to 64 at a time.
-  static int with_margin(int tokens) { return (tokens / 64 + 2) * 64; }
+  // So many rows a text of so many tokens needs. The kernels go on to the next multiple of 32.
+  static int with_margin(int tokens) { return tokens + 64; }
   Store::Part part(size_t begin, size_t end) const {
     return {begin - weights.store_start, end - weights.store_start};
   }

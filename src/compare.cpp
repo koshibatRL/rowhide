@@ -12,7 +12,7 @@
 namespace rowhide {
 namespace {
 
-constexpr int kWritten = 72, kCounted = 60;  // tokens in a round; the first ones warm the GPU up
+constexpr int kWritten = kComparedTokens, kCounted = 60;  // tokens in a round; the first ones warm the GPU up
 constexpr int kAhead = 2;  // tokens that the GPU gets before it has finished the last one
 constexpr int kDraws = 4000;
 constexpr double kEnough = 0.7;  // share of the rounds that have to be good
@@ -47,8 +47,7 @@ Range judged(const std::vector<double> &ratios) {
 }  // namespace
 
 bool compare(const Weights &weights, const std::vector<Contender> &contenders,
-             const std::vector<int> &text, int rounds) {
-  const int context = static_cast<int>(text.size()) + kWritten;
+             const std::vector<int> &text, int rounds, int context) {
   std::vector<std::string> names;
   std::vector<std::unique_ptr<Model>> models;
   const auto add = [&](const std::string &name, const std::string &source) {

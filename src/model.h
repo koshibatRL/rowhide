@@ -21,7 +21,8 @@ class Weights {
   // share: of the experts of each layer that fit into the memory. If it is 1, all are there from
   // the start, and the SSD is not needed later. Throws std::runtime_error.
   // context: that of the first Model that will use the weights. If not all experts are in memory, that
-  // model gets its own memory from here, and what it does not need yet holds experts meanwhile.
+  // model gets its own memory from here, and what it does not need yet holds experts meanwhile. Every
+  // other one gets memory of its own, even if the first is gone.
   Weights(Gpu &gpu, const Gguf &file, double share = 1, int context = 0);
   ~Weights();
 
@@ -41,7 +42,7 @@ class Weights {
   size_t text_start = 0;         // in the memory: that of the first model
   int text_context = 0;          // of that model; 0 if it has to get its memory elsewhere
   Store::Part text_room;         // for reading many tokens; in the store
-  mutable bool text_used = false;  // by a model
+  mutable bool text_used = false;  // by a model, now or earlier
   double cpu = -1;  // share of the experts that the CPU calculates when a model reads many tokens
                     // at once; below 0, the number of tokens decides
 

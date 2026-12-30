@@ -213,22 +213,22 @@ MUTANTS = [
     ),
     Mutant(
         "what the last step needed goes to another layer",
-        "named >= other.call : named == other.call;",
-        "named > other.call : false;",
+        "named == other.call : named >= other.call;",
+        "false : named > other.call;",
         "store.cpp",
         "build/test_store",
     ),
     Mutant(
         "guesses go to another layer",
-        "named >= other.call : named == other.call;",
+        "named == other.call : named >= other.call;",
         "named == other.call : named == other.call;",
         "store.cpp",
         "build/test_store",
     ),
     Mutant(
         "no guess ever goes to another layer",
-        "slot = work.free_slot(layer, false);",
-        "slot = work.free_slot(layer, true);",
+        "slot = work.free_slot(layer, Work::Needs::last_step);",
+        "slot = work.free_slot(layer, Work::Needs::last_step_and_guesses);",
         "store.cpp",
         "build/test_store",
     ),
@@ -269,7 +269,7 @@ MUTANTS = [
     ),
     Mutant(
         "a layer without slots",
-        "if (&other != &layer && other.slots.size() == 1) continue;",
+        "if (&other != &layer && other.slots.size() + other.leaving == 1) continue;",
         "",
         "store.cpp",
         "build/test_store",
@@ -903,8 +903,9 @@ MUTANTS = [
     ),
     Mutant(
         "an error harms the next text",
-        "if (each.inputs || !inside_->doubtful) continue;",
-        "continue;",
+        "if (inside_->doubtful) std::memset(inside_->work.data + begin, 0, "
+        "static_cast<size_t>(rows) * bytes);",
+        "(void)begin, (void)rows, (void)bytes;",
         "model.cpp",
         "server broken_token",
     ),
@@ -1245,8 +1246,8 @@ MUTANTS = [
     ),
     Mutant(
         "no room for the chunks of a dense layer",
-        "all_tokens / kChunk + 1);",
-        "size_t{1});",
+        "tokens / Batch::kChunk + 1);",
+        "std::min(tokens, size_t{1}));",
         "batch.cpp",
         "many",
         ("too many groups",),
@@ -1311,29 +1312,29 @@ MUTANTS = [
     ),
     Mutant(
         "what was lent is only taken back if the part covers it",
-        "if (slot.lent && slot.begin < part.end && slot.end > part.begin) work.give_back(slot);",
-        "if (slot.lent && slot.begin >= part.begin && slot.end <= part.end) work.give_back(slot);",
+        "if (slot.lent && slot.begin < part.end && slot.end > part.begin) all.push_back",
+        "if (slot.lent && slot.begin >= part.begin && slot.end <= part.end) all.push_back",
         "store.cpp",
         "build/test_store",
     ),
     Mutant(
         "an expert that loses its slot is forgotten",
-        "rank(*other, to.expert) < rank(*owner, number);",
+        "rank(*other, to.expert) < rank(owner, leaving.expert);",
         "false;",
         "store.cpp",
         "build/test_store",
     ),
     Mutant(
         "an expert that loses its slot always gets another",
-        "rank(*other, to.expert) < rank(*owner, number);",
+        "rank(*other, to.expert) < rank(owner, leaving.expert);",
         "true;",
         "store.cpp",
         "build/test_store",
     ),
     Mutant(
         "memory goes back while the SSD writes there",
-        "  Reader::wait(slot.pending, 0);\n  const bool good",
-        "  const bool good",
+        "    Reader::wait(each.slot->pending, 0);\n    each.owner->leaving",
+        "    each.owner->leaving",
         "store.cpp",
         "build/test_store",
     ),
@@ -1429,9 +1430,74 @@ MUTANTS = [
     ),
     Mutant(
         "the cache gets its rows too late",
-        "return (tokens / 64 + 2) * 64;",
+        "return tokens + 64;",
         "return tokens;",
         "inside.h",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "a layer loses its last expert",
+        "bool moves = owner.slots.size() + owner.leaving == 0;",
+        "bool moves = false;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "experts that still have to move do not count",
+        "other.slots.size() + other.leaving == 1",
+        "other.slots.size() == 1",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "what the last step needed keeps its slot for nothing",
+        "if (needs != Needs::nothing && (named == call",
+        "if ((named == call",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "experts that never came count",
+        "    counts.missing--, counts.dropped++;\n    if (expert.guessed) counts.guessed--;\n",
+        "",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "spare slots are lent while the SSD writes there",
+        "Reader::wait(spare.pending, 0);",
+        "",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "the first layer gets all that is lent",
+        "group.layers[group.turn++ % group.layers.size()]",
+        "group.layers[0]",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "an old error spoils an expert that moves",
+        "to->expert = leaving.expert, to->pending.failed.store(false, std::memory_order_relaxed);",
+        "to->expert = leaving.expert;",
+        "store.cpp",
+        "build/test_store",
+    ),
+    Mutant(
+        "the cache gets more than the store gives back",
+        "const size_t next = store.first_lent(part(begin, end)) + weights.store_start;",
+        "const size_t next = end;",
+        "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
+        "two models in the same memory",
+        "if (weights.text_context == context && !weights.text_used) {",
+        "if (weights.text_context == context) {",
+        "model.cpp",
         "lent",
         NONE,
     ),
@@ -1886,7 +1952,8 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
     watched |= {"MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog"}
     own = {"ROWHIDE_KERNELS": str(version.kernels)} if version.kernels else {}
     same = clean = True
-    for how in (["--share", "1"], ["--share", str(SHARE)], ["--share", str(SHARE), "--single"]):
+    some = ["--share", str(SHARE), "--context", "4000"]  # so that memory for the text is lent
+    for how in (["--share", "1"], some, [*some, "--single"]):
         ends = []
         for more in ({}, two, two | watched):
             command: list[str | Path] = [version.program, *how, "--cpu", str(CPU), "scores"]
@@ -1918,10 +1985,11 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     texts = [every, every[100:140], every[200:900]]
     parts = [[*range(99, len(text) - 1, 100), len(text) - 1] for text in texts]
     tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
-    context = 1200  # tokens; the last text ends with 1100
+    # So many tokens that the cache of a layer has room for some experts. One text ends with 1100.
+    context = 8192 if case.real else 4000
     how = ["--share", str(SHARE), "--context", str(context)]
     ends, missing = [], []
-    for lent in (0, 1, 2, None):
+    for lent in (0, None) if case.real else (0, 1, 2, None):
         its = replace(version, lent=lent)
         read = run(its, model, texts, folder, parts, SHARE, single=False, context=context)
         write_lines(tokens, texts[1:])
@@ -1933,9 +2001,11 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     less = missing[-1] < missing[0] / 2 or missing[0] == 0
     print(f"    in idle memory: {', '.join(map(str, missing))} experts from the SSD,", end=" ")
     print("the same bits ok" if good and less else "OTHER NUMBERS, OR NO USE WRONG", flush=True)
+    good = good and less
+    if case.real:  # what follows comes anyway
+        return good
     some = replace(version, lent=1)
-    good = good and less and check_back(some, case, folder)
-    return good and check_talks(some, case, folder, SHARE)
+    return good and check_back(some, case, folder) and check_talks(some, case, folder, SHARE)
 
 
 def passes(case: Case, folder: Path, everything: bool) -> bool:
@@ -1948,7 +2018,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check(now, case, folder, everything, single=False)
             and check_parts(now, case, folder)
             and (case.real or check_guesses(now, case, folder))
-            and (case.real or check_lent(now, case, folder))
+            and check_lent(now, case, folder)
             and (case.real or check_access(now, case, folder))
             and check_writing(now, case, folder)
             and check_back(now, case, folder)
