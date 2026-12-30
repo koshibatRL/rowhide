@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 
@@ -472,6 +474,7 @@ void Model::Inside::send(bool choose) {
   for (const auto &[step, offset] : with_place) {
     std::memcpy(plan[step].numbers + offset, &length, sizeof(length));
   }
+  need(length + 1);
   std::vector<Step> part;
   if (choose) {
     choice[1].places[1].offset = here;
@@ -506,7 +509,13 @@ void Model::Inside::send(bool choose) {
   length++, scored = true;
   inputs_from = std::max(inputs_from, length - KEPT_INPUTS);
 }
-Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
+namespace {
+size_t work_for(const Shape &s, int context);
+size_t rows_in_cache(int context) { return static_cast<size_t>((context + 31) / 32 * 32); }
+size_t bytes_of_heads(const Shape &s, int heads_kv) { return static_cast<size_t>(heads_kv * s.head_width) * 2; }
+}  // namespace
+
+Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), file(f) {
   // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
   // into it directly. Neighbors in the file stay neighbors, and are read in one piece.
   constexpr size_t kBlock = 4096, kPiece = 8 << 20;
@@ -560,7 +569,20 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   size_t largest = 0;
   for (const Experts &each : layers) largest = std::max({largest, each.bytes[0], each.bytes[1], each.bytes[2]});
   store_start += blocks(largest);
-  const size_t bytes = store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup));
+  size_t bytes = store_start + (layers.empty() ? 0 : Store::bytes_needed(layers, setup));
+  size_t work = 0, room = 0;
+  if (context > 0 && !layers.empty()) {
+    const auto pages = [](size_t count) { return (count + kPage - 1) / kPage * kPage; };
+    text_start = pages(bytes), text_context = context;
+    work = pages(work_for(shape, context));
+    room = Batch::can(shape) ? Batch::bytes_needed(shape, context) : 0;
+    bytes = text_start + work + room;
+    if (room > 0) largest = std::max(largest, Batch::longest_piece(shape, context));
+    for (const int heads : shape.heads_kv) {
+      largest = std::max(largest, bytes_of_heads(shape, heads) * rows_in_cache(context));
+    }
+    largest = std::max(largest, static_cast<size_t>(shape.words) * sizeof(float));
+  }
   if (bytes > gpu.most_memory()) {
     throw std::runtime_error("this needs " + gigabytes(bytes) + " of memory, and the GPU may use " +
                              gigabytes(gpu.most_memory()) + "; try a smaller --share");
@@ -594,6 +616,10 @@ Weights::Weights(Gpu &g, const Gguf &f, double share) : gpu(g), file(f) {
   if (!layers.empty()) {
     store = std::make_unique<Store>(*reader, layers, setup, memory.data + store_start);
     store->fill();
+    if (context > 0) {
+      const size_t from = text_start + work - store_start;
+      text_room = {from, from + room};
+    }
   }
 }
 
@@ -633,10 +659,96 @@ Model::Model(const Weights &weights, int context, int library, const Model *othe
     if (other->context() != context) throw std::runtime_error("models of different sizes");
     in.work = other->inside_->work, in.tokens = other->inside_->tokens;
   } else {
-    in.work = in.gpu.allocate(work_for(s, context));
+    if (weights.text_context == context && !weights.text_used) {
+      in.lending = std::make_shared<Lending>(weights);
+      in.work = weights.memory;
+    } else {
+      in.work = in.gpu.allocate(work_for(s, context));
+    }
     in.tokens = in.gpu.allocate(tokens_for(context));
   }
+  if (other) in.lending = other->inside_->lending;
+  in.used = in.lending ? weights.text_start : 0;
+  in.work_end = in.used + work_for(s, context);
   in.make_plan();
+  if (in.lending && !other) in.lending->begin(in.kept, context);
+}
+
+void Lending::begin(const std::vector<Kept> &kept, int context) {
+  Store &store = *weights.store;
+  // For tests: a small model would need no SSD any more if it had all of the memory.
+  const char *const given = std::getenv("ROWHIDE_LEND");
+  const double share = given ? std::strtod(given, nullptr) : 1;
+  const auto end_of = [&](Store::Part all) {
+    const auto bytes = static_cast<size_t>(share * static_cast<double>(all.end - all.begin));
+    return Store::Part{all.end - bytes, all.end};
+  };
+  store.add(end_of(weights.text_room)), store.add(end_of(store.spare_part()));
+  for (const Kept &each : kept) {
+    if (each.inputs) continue;
+    for (int i = 0; i < each.count; i++) {
+      const auto count = static_cast<int>(rows_in_cache(context));
+      const Rows &added = rows.emplace_back(Rows{each.places[i].offset, each.bytes, count, count});
+      store.add(end_of(part(added.begin, added.begin + static_cast<size_t>(count) * added.bytes)));
+    }
+  }
+  lend(0);
+  store.lend(weights.text_room), store.lend(store.spare_part());
+  store.fill();
+}
+
+Lending::~Lending() {
+  Store &store = *weights.store;
+  for (const Rows &each : rows) {
+    store.take_back(part(each.begin, each.begin + static_cast<size_t>(each.count) * each.bytes));
+  }
+  store.take_back(weights.text_room), store.take_back(store.spare_part());
+  weights.text_used = false;
+}
+
+// The caches of all layers grow alike. So that not all of them need their memory at the same token, one
+// gets it a little earlier than the next.
+void Lending::lend(int tokens) {
+  const int from = with_margin(tokens) + 2 * static_cast<int>(rows.size());
+  for (Rows &each : rows) {
+    if (from >= each.kept) continue;
+    const size_t end = each.begin + static_cast<size_t>(each.count) * each.bytes;
+    weights.store->lend(part(each.begin + static_cast<size_t>(from) * each.bytes, end));
+    const size_t first = weights.store->first_lent(part(each.begin, end)) + weights.store_start;
+    each.kept = std::min(each.count, static_cast<int>((first - each.begin) / each.bytes));
+  }
+}
+
+bool Lending::lent(int tokens) const {
+  int from = with_margin(tokens);
+  for (const Rows &each : rows) {
+    if (std::min(from, each.count) > each.kept) return true;
+    from += 2;
+  }
+  return false;
+}
+
+void Lending::take_back(int tokens) {
+  int to = with_margin(tokens);
+  for (Rows &each : rows) {
+    const int wanted = std::min(to, each.count);
+    to += 2;
+    if (wanted <= each.kept) continue;
+    const size_t begin = each.begin + static_cast<size_t>(each.kept) * each.bytes;
+    const size_t end = each.begin + static_cast<size_t>(each.count) * each.bytes;
+    Store &store = *weights.store;
+    store.take_back(part(begin, each.begin + static_cast<size_t>(wanted) * each.bytes));
+    const size_t next = store.first_lent(part(begin, end)) + weights.store_start;
+    // Attention gives rows after the last token the weight zero, but zero times NaN is NaN.
+    std::memset(weights.memory.data + begin, 0, next - begin);
+    each.kept = static_cast<int>((next - each.begin) / each.bytes);
+  }
+}
+
+void Model::Inside::need(int count) {
+  if (!lending || !lending->lent(count)) return;
+  gpu.finish();  // it may still use the experts there, also for another model
+  lending->take_back(count);
 }
 
 Model::~Model() = default;
@@ -651,12 +763,18 @@ int Model::length() const { return inside_->length; }
 
 void Model::forget() {
   wait();
-  for (const Kept &each : inside_->kept) {
+  const auto clear = [&](size_t begin, int rows, size_t bytes) {
     // Attention gives rows after the last token the weight zero, but zero times NaN is NaN.
-    if (each.inputs || !inside_->doubtful) continue;
-    for (int i = 0; i < each.count; i++) {
-      std::memset(inside_->work.data + each.places[i].offset, 0,
-                  static_cast<size_t>(inside_->context) * each.bytes);
+    if (inside_->doubtful) std::memset(inside_->work.data + begin, 0, static_cast<size_t>(rows) * bytes);
+  };
+  if (inside_->lending) {
+    for (const Lending::Rows &each : inside_->lending->rows) clear(each.begin, each.kept, each.bytes);
+    inside_->lending->lend(0);
+  } else {
+    for (const Kept &each : inside_->kept) {
+      for (int i = 0; i < (each.inputs ? 0 : each.count); i++) {
+        clear(each.places[i].offset, inside_->context, each.bytes);
+      }
     }
   }
   inside_->length = inside_->inputs_from = 0, inside_->scored = inside_->doubtful = false;
@@ -673,12 +791,17 @@ bool Model::back_to(int length) {
   }
   wait();
   in.length = length, in.inputs_from = std::min(in.inputs_from, length), in.scored = false;
+  if (in.lending) in.lending->lend(length);
   return true;
 }
 std::vector<std::span<char>> Model::memory(int block) const {
   const Inside &in = *inside_;
   const int start = block * BLOCK, end = start + BLOCK;
   if (block < 0 || end > in.context) throw std::runtime_error("the cache has no such block");
+  if (in.lending) {
+    const std::lock_guard lock(in.lending->mutex);  // more than one thread may fill blocks
+    inside_->need(end);
+  }
   std::vector<std::span<char>> all;
   for (const Kept &each : in.kept) {
     const int rows = each.inputs ? 2 : BLOCK;

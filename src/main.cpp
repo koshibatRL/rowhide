@@ -361,7 +361,7 @@ int run(int argc, char **argv) {
     warn_of_memory(needs, share);
     warn_of_pieces(file, share);
     const std::string mark = rowhide::mark_of_file(file.path());
-    rowhide::Weights weights(gpu, file, share);
+    rowhide::Weights weights(gpu, file, share, size);
     weights.cpu = options.cpu;
     Model model(weights, size);
     model.choose_by(options.sampling);
@@ -393,9 +393,10 @@ int run(int argc, char **argv) {
   const double start = now_ms();
   wait_for_turn(file);
   warn_of_memory(Needs(file, rowhide::context_for(what, texts, others)), share);
-  rowhide::Weights weights(gpu, file, share);
+  rowhide::Weights weights(gpu, file, share, rowhide::context_for(what, texts, others));
   weights.cpu = options.cpu;
-  const size_t all = weights.memory.bytes, experts = weights.store ? all - weights.store_start : 0;
+  const size_t all = weights.text_start > 0 ? weights.text_start : weights.memory.bytes;
+  const size_t experts = weights.store ? all - weights.store_start : 0;
   std::fprintf(stderr, "loaded in %.2f s: %zu MiB, %zu of them for a part of the experts\n",
                (now_ms() - start) / 1e3, all >> 20, experts >> 20);
   return rowhide::try_out(weights, file, what, texts, others, options.sampling, options.single);

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,34 @@ struct Kept {
 
 struct Batch;
 
+// The cache has room for the longest text from the start, and most of it lies idle until a text is that
+// long. The same holds for the memory that reading many tokens at once needs. Experts can use both.
+// Taking turns is not new: servers do it with the memory of their GPUs, see arXiv 2604.02715.
+struct Lending {
+  explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }
+  ~Lending();
+  struct Rows {
+    size_t begin = 0;  // in the memory of the weights
+    size_t bytes = 0;  // of a row
+    int count = 0;
+    int kept = 0;  // so many rows from the first on hold no experts
+  };
+  // As far as the kernels go when the text has so many tokens: they work on up to 64 at a time.
+  static int with_margin(int tokens) { return (tokens / 64 + 2) * 64; }
+  Store::Part part(size_t begin, size_t end) const {
+    return {begin - weights.store_start, end - weights.store_start};
+  }
+  void begin(const std::vector<Kept> &kept, int context);
+  void lend(int tokens);  // all that a text of so many tokens does not need
+  // Whether it is still lent; and gets it back. The GPU must have finished.
+  bool lent(int tokens) const;
+  void take_back(int tokens);
+
+  const Weights &weights;
+  std::vector<Rows> rows;  // of the keys and values of each layer
+  std::mutex mutex;
+};
+
 struct Model::Inside {
   Gpu &gpu;
   const Gguf &file;
@@ -62,7 +91,9 @@ struct Model::Inside {
   int context, library;
 
   Memory work;           // vectors between the stages, cut into pieces by piece()
-  size_t used = 0;       // bytes of work
+  size_t used = 0;       // where the next one begins
+  size_t work_end = 0;
+  std::shared_ptr<Lending> lending;  // if the memory is that of the weights
   Memory tokens;         // the text, and one more place
   std::vector<Step> plan;  // from a token to the scores of all words
   std::vector<Step> choice;  // from there to the best next token
@@ -113,7 +144,7 @@ struct Model::Inside {
     used = (used + starts_at - 1) / starts_at * starts_at;
     const Place place{work.id, used};
     used += (bytes + 255) / 256 * 256;
-    if (used > work.bytes) throw std::runtime_error("the work memory is too small");
+    if (used > work_end) throw std::runtime_error("the work memory is too small");
     return place;
   }
   Place vector(int64_t numbers) { return piece(static_cast<size_t>(numbers) * sizeof(float)); }
@@ -147,6 +178,7 @@ struct Model::Inside {
   void update_table(size_t which);
   bool bring(size_t which, std::vector<Step> &again);
   void send(bool choose);
+  void need(int count);  // the text will have so many tokens
 };
 
 }  // namespace rowhide

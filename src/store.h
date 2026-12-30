@@ -96,6 +96,23 @@ class Store {
 
   size_t spares() const;
 
+  // Memory that has another purpose, but lies idle for a time, can hold experts, too. A place is counted
+  // from the beginning of the memory of the store, and may be after its end.
+  struct Part {
+    size_t begin = 0, end = 0;
+  };
+  // Cuts such a part into slots, for layers that got the least so far. Nobody uses them before lend().
+  void add(Part part);
+  // From now on, slots that lie in the part as a whole hold experts.
+  void lend(Part part);
+  // The store does not touch the part any more. An expert that is there moves to the slot of the one
+  // with the lowest score, unless that is its own. No step may still use any expert.
+  void take_back(Part part);
+  // Where the first slot in the part begins that is lent, or the end of the part.
+  size_t first_lent(Part part) const;
+  // The memory of the spare slots. They can be lent, too, but not during a sweep.
+  Part spare_part() const;
+
   // Ends the sweep, wherever it is. The store forgets what is not in the slot of a layer. Layers that
   // had not begun count its steps too, as ones that named nothing.
   void stop();

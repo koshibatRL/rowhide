@@ -59,6 +59,8 @@ struct Store::Work {
     int expert = -1;
     Pending pending;
     int layer = -1;  // of a spare one
+    size_t end = 0, group = 0;  // of one that can be lent
+    bool lent = false;
     bool quiet() const { return pending.left.load(std::memory_order_acquire) == 0; }
     bool open() const { return expert < 0 && quiet(); }
     bool good() const { return expert >= 0 && quiet() && !pending.failed.load(std::memory_order_relaxed); }
@@ -86,12 +88,25 @@ struct Store::Work {
   struct Group {
     std::vector<int> layers;
     size_t slots = 0;  // of all of them
+    size_t bytes = 0;  // of a slot
+    size_t own = 0, more = 0;  // slots that are always there, and those that can be lent
+    size_t turn = 0;   // the layer that gets the next one of these
   };
 
   Layer &layer(int number);
   // Or that of the expert that has to go. Null if the reader writes into all that could be, or if
   // guesses keep them. If the slot was that of another layer, it is not any more.
   Slot *free_slot(Layer &layer, bool keep_guesses);
+  // The same, but changes nothing yet: the layer that has the slot, and the number of the slot there
+  std::pair<Layer *, size_t> find_slot(Layer &layer, bool keep_guesses);
+  void give_back(Slot &slot);  // one that was lent
+  void check_spares() const {
+    for (const Slot &slot : more) {
+      if (slot.lent && slot.begin < spare_part.end && slot.end > spare_part.begin) {
+        throw std::runtime_error("the spare slots are lent");
+      }
+    }
+  }
   static void use(Expert &expert, uint64_t step, double half_life);  // the score, one step more
   static auto rank(const Layer &layer, int number) {
     const Expert &expert = layer.experts[static_cast<size_t>(number)];
@@ -122,6 +137,8 @@ struct Store::Work {
   std::deque<Slot> slots;  // of all layers; they stay where they are
   std::vector<Slot> spares;
   std::deque<int> sweeps;  // layers, in their order
+  std::deque<Slot> more;   // that can be lent
+  Part spare_part;
 };
 
 Store::Work::Layer &Store::Work::layer(int number) {
@@ -131,9 +148,9 @@ Store::Work::Layer &Store::Work::layer(int number) {
   return layers[static_cast<size_t>(number)];
 }
 
-Store::Work::Slot *Store::Work::free_slot(Layer &layer, bool keep_guesses) {
-  for (Slot *const slot : layer.slots) {
-    if (slot->open()) return slot;
+std::pair<Store::Work::Layer *, size_t> Store::Work::find_slot(Layer &layer, bool keep_guesses) {
+  for (size_t i = 0; i < layer.slots.size(); i++) {
+    if (layer.slots[i]->open()) return {&layer, i};
   }
   Layer *owner = nullptr;
   size_t at = 0;
@@ -156,6 +173,11 @@ Store::Work::Slot *Store::Work::free_slot(Layer &layer, bool keep_guesses) {
       if (owner == nullptr || rank(other, each) < rank(*owner, owner->slots[at]->expert)) owner = &other, at = i;
     }
   }
+  return {owner, at};
+}
+
+Store::Work::Slot *Store::Work::free_slot(Layer &layer, bool keep_guesses) {
+  const auto [owner, at] = find_slot(layer, keep_guesses);
   if (owner == nullptr) return nullptr;
   Slot *const slot = owner->slots[at];
   if (owner != &layer) {
@@ -231,7 +253,7 @@ Store::Store(Reader &reader, const std::vector<Experts> &layers, const Setup &se
   // With a shorter half-life than this the last use alone decides, as it does with this one.
   const double half_life = std::max(setup.half_life, 1.0 / 1024);
   work_.reset(new Work{reader, memory, half_life, setup.slots, {}, {}, 1, {}, {},
-                       std::vector<Work::Slot>(static_cast<size_t>(setup.spares)), {}});
+                       std::vector<Work::Slot>(static_cast<size_t>(setup.spares)), {}, {}, {}});
   size_t begin = 0, spare_bytes = 0;
   std::map<size_t, size_t> groups;  // the bytes of a slot, and the number of the group
   for (const Experts &file : layers) {
@@ -239,6 +261,8 @@ Store::Store(Reader &reader, const std::vector<Experts> &layers, const Setup &se
     work_->groups.resize(groups.size());
     work_->groups[group].layers.push_back(static_cast<int>(work_->layers.size()));
     work_->groups[group].slots += static_cast<size_t>(setup.slots);
+    work_->groups[group].own = work_->groups[group].slots;
+    work_->groups[group].bytes = slot_bytes(file);
     Work::Layer &layer = work_->layers.emplace_back();
     layer.file = file, layer.group = group;
     layer.experts.resize(static_cast<size_t>(setup.experts));
@@ -248,7 +272,9 @@ Store::Store(Reader &reader, const std::vector<Experts> &layers, const Setup &se
     }
     spare_bytes = std::max(spare_bytes, slot_bytes(file));
   }
+  work_->spare_part.begin = begin;
   for (Work::Slot &slot : work_->spares) slot.begin = begin, begin += spare_bytes;
+  work_->spare_part.end = begin;
 }
 
 Store::~Store() {
@@ -258,7 +284,9 @@ Store::~Store() {
   // first all that need not come, so that the others do not have to wait for them
   std::for_each(work_->slots.begin(), work_->slots.end(), end);
   std::for_each(work_->spares.begin(), work_->spares.end(), end);
+  std::for_each(work_->more.begin(), work_->more.end(), end);
   for (Work::Slot &slot : work_->slots) Reader::wait(slot.pending, 0);
+  for (Work::Slot &slot : work_->more) Reader::wait(slot.pending, 0);
   for (Work::Slot &slot : work_->spares) Reader::wait(slot.pending, 0);
 }
 
@@ -508,6 +536,7 @@ void Store::expect(int number) {
   if (!layer.asked.empty() || work_->swept(number)) {
     throw std::runtime_error("a step has to wait for the one before");
   }
+  work_->check_spares();
   layer.sweep = {};
   work_->sweeps.push_back(number);
   work_->read_on();
@@ -518,6 +547,7 @@ void Store::begin(int number, int steps, std::span<const std::vector<int>> uses)
   Work::Layer &layer = work.layer(number);
   if (uses.size() != layer.experts.size()) throw std::runtime_error("a layer has other experts");
   if (work.spares.empty()) throw std::runtime_error("a sweep needs spare slots");
+  work.check_spares();
   if (!layer.asked.empty()) throw std::runtime_error("a step has to wait for the one before");
   if (!work.swept(number)) layer.sweep = {}, work.sweeps.push_back(number);
   Work::Sweep &sweep = layer.sweep;
@@ -611,6 +641,104 @@ void Store::stop() {
 }
 
 size_t Store::spares() const { return work_->spares.size(); }
+
+void Store::add(Part part) {
+  Work &work = *work_;
+  // A part goes to one group as a whole. Slots of different sizes would leave more of it unused.
+  Work::Group *least = nullptr;
+  for (Work::Group &group : work.groups) {
+    if (part.end - part.begin < group.bytes || group.own == 0) continue;
+    if (least == nullptr || group.more * least->own < least->more * group.own) least = &group;
+  }
+  if (least == nullptr) return;
+  for (size_t at = part.begin; at + least->bytes <= part.end; at += least->bytes, least->more++) {
+    Work::Slot &slot = work.more.emplace_back();
+    slot.begin = at, slot.end = at + least->bytes;
+    slot.group = static_cast<size_t>(least - work.groups.data());
+  }
+}
+
+void Store::lend(Part part) {
+  Work &work = *work_;
+  if (!work.sweeps.empty()) throw std::runtime_error("nothing can be lent during a sweep");
+  // The SSD may still write experts there that turned out to be of no use.
+  for (Work::Slot &spare : work.spares) {
+    if (spare.begin < part.end && work.spare_part.end > part.begin) Reader::wait(spare.pending, 0);
+  }
+  for (Work::Slot &slot : work.more) {
+    if (slot.lent || slot.begin < part.begin || slot.end > part.end) continue;
+    Work::Group &group = work.groups[slot.group];
+    const int number = group.layers[group.turn++ % group.layers.size()];
+    work.layers[static_cast<size_t>(number)].slots.push_back(&slot);
+    slot.lent = true, group.slots++;
+  }
+}
+
+void Store::Work::give_back(Slot &slot) {
+  Layer *owner = nullptr;
+  for (const int number : groups[slot.group].layers) {
+    Layer &layer = layers[static_cast<size_t>(number)];
+    const auto at = std::find(layer.slots.begin(), layer.slots.end(), &slot);
+    if (at == layer.slots.end()) continue;
+    owner = &layer, *at = layer.slots.back();
+    layer.slots.pop_back();
+    break;
+  }
+  slot.lent = false, groups[slot.group].slots--;
+  const int number = slot.expert;
+  Expert *const expert = number < 0 ? nullptr : &owner->experts[static_cast<size_t>(number)];
+  if (expert != nullptr && !slot.quiet() && reader.drop(slot.pending)) {
+    counts.missing--, counts.dropped++;
+    if (expert->guessed) counts.guessed--;
+    slot.expert = -1;
+  }
+  Reader::wait(slot.pending, 0);
+  const bool good = slot.good();
+  slot.expert = -1, slot.pending.failed.store(false, std::memory_order_relaxed);
+  if (expert != nullptr) expert->slot = nullptr;
+  const auto [other, at] = find_slot(*owner, false);
+  // Every layer keeps a slot, even if it has nothing to put there.
+  bool moves = owner->slots.empty();
+  if (good && other != nullptr) {
+    const Slot &to = *other->slots[at];
+    moves = moves || to.expert < 0 || rank(*other, to.expert) < rank(*owner, number);
+  }
+  Slot *const to = moves ? free_slot(*owner, false) : nullptr;
+  if (moves && to == nullptr) throw std::runtime_error("no slot is free");
+  if (to != nullptr && to->expert >= 0) {  // that of the same layer
+    Expert &old = owner->experts[static_cast<size_t>(to->expert)];
+    old.slot = nullptr, old.guessed = false, to->expert = -1;
+  }
+  if (!good || to == nullptr) {
+    if (expert != nullptr) expert->guessed = false;
+    return;
+  }
+  const Place from = places(owner->file, slot.begin, number), there = places(owner->file, to->begin, number);
+  for (size_t m = 0; m < 3; m++) std::memcpy(memory + there[m], memory + from[m], owner->file.bytes[m]);
+  to->expert = number, to->pending.failed.store(false, std::memory_order_relaxed);
+  expert->slot = to;
+}
+
+void Store::take_back(Part part) {
+  Work &work = *work_;
+  if (!work.sweeps.empty()) throw std::runtime_error("nothing can be taken back during a sweep");
+  for (const Work::Layer &layer : work.layers) {
+    if (!layer.asked.empty()) throw std::runtime_error("a step has to wait for the one before");
+  }
+  for (Work::Slot &slot : work.more) {
+    if (slot.lent && slot.begin < part.end && slot.end > part.begin) work.give_back(slot);
+  }
+}
+
+size_t Store::first_lent(Part part) const {
+  size_t first = part.end;
+  for (const Work::Slot &slot : work_->more) {
+    if (slot.lent && slot.end > part.begin) first = std::min(first, slot.begin);
+  }
+  return first;
+}
+
+Store::Part Store::spare_part() const { return work_->spare_part; }
 
 Store::Counts Store::counts() const { return work_->counts; }
 

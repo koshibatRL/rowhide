@@ -20,12 +20,15 @@ struct Batch {
 
   static bool can(const Shape &shape);  // whether there are kernels for such a model
   explicit Batch(Model::Inside &model);
+  static size_t bytes_needed(const Shape &shape, int context);
+  static size_t longest_piece(const Shape &shape, int context);
 
   // The model reads the tokens, up to kMost of them. The scores are those after the last one.
   // For traces, see Model::read.
   void read(std::span<const int> tokens, std::vector<std::vector<char>> *traces);
 
  private:
+  static std::vector<size_t> pieces(const Shape &shape, int context);
   // Of the experts of a layer, or of its only matrices
   struct Matrices {
     Format in, out;      // of gate and up, and of down

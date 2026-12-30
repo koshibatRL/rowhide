@@ -1068,6 +1068,211 @@ void test_shared_slots() {
   assert(moved > 1000);
 }
 
+// Memory that belongs to somebody else, who lends it for a time. The store may only touch it then, and
+// if it has to go, the experts with the lowest scores do.
+void test_lent() {
+  constexpr int kSlots = 3, kParts = 3;
+  std::vector<Experts> four(4);
+  for (size_t l = 0; l < 4; l++) {
+    four[l].bytes = l == 1 ? kBytes[1] : kBytes[0];
+    for (size_t m = 0; m < 3; m++) four[l].offset[m] = 32 * (l * 1231 + m * 97);
+  }
+  std::mt19937_64 random(11);
+  size_t losses = 0;
+  for (const bool guesses : {false, true}) {
+    const Store::Setup setup{kExperts, kSlots, 16, 4};
+    const size_t own = (Store::bytes_needed(four, setup) + kBlock - 1) / kBlock * kBlock;
+    constexpr size_t kPart = 40 * kBlock;  // for up to 6 experts of the small kind
+    const size_t all = own + kParts * (kPart + kBlock) + 2 * kBlock;
+    const std::unique_ptr<char, decltype(&std::free)> room(
+        static_cast<char *>(std::aligned_alloc(kBlock, all)), std::free);
+    std::memset(room.get(), kGuard, all);
+    char *const begin = room.get() + kBlock;
+    Reader reader(path, {4, 1 << 20});
+    auto store = std::make_unique<Store>(reader, four, setup, begin);
+    struct Owned {
+      Store::Part part;
+      size_t kept;  // so many bytes from its beginning on belong to its owner now
+      char now;     // what the owner has written there
+    };
+    std::vector<Owned> parts;
+    for (size_t p = 0; p < kParts; p++) {
+      const size_t from = own + p * (kPart + kBlock);
+      parts.push_back({{from, from + kPart}, kPart, kGuard});
+      store->add(parts.back().part);
+    }
+    store->add({0, 100});  // too small for anything
+    const Store::Part spares = store->spare_part();
+    assert(spares.end - spares.begin == 4 * (kBytes[1][0] + kBytes[1][1] + kBytes[1][2] + 3 * kBlock));
+    store->add(spares);
+    bool spares_lent = false;
+    const auto check_owned = [&] {
+      for (const Owned &each : parts) {
+        const char *const from = begin + each.part.begin;
+        assert(std::all_of(from, from + each.kept, [&](char c) { return c == each.now; }));
+      }
+    };
+    const auto holds = [&](const Store::Place &place, int layer, int each) {
+      const Experts &file = four[static_cast<size_t>(layer)];
+      for (size_t m = 0; m < 3; m++) {
+        const char *const right = &truth[file.offset[m] + static_cast<uint64_t>(each) * file.bytes[m]];
+        if (std::memcmp(begin + place[m], right, file.bytes[m]) != 0) return false;
+      }
+      return true;
+    };
+    double score[4][kExperts] = {};
+    long step[4] = {}, last_step[4][kExperts] = {};
+    std::vector<Names> last(4);
+    using Rank = std::tuple<double, long, int>;
+    const auto rank_of = [&](int l, int each) { return Rank(score[l][each], last_step[l][each], each); };
+    const auto there = [&] {  // checks all of them
+      std::vector<std::pair<size_t, size_t>> used;
+      std::vector<Names> found(4);
+      for (int l = 0; l < 4; l++) {
+        for (int each = 0; each < kExperts; each++) {
+          Store::Place place;
+          if (!store->has(l, each, place)) continue;
+          assert(holds(place, l, each));
+          found[static_cast<size_t>(l)].push_back(each);
+          for (size_t m = 0; m < 3; m++) used.emplace_back(place[m], place[m] + four[static_cast<size_t>(l)].bytes[m]);
+        }
+      }
+      std::sort(used.begin(), used.end());
+      for (size_t i = 1; i < used.size(); i++) assert(used[i - 1].second <= used[i].first);
+      return found;
+    };
+    const auto count_of = [](const std::vector<Names> &found, bool second) {
+      return second ? found[1].size() : found[0].size() + found[2].size() + found[3].size();
+    };
+    // Each part has gone to the layers that had got the least so far: the second one is of its own kind.
+    const auto slots_of = [&](bool second) {
+      const auto &bytes = four[second ? 1 : 0].bytes;
+      const size_t slot = bytes[0] + bytes[1] + bytes[2] + 3 * kBlock;
+      size_t count = kSlots * (second ? 1 : 3);
+      const auto lent = [&](const Store::Part &part) {
+        for (size_t at = part.begin; at + slot <= part.end; at += slot) count += at >= store->first_lent(part);
+      };
+      for (size_t p = 0; p < kParts; p++) {
+        if ((p == 1) == second) lent(parts[p].part);
+      }
+      if (second) lent(spares);
+      return count;
+    };
+    const auto take_back = [&](const Store::Part &part) {
+      const std::vector<Names> before = there();
+      store->take_back(part);
+      const std::vector<Names> after = there();
+      for (const bool second : {false, true}) {
+        std::vector<Rank> lost, kept;
+        for (int l = 0; l < 4; l++) {
+          if ((l == 1) != second) continue;
+          const auto n = static_cast<size_t>(l);
+          for (const int each : after[n]) {
+            const bool needed = std::find(last[n].begin(), last[n].end(), each) != last[n].end();
+            if (!needed && after[n].size() > 1) kept.push_back(rank_of(l, each));
+            // or a guess that has arrived just now
+            assert(guesses || std::find(before[n].begin(), before[n].end(), each) != before[n].end());
+          }
+          for (const int each : before[n]) {
+            const bool stays = std::find(after[n].begin(), after[n].end(), each) != after[n].end();
+            if (!stays) lost.push_back(rank_of(l, each));
+          }
+        }
+        losses += lost.size();
+        if (guesses || lost.empty()) continue;
+        // no more than have to, and the right ones
+        assert(count_of(after, second) == slots_of(second));
+        for (const Rank &gone : lost) {
+          for (const Rank &stays : kept) assert(gone < stays);
+        }
+      }
+    };
+    for (int i = 0; i < 12000; i++) {
+      const int layer = i % 4;
+      const auto l = static_cast<size_t>(layer);
+      if (random() % 12 == 0) {
+        Owned &each = parts[random() % kParts];
+        const size_t bytes = each.part.end - each.part.begin;
+        if (random() % 2 == 0) {  // lends more
+          const size_t from = random() % (each.kept + 1);
+          store->lend({each.part.begin + from, each.part.end});
+        } else {
+          const size_t to = each.kept + random() % (bytes - each.kept + 1);
+          take_back({each.part.begin, each.part.begin + to});
+          assert(store->first_lent(each.part) >= each.part.begin + to);
+        }
+        each.kept = store->first_lent(each.part) - each.part.begin;
+        each.now = static_cast<char>(random());
+        std::memset(begin + each.part.begin, each.now, each.kept);
+      }
+      if (random() % 30 == 0) {
+        if (spares_lent) {
+          assert(refuses([&] { store->expect(0); }));
+          assert(refuses([&] { store->begin(0, 1, std::vector<Names>(kExperts)); }));
+          take_back(spares);
+          assert(store->first_lent(spares) == spares.end);
+          std::vector<Names> uses = random_uses(random, 9, i / 40);
+          store->begin(layer, 9, uses);
+          if (std::any_of(uses.begin(), uses.end(), [](const Names &names) { return !names.empty(); })) {
+            assert(refuses([&] { store->lend(spares); }) && refuses([&] { store->take_back(spares); }));
+          }
+          for (int each = 0; each < kExperts; each++) {
+            const Names &names = uses[static_cast<size_t>(each)];
+            for (const int name : names) {
+              score[layer][each] += std::exp2(static_cast<double>(step[layer] + 1 + name) / 16);
+              last_step[layer][each] = step[layer] + 1 + name;
+            }
+            Store::Place place;
+            if (names.empty()) continue;
+            while (!store->there(layer, each, place)) {
+            }
+            assert(holds(place, layer, each));
+            store->leave(layer, each);
+          }
+          step[layer] += 9;
+          for (Names &each : last) each.clear();
+        } else {
+          store->lend(spares);
+        }
+        spares_lent = !spares_lent;
+      }
+      if (guesses && random() % 3 == 0) {
+        const int next = static_cast<int>(random() % 4);
+        if (next != layer) store->prepare(next, random_names(random, 2, i / 40)), last[static_cast<size_t>(next)].clear();
+      }
+      const Names named = random_names(random, random() % (kSlots + 1), i / 700);
+      Store::Place place;
+      const auto missing = static_cast<uint64_t>(std::count_if(named.begin(), named.end(), [&](int each) {
+        return !store->has(layer, each, place);
+      }));
+      const uint64_t before = store->counts().missing;
+      std::vector<Store::Place> places(named.size());
+      store->take(layer, named, places);
+      if (!guesses) assert(store->counts().missing - before == missing);
+      if (missing > 0 && !named.empty()) {
+        assert(refuses([&] { store->take_back({0, all}); }));
+      }
+      step[layer]++;
+      for (const int each : named) {
+        score[layer][each] += std::exp2(static_cast<double>(step[layer]) / 16);
+        last_step[layer][each] = step[layer];
+      }
+      last[l] = named;
+      assert(store->wait(layer, 0));
+      for (size_t n = 0; n < named.size(); n++) assert(holds(places[n], layer, named[n]));
+      check_owned();
+    }
+    // The destructor waits for the SSD, also where memory is lent.
+    for (const Owned &each : parts) store->lend(each.part);
+    for (int l = 0; l < 4; l++) store->prepare(l, random_names(random, kExperts / 2, l));
+    store.reset();
+    std::memset(begin, 1, all - 2 * kBlock);
+    settle(reader);
+    assert(std::all_of(begin, begin + all - 2 * kBlock, [](char c) { return c == 1; }));
+  }
+  assert(losses > 300);
+}
+
 // What has been guessed for a layer waits for its step, whatever other layers need until then. But
 // if they have nothing else left, it goes.
 void test_guesses_wait() {
@@ -1266,6 +1471,7 @@ int main() {
   test_slots_in_use();
   test_slots_that_come_late();
   test_shared_slots();
+  test_lent();
   test_guesses_wait();
   test_empty_slots();
   test_dropped_guesses();

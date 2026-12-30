@@ -36,7 +36,7 @@ import sys
 import tempfile
 from array import array
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -1318,6 +1318,8 @@ class Version:
 
     program: Path = ROOT / "build" / "rowhide"
     kernels: Path | None = None
+    lent: float = 0  # of the memory that lies idle. All of it, as usual, only with real models:
+    # it is so much that small ones would not need the SSD any more.
 
 
 def together(*lists: Sequence[Any]) -> Iterator[Any]:
@@ -1371,7 +1373,9 @@ def engine(version: Version, *arguments: str | Path) -> str:
     environment = own_environment()
     if version.kernels:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
-    patience = None if version == Version() else 150  # a broken one may never end
+    environment["ROWHIDE_LEND"] = str(version.lent)
+    good = version.program == Version().program and not version.kernels
+    patience = None if good else 150  # a broken one may never end
     for more_tries in range(9, -1, -1):
         before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
         try:
@@ -1675,13 +1679,13 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
     return good
 
 
-def check_talks(version: Version, case: Case, folder: Path) -> bool:
+def check_talks(version: Version, case: Case, folder: Path, share: float | None = None) -> bool:
     """Random conversations that go on, go back, start again and use the SSD, against a model that
     reads each of them anew."""
     tokens = folder / "tokens"
     write_lines(tokens, [[1]])
     with tempfile.TemporaryDirectory(dir=folder) as place:
-        how = ["--share", str(most(case.model))]
+        how = ["--share", str(share or most(case.model))]
         out = engine(version, *how, "talks", case.model, tokens, place, str(TALKS))
     found = json.loads(out)
     good = bool(found["same"] == TALKS and found["kept"] > 0.2)
@@ -1775,21 +1779,47 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
     return same and clean
 
 
+def check_lent(version: Version, case: Case, folder: Path) -> bool:
+    """Memory that lies idle holds experts until a text needs it. Reads, and writes until the end of
+    the cache, with some or all of it. Goes back in the texts, too."""
+    texts = [text[:700] for text in case.texts.values()]
+    tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
+    ends, missing = [], []
+    for lent in (0, 0.02, 0.2, 1):
+        its = replace(version, lent=lent)
+        read = run(its, case.model, texts, folder, share=SHARE, single=False)
+        write_lines(tokens, texts[1:3])
+        said = engine(its, "--share", str(SHARE), "write", case.model, tokens, "500", *out)
+        rows = [json.loads(line) for line in said.splitlines()]
+        ends.append([read, [row["tokens"] for row in rows], *(path.read_bytes() for path in out)])
+        missing.append(sum(row["missing"] for row in rows))
+    good = all(each == ends[0] for each in ends)
+    less = missing[-1] < missing[0] / 2 or missing[0] == 0
+    print(f"    in idle memory: {', '.join(map(str, missing))} experts from the SSD,", end=" ")
+    print("the same bits ok" if good and less else "OTHER NUMBERS, OR NO USE WRONG", flush=True)
+    some = replace(version, lent=0.05)
+    return (
+        good and less and check_back(some, case, folder) and check_talks(some, case, folder, SHARE)
+    )
+
+
 def passes(case: Case, folder: Path, everything: bool) -> bool:
     print(f"== {case.model.name}", flush=True)
+    now = Version(lent=1) if case.real else Version()
     try:
         good = (
-            check(Version(), case, folder, everything, single=True)
-            and check(Version(), case, folder, everything, single=False, cpu=0)
-            and check(Version(), case, folder, everything, single=False)
-            and check_parts(Version(), case, folder)
-            and (case.real or check_guesses(Version(), case, folder))
-            and (case.real or check_access(Version(), case, folder))
-            and check_writing(Version(), case, folder)
-            and check_back(Version(), case, folder)
-            and check_shelf(Version(), case, folder)
-            and check_talks(Version(), case, folder)
-            and check_drawing(Version(), case, folder)
+            check(now, case, folder, everything, single=True)
+            and check(now, case, folder, everything, single=False, cpu=0)
+            and check(now, case, folder, everything, single=False)
+            and check_parts(now, case, folder)
+            and (case.real or check_guesses(now, case, folder))
+            and (case.real or check_lent(now, case, folder))
+            and (case.real or check_access(now, case, folder))
+            and check_writing(now, case, folder)
+            and check_back(now, case, folder)
+            and check_shelf(now, case, folder)
+            and check_talks(now, case, folder)
+            and check_drawing(now, case, folder)
         )
     except EngineError as error:
         print("   ", str(error).strip(), "WRONG", flush=True)

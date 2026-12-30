@@ -12,39 +12,65 @@ constexpr int kStep = 16;       // a tile has 16, 32, 48 or 64 tokens
 constexpr int kManyTokens = 256;  // that need nearly all experts of a layer
 
 int whole(int count) { return (count + kStep - 1) / kStep * kStep; }
+// The experts of a layer come in groups of one or more, a dense layer in one for each chunk.
+size_t groups_for(const Shape &shape, size_t tokens) {
+  return std::max(static_cast<size_t>(shape.experts) + 2, tokens / Batch::kChunk + 1);
+}
 
 }  // namespace
 
-Batch::Batch(Model::Inside &model) : in(model) {
-  const Shape &s = in.shape;
+// In the order of the places in the constructor
+std::vector<size_t> Batch::pieces(const Shape &s, int context) {
   // The kernels write whole blocks of tokens, also after the last one.
-  const auto all_tokens = static_cast<size_t>(whole(std::min(kMost, in.context)));
+  const auto all_tokens = static_cast<size_t>(whole(std::min(kMost, context)));
   const auto most = std::min(all_tokens, static_cast<size_t>(kChunk));
   const auto width = static_cast<size_t>(s.width);
   const auto heads = static_cast<size_t>(s.heads * s.head_width);
   const auto parts = static_cast<size_t>(std::max(1, s.used + s.shared_expert));  // 1: a dense layer
   const auto hidden = static_cast<size_t>(s.hidden), small = static_cast<size_t>(s.expert_hidden);
-  // The experts of a layer come in groups of one or more, a dense layer in one for each chunk.
-  const size_t groups = std::max(static_cast<size_t>(s.experts) + 2, all_tokens / kChunk + 1);
-  std::vector<std::pair<Place *, size_t>> pieces = {
-      {&r, all_tokens * width * 4}, {&x, all_tokens * width * 4}, {&delta, most * width * 4},
-      {&q, most * std::max(heads, 3 * width) * 4},  // or the products of a convolution
-      {&k, most * heads * 4}, {&v, most * heads * 4}, {&out, most * std::max(heads, width) * 4},
-      {&gates, s.gated ? most * heads * 4 : 4},
-      {&scores, all_tokens * static_cast<size_t>(s.experts) * 4},
-      {&chosen, all_tokens * MOST_CHOSEN * sizeof(Chosen)}, {&ids, all_tokens * MOST_CHOSEN * 4},
-      {&half, std::max(most * hidden, kEntries * small) * 4}, {&results, kEntries * width * 4},
-      {&aside, all_tokens * width * 4}, {&all, (all_tokens / TILE + 1) * sizeof(Tile)},
-      {&tiles, (all_tokens * parts / TILE + groups) * sizeof(Tile)},
-      {&who, (all_tokens * parts + groups * kStep) * 4},
-      {&begins, groups * (all_tokens + 1) * 4}, {&items, all_tokens * parts * sizeof(Item)}};
+  const size_t groups = groups_for(s, all_tokens);
+  return {all_tokens * width * 4, all_tokens * width * 4, most * width * 4,  // r, x, delta
+          most * std::max(heads, 3 * width) * 4,  // q, or the products of a convolution
+          most * heads * 4, most * heads * 4, most * std::max(heads, width) * 4,  // k, v, out
+          s.gated ? most * heads * 4 : 4,  // gates
+          all_tokens * static_cast<size_t>(s.experts) * 4,  // scores
+          all_tokens * MOST_CHOSEN * sizeof(Chosen), all_tokens * MOST_CHOSEN * 4,  // chosen, ids
+          std::max(most * hidden, kEntries * small) * 4, kEntries * width * 4,  // half, results
+          all_tokens * width * 4, (all_tokens / TILE + 1) * sizeof(Tile),  // aside, all
+          (all_tokens * parts / TILE + groups) * sizeof(Tile),  // tiles
+          (all_tokens * parts + groups * kStep) * 4,  // who
+          groups * (all_tokens + 1) * 4, all_tokens * parts * sizeof(Item)};  // begins, items
+}
+
+size_t Batch::bytes_needed(const Shape &shape, int context) {
   size_t sum = 0;
-  for (auto &[to, bytes] : pieces) {
-    to->offset = sum, ends.push_back(sum + bytes), sum += (bytes + 255) / 256 * 256;
+  for (const size_t bytes : pieces(shape, context)) sum += (bytes + 255) / 256 * 256;
+  return sum;
+}
+
+size_t Batch::longest_piece(const Shape &shape, int context) {
+  const std::vector<size_t> all = pieces(shape, context);
+  return *std::max_element(all.begin(), all.end());
+}
+
+Batch::Batch(Model::Inside &model) : in(model) {
+  const Shape &s = in.shape;
+  const auto all_tokens = static_cast<size_t>(whole(std::min(kMost, in.context)));
+  size_t at = 0;
+  if (in.lending) {
+    room = in.weights.memory;
+    at = in.weights.store_start + in.weights.text_room.begin;
+  } else {
+    room = in.gpu.allocate(bytes_needed(s, in.context));
   }
-  room = in.gpu.allocate(sum);
-  for (auto &[to, bytes] : pieces) to->memory = room.id;
-  most_begins = groups * (all_tokens + 1);
+  const std::vector<size_t> bytes = pieces(s, in.context);
+  Place *const places[] = {&r, &x, &delta, &q, &k, &v, &out, &gates, &scores, &chosen, &ids, &half, &results,
+                           &aside, &all, &tiles, &who, &begins, &items};
+  for (size_t i = 0; i < bytes.size(); i++) {
+    *places[i] = {room.id, at};
+    ends.push_back(at + bytes[i]), at += (bytes[i] + 255) / 256 * 256;
+  }
+  most_begins = groups_for(s, all_tokens) * (all_tokens + 1);
   uses.resize(static_cast<size_t>(s.experts) + 1), named.resize(static_cast<size_t>(s.experts));
   found.resize(all_tokens);
   locations.resize(3 * (static_cast<size_t>(s.experts) + 1));
@@ -475,6 +501,15 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   }
   in.doubtful = true;
   if (in.last > 0) in.gpu.wait(in.last);
+  in.need(in.length + n);
+  Store *const store = in.weights.store.get();
+  if (store && in.weights.text_used) in.gpu.finish(), store->take_back(store->spare_part());
+  if (in.lending) {
+    store->take_back(in.weights.text_room);
+    // The products take whole blocks of tokens. What the experts have left there may be no numbers.
+    const size_t row = static_cast<size_t>(s.width) * sizeof(float);
+    std::memset(room.data + x.offset + static_cast<size_t>(n) * row, 0, static_cast<size_t>(whole(n) - n) * row);
+  }
   if (notes) notes->resize(notes->size() + tokens.size());
   auto *text = reinterpret_cast<int32_t *>(in.tokens.data) + in.length;
   std::copy(tokens.begin(), tokens.end(), text);
@@ -488,10 +523,11 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   embed.set_numbers(Many{s.width, s.words, static_cast<int>(row_bytes(embeddings.format, s.width)), 0});
   embed.groups_x = groups(s.width / 4, kSimd), embed.groups_y = static_cast<uint32_t>(n);
   push(embed, true);
-  Store *const store = in.weights.store.get();
   try {
     all_layers();
     if (store) wait(in.last);  // until it is ready for other steps
+    if (store && in.weights.text_used) store->lend(store->spare_part());
+    if (in.lending) store->lend(in.weights.text_room);
   } catch (...) {
     if (for_cpu > 0) cores->wait(), cores->finished();  // the store forgets these experts, too
     steps.clear(), flights.clear(), inputs.clear();
