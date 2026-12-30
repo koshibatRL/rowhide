@@ -62,7 +62,7 @@ build/rowhide ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?" 3000
 
 Close other programs first, because the speed depends on how many experts fit. With 45% I get 33 tokens per second, with 25% only 13. Rowhide says which share it keeps.
 
-If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading 1 MB of it took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and nothing else should write into the file meanwhile. (llama.cpp then read long texts faster, too, but it hardly wrote faster.) Make sure that a few GB are free, and don't use the file for anything else meanwhile:
+If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading 1 MB of it took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds. (llama.cpp then read long texts faster, too, but it hardly wrote faster.) Make sure that a few GB are free, and don't use the file for anything else meanwhile:
 
 ```bash
 build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
