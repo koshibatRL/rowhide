@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <sys/clonefile.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -195,21 +196,22 @@ const std::string copy_of(const std::string &name = path) { return name + ".tidy
 bool is_there(const std::string &name) { return access(name.c_str(), F_OK) == 0; }
 bool is_clean() { return !rowhide::is_half_tidy(path) && !is_there(copy_of()); }
 
-// What comes later in the file gets a place before. Then neighbors in the file are none on the SSD.
+// The file goes to the SSD in order. Then every other step is written again. As a clone still needs the old
+// place, each of them gets a new one elsewhere, and neighbors in the file are none on the SSD. (Writing in
+// a random order isn't enough: whether macOS sorts it depends on the free space.)
 void scatter(size_t size = kSize) {
-  static std::mt19937_64 random(1);
-  std::vector<size_t> order((size + kStep - 1) / kStep);
-  std::iota(order.begin(), order.end(), 0);
-  std::shuffle(order.begin(), order.end(), random);
+  const std::string clone = path + ".clone";
   const int file = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-  assert(file >= 0 && fcntl(file, F_NOCACHE, 1) == 0 && ftruncate(file, static_cast<off_t>(size)) == 0);
-  for (const size_t i : order) {
-    const size_t bytes = std::min(kStep, size - i * kStep);
-    const auto at = static_cast<off_t>(i * kStep);
-    assert(pwrite(file, &truth[i * kStep], bytes, at) == static_cast<ssize_t>(bytes));
+  assert(file >= 0 && fcntl(file, F_NOCACHE, 1) == 0);
+  assert(pwrite(file, truth.data(), size, 0) == static_cast<ssize_t>(size) && fsync(file) == 0);
+  assert(clonefile(path.c_str(), clone.c_str(), 0) == 0);
+  for (size_t at = kStep; at < size; at += 2 * kStep) {
+    const size_t bytes = std::min(kStep, size - at);
+    assert(pwrite(file, &truth[at], bytes, static_cast<off_t>(at)) == static_cast<ssize_t>(bytes));
   }
   assert(fsync(file) == 0);
   close(file);
+  assert(unlink(clone.c_str()) == 0);
 }
 
 // With the real size of the parts
@@ -516,17 +518,18 @@ void test_writer() {
       struct stat about;
       assert(ops.size() > before && stat(path.c_str(), &about) == 0);
       const Op &op = all[before];
+      const bool shows = about.st_mtimespec.tv_sec == written.tv_sec && about.st_mtimespec.tv_nsec == written.tv_nsec;
       const bool missing = op.kind == Op::kHole || (op.kind == Op::kWrite && !op.copy);
       if (missing && op.offset == part * kPart) {
         assert(said.empty() && now() != wanted && is_clean()), lost++;
       } else if (said.empty()) {
-        const bool shows = about.st_mtimespec.tv_sec == written.tv_sec && about.st_mtimespec.tv_nsec == written.tv_nsec;
         assert(now() == wanted && is_clean() && (shows || missing)), passed++;
       } else if (said.find("does not give back") != std::string::npos) {
         assert(op.kind == Op::kSettle && now() == wanted && rowhide::is_half_tidy(path)), stopped++;
         real<int(const char *)>("unlink")(copy_of().c_str());
       } else {
-        assert(said.find("has written into") != std::string::npos && now() == wanted && is_clean()), refused++;
+        assert(said.find("has written into") != std::string::npos && now() == wanted && is_clean() && shows);
+        refused++;
       }
     }
   }
