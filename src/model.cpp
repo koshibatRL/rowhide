@@ -677,9 +677,11 @@ Model::Model(const Weights &weights, int context, int library, const Model *othe
 
 void Lending::begin(const std::vector<Kept> &kept, int context) {
   Store &store = *weights.store;
-  // For tests: a small model would need no SSD any more if it had all of the memory.
+  // For tests: so many slots in each part. A small model would need no SSD any more if it had all of the
+  // memory. And whoever reads what nobody has written finds no numbers there.
   const char *const given = std::getenv("ROWHIDE_LEND");
-  const size_t most = given ? std::strtoul(given, nullptr, 10) : SIZE_MAX;  // slots in each part
+  const size_t most = given ? std::strtoul(given, nullptr, 10) : SIZE_MAX;
+  spoils = given != nullptr;
   store.add(weights.text_room, most), store.add(store.spare_part(), most);
   for (const Kept &each : kept) {
     if (each.inputs) continue;
@@ -731,6 +733,12 @@ void Lending::take_back(int tokens) {
     std::memset(weights.memory.data + begin, 0, next - begin);
     each.kept = static_cast<int>((next - each.begin) / each.bytes);
   }
+}
+
+void Lending::take_room() {
+  weights.store->take_back(weights.text_room);
+  const size_t bytes = weights.text_room.end - weights.text_room.begin;
+  if (spoils) std::memset(weights.memory.data + weights.store_start + weights.text_room.begin, 0xff, bytes);
 }
 
 void Model::Inside::need(int count) {

@@ -1414,7 +1414,7 @@ MUTANTS = [
     ),
     Mutant(
         "the room for reading stays lent",
-        "    store->take_back(in.weights.text_room);\n",
+        "    in.lending->take_room();\n",
         "",
         "batch.cpp",
         "lent",
@@ -1975,14 +1975,16 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     goes back in the texts, too."""
     model, every = case.model, [token for text in case.texts.values() for token in text]
     every = (4 * every)[:1100]
-    texts = [every, every[100:140], every[200:900]]
-    parts = [[*range(99, len(text) - 1, 100), len(text) - 1] for text in texts]
+    texts = [every, every[100:140], every[200:700]]
+    # The cache of a layer has room for two experts or more. In the wide model, one begins at row
+    # 612 or 876. A part of the first text ends just before, and kernels work on 32 rows at a time.
+    # The last text gets there word by word.
+    context, size = (8192, 256) if case.real else (2624, 87)
+    parts = [[*range(size - 1, len(text) - 1, size), len(text) - 1] for text in texts]
     tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
-    # So many tokens that the cache of a layer has room for some experts. One text ends with 1100.
-    context = 8192 if case.real else 4000
     how = ["--share", str(SHARE), "--context", str(context)]
     ends, missing = [], []
-    for lent in (0, None) if case.real else (0, 1, 2, None):
+    for lent in (0, None) if case.real else (0, 1, 2, 1000):
         its = replace(version, lent=lent)
         read = run(its, model, texts, folder, parts, SHARE, single=False, context=context)
         write_lines(tokens, texts[1:])

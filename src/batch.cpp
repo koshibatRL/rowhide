@@ -505,7 +505,7 @@ void Batch::read(std::span<const int> tokens, std::vector<std::vector<char>> *tr
   Store *const store = in.weights.store.get();
   if (store && in.weights.text_used) in.gpu.finish(), store->take_back(store->spare_part());
   if (in.lending) {
-    store->take_back(in.weights.text_room);
+    in.lending->take_room();
     // The products take whole blocks of tokens. What the experts have left there may be no numbers.
     const size_t row = static_cast<size_t>(s.width) * sizeof(float);
     std::memset(room.data + x.offset + static_cast<size_t>(n) * row, 0, static_cast<size_t>(whole(n) - n) * row);

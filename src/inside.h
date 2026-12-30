@@ -76,10 +76,12 @@ struct Lending {
   // Whether it is still lent; and gets it back. The GPU must have finished.
   bool lent(int tokens) const;
   void take_back(int tokens);
+  void take_room();  // for reading many tokens
 
   const Weights &weights;
   std::vector<Rows> rows;  // of the keys and values of each layer
   std::mutex mutex;
+  bool spoils = false;
 };
 
 struct Model::Inside {
