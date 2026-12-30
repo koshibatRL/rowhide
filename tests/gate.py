@@ -1291,7 +1291,7 @@ MUTANTS = [
     Mutant(
         "the GPU writes through both buffers",
         "std::min(first - both, written / page * page)",
-        "first - both",
+        "std::min(first - both, written + first)",
         "gpu.mm",
         "build/test_gpu",
     ),
@@ -1316,8 +1316,7 @@ MUTANTS = [
         "if (bytes <= most || longest == 0 || second == 0",
         "if (bytes <= most || second == 0",
         "gpu.mm",
-        "access",
-        NONE,
+        "build/test_gpu",
     ),
     Mutant(
         "what was lent is only taken back if the part covers it",
