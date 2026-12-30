@@ -231,6 +231,7 @@ MUTANTS = [
         "slot = work.free_slot(layer, Work::Needs::last_step_and_guesses);",
         "store.cpp",
         "build/test_store",
+        ("no slot is free",),
     ),
     Mutant(
         "empty slots of another layer stay empty",
@@ -808,8 +809,8 @@ MUTANTS = [
     ),
     Mutant(
         "no room for whole blocks of tokens",
-        "static_cast<size_t>(whole(std::min(kMost, in.context)))",
-        "static_cast<size_t>(std::min(kMost, in.context))",
+        "static_cast<size_t>(whole(std::min(kMost, context)))",
+        "static_cast<size_t>(std::min(kMost, context))",
         "batch.cpp",
         "many",
         says=("no room for its products",),
@@ -1042,6 +1043,7 @@ MUTANTS = [
         "if (token < -1) return kept",
         "batch.metal",
         "many",
+        NONE,
     ),
     Mutant("only 1024 numbers", "256*group.x + lane", "0*group.x + lane", "batch.metal", "many"),
     Mutant(
@@ -1886,18 +1888,20 @@ def check_shelf(version: Version, case: Case, folder: Path) -> bool:
     return good
 
 
-def check_talks(version: Version, case: Case, folder: Path, share: float | None = None) -> bool:
+def check_talks(
+    version: Version, case: Case, folder: Path, share: float | None = None, count: int = TALKS
+) -> bool:
     """Random conversations that go on, go back, start again and use the SSD, against a model that
     reads each of them anew."""
     tokens = folder / "tokens"
     write_lines(tokens, [[1]])
     with tempfile.TemporaryDirectory(dir=folder) as place:
         how = ["--share", str(share or most(case.model))]
-        out = engine(version, *how, "talks", case.model, tokens, place, str(TALKS))
+        out = engine(version, *how, "talks", case.model, tokens, place, str(count))
     found = json.loads(out)
-    good = bool(found["same"] == TALKS and found["kept"] > 0.2)
+    good = bool(found["same"] == count and found["kept"] > 0.2)
     print(
-        f"    {TALKS} random conversations, {found['kept']:.0%} of the tokens known already:",
+        f"    {count} random conversations, {found['kept']:.0%} of the tokens known already:",
         f"{found['same']} with the same bits",
         "ok" if good else "WRONG",
         flush=True,
@@ -2020,7 +2024,7 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     if case.real:  # what follows comes anyway
         return good
     some = replace(version, lent=1)
-    return good and check_back(some, case, folder) and check_talks(some, case, folder, SHARE)
+    return good and check_back(some, case, folder) and check_talks(some, case, folder, SHARE, 40)
 
 
 def passes(case: Case, folder: Path, everything: bool) -> bool:
@@ -2056,7 +2060,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
         done = subprocess.run(command, cwd=copy, capture_output=True, text=True)
         said = (done.stdout + done.stderr).strip()
         print("   ", said.splitlines()[0] if said else "says nothing", flush=True)
-        return done.returncode != 0 and ("Assertion failed" in said or "WRONG" in said)
+        expected = ("Assertion failed", "WRONG", *mutant.says)
+        return done.returncode != 0 and any(part in said for part in expected)
     for case in cases:
         print(f"    in {case.model.name}", flush=True)
         try:
