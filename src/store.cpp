@@ -80,7 +80,6 @@ struct Store::Work {
     uint64_t call = 1;  // the last take(); that of an expert that nobody has named is 0
     std::vector<Expert> experts;
     std::vector<Slot *> slots;
-    size_t leaving = 0;  // others, during take_back(), whose experts still have to move
     std::vector<Slot *> asked;  // that the reader fills since the last take()
     bool failed = false;        // one of these
     Sweep sweep;
@@ -167,7 +166,7 @@ std::pair<Store::Work::Layer *, size_t> Store::Work::find_slot(Layer &layer, Nee
     Layer &other = layers[static_cast<size_t>(number)];
     // Another layer keeps its last slot, those of its last step, and what has been guessed for the
     // next one.
-    if (&other != &layer && other.slots.size() + other.leaving == 1) continue;
+    if (&other != &layer && other.slots.size() == 1) continue;
     const auto open = std::find_if(other.slots.begin(), other.slots.end(),
                                    [](const Slot *slot) { return slot->open(); });
     if (open != other.slots.end()) {  // after a wrong guess, or an expert that the SSD could not read
@@ -713,10 +712,9 @@ void Store::Work::move(const Leaving &leaving) {
   Slot &slot = *leaving.slot;
   Layer &owner = *leaving.owner;
   const bool good = slot.good();
-  owner.leaving -= good;
   slot.expert = -1, slot.pending.failed.store(false, std::memory_order_relaxed);
   // Every layer keeps a slot, even if it has nothing to put there.
-  bool moves = owner.slots.size() + owner.leaving == 0;
+  bool moves = owner.slots.empty();
   if (const auto [other, at] = find_slot(owner, Needs::nothing); good && other != nullptr) {
     const Slot &to = *other->slots[at];
     moves = moves || to.expert < 0 || rank(*other, to.expert) < rank(owner, leaving.expert);
@@ -752,10 +750,7 @@ void Store::take_back(Part part) {
   for (Work::Slot &slot : work.more) {
     if (slot.lent && slot.begin < part.end && slot.end > part.begin) all.push_back(work.detach(slot));
   }
-  for (const Work::Leaving &each : all) {
-    Reader::wait(each.slot->pending, 0);
-    each.owner->leaving += each.slot->good();
-  }
+  for (const Work::Leaving &each : all) Reader::wait(each.slot->pending, 0);
   // The highest scores first, so that no expert moves twice
   std::sort(all.begin(), all.end(), [](const Work::Leaving &a, const Work::Leaving &b) {
     if (!a.slot->good() || !b.slot->good()) return a.slot->good() && !b.slot->good();

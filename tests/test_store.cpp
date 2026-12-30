@@ -1396,6 +1396,19 @@ void test_lending_corners() {
     assert(store.has(0, 1, place) && store.has(0, 2, place) && place[0] < part.begin);
     assert(std::memcmp(begin + place[1], &truth[one[0].offset[1] + 2 * kBytes[0][1]], kBytes[0][1]) == 0);
   }
+  // The end of a store waits for the SSD, also where memory is lent.
+  for (int i = 0; i < 300; i++) {
+    const Store::Setup setup{kExperts, 1, 16};
+    const Store::Part part = part_after(two, setup, 6);
+    {
+      Store store(reader, two, setup, begin);
+      store.add(part), store.lend(part), store.fill();
+      for (volatile int wait = i * 100; wait > 0;) wait = wait - 1;
+    }
+    std::memset(begin, i % 100, part.end);
+    settle(reader);
+    assert(std::all_of(begin, begin + part.end, [&](char c) { return c == i % 100; }));
+  }
   // Spare slots that the SSD still writes to, though the sweep needs nothing there, are not lent before
   // it has finished.
   const Store::Setup setup{kExperts, 2, 16, 6};

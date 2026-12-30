@@ -269,7 +269,7 @@ MUTANTS = [
     ),
     Mutant(
         "a layer without slots",
-        "if (&other != &layer && other.slots.size() + other.leaving == 1) continue;",
+        "if (&other != &layer && other.slots.size() == 1) continue;",
         "",
         "store.cpp",
         "build/test_store",
@@ -1333,8 +1333,8 @@ MUTANTS = [
     ),
     Mutant(
         "memory goes back while the SSD writes there",
-        "    Reader::wait(each.slot->pending, 0);\n    each.owner->leaving",
-        "    each.owner->leaving",
+        "for (const Work::Leaving &each : all) Reader::wait(each.slot->pending, 0);",
+        "",
         "store.cpp",
         "build/test_store",
     ),
@@ -1438,15 +1438,8 @@ MUTANTS = [
     ),
     Mutant(
         "a layer loses its last expert",
-        "bool moves = owner.slots.size() + owner.leaving == 0;",
+        "bool moves = owner.slots.empty();",
         "bool moves = false;",
-        "store.cpp",
-        "build/test_store",
-    ),
-    Mutant(
-        "experts that still have to move do not count",
-        "other.slots.size() + other.leaving == 1",
-        "other.slots.size() == 1",
         "store.cpp",
         "build/test_store",
     ),
@@ -1467,7 +1460,7 @@ MUTANTS = [
     Mutant(
         "spare slots are lent while the SSD writes there",
         "Reader::wait(spare.pending, 0);",
-        "",
+        "(void)spare;",
         "store.cpp",
         "build/test_store",
     ),
