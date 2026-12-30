@@ -1496,6 +1496,14 @@ MUTANTS = [
         NONE,
     ),
     Mutant(
+        "the cache gets rows whose experts the GPU still uses",
+        "gpu.finish();  // it may still use the experts there, also for another model",
+        "",
+        "model.cpp",
+        "lent",
+        NONE,
+    ),
+    Mutant(
         "a new model lends what the last one has lent",
         "explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }",
         "explicit Lending(const Weights &w) : weights(w) { weights.text_used = true; }\n"
