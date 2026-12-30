@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
@@ -24,6 +25,7 @@ namespace {
 }
 
 constexpr size_t kKept = 64;  // command buffers whose times can still be asked for
+constexpr size_t kMostLoose = 64;  // steps in one of them that can be taken back
 
 // Memory from the system, for more than one buffer
 struct Region {
@@ -63,6 +65,12 @@ struct Gpu::Inside {
   std::deque<id<MTLCommandBuffer>> sent;
   uint64_t count = 0;
   uint64_t checked = 0;  // so many have not failed
+
+  // How many threadgroups a loose step has: the GPU looks here when it begins the step. Each of the
+  // last command buffers has a row.
+  id<MTLBuffer> groups;
+  std::deque<size_t> loose;  // so many steps of each in `sent` look there
+  static size_t row(uint64_t number) { return number % (kKept + 1) * kMostLoose * 3; }
 
   // For keep_awake: a queue of its own, so that the real steps need not wait for these, and two
   // command buffers in turn, so that one follows the other without a gap.
@@ -107,6 +115,9 @@ Gpu::Gpu() : inside_(std::make_unique<Inside>()) {
     in.fence = [in.device newFence];
     in.done = [in.device newSharedEvent];
     add_library(source_of_kernels());
+    in.groups = [in.device newBufferWithLength:(kKept + 1) * kMostLoose * 3 * sizeof(uint32_t)
+                                       options:MTLResourceStorageModeShared |
+                                               MTLResourceHazardTrackingModeUntracked];
     in.idle_queue = [in.device newCommandQueue];
     in.idle_result = [in.device newBufferWithLength:sizeof(uint32_t)
                                             options:MTLResourceStorageModePrivate];
@@ -215,8 +226,10 @@ Kernel Gpu::kernel(const std::string &name, const std::vector<Constant> &constan
   }
 }
 
-uint64_t Gpu::submit(std::span<const Step> steps) {
+uint64_t Gpu::submit(std::span<const Step> steps, bool loose) {
   Inside &in = *inside_;
+  loose = loose && steps.size() <= kMostLoose;  // else it runs all of them
+  size_t place_of_groups = in.row(in.count + 1), in_a_row = 0;
   @autoreleasepool {
     id<MTLCommandBuffer> commands = [in.queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> encoder =
@@ -246,21 +259,43 @@ uint64_t Gpu::submit(std::span<const Step> steps) {
       if (step.group_memory > 0) {
         [encoder setThreadgroupMemoryLength:(step.group_memory + 15) / 16 * 16 atIndex:0];
       }
-      [encoder dispatchThreadgroups:MTLSizeMake(step.groups_x, step.groups_y, 1)
-              threadsPerThreadgroup:MTLSizeMake(step.threads, 1, 1)];
+      const MTLSize threads = MTLSizeMake(step.threads, 1, 1);
+      if (loose) {
+        uint32_t *const its = static_cast<uint32_t *>(in.groups.contents) + place_of_groups;
+        its[0] = step.groups_x, its[1] = step.groups_y, its[2] = 1;
+        [encoder dispatchThreadgroupsWithIndirectBuffer:in.groups
+                                   indirectBufferOffset:place_of_groups * sizeof(uint32_t)
+                                  threadsPerThreadgroup:threads];
+        place_of_groups += 3, in_a_row++;
+      } else {
+        [encoder dispatchThreadgroups:MTLSizeMake(step.groups_x, step.groups_y, 1)
+                threadsPerThreadgroup:threads];
+      }
     }
     [encoder updateFence:in.fence];
     [encoder endEncoding];
     [commands encodeSignalEvent:in.done value:in.count + 1];
     [commands commit];
-    in.sent.push_back(commands);
+    in.sent.push_back(commands), in.loose.push_back(in_a_row);
     in.count++;
     if (in.sent.size() > kKept) {
       in.check(in.count - kKept, true);
-      in.sent.pop_front();
+      in.sent.pop_front(), in.loose.pop_front();
     }
   }
   return in.count;
+}
+
+void Gpu::take_back() {
+  Inside &in = *inside_;
+  auto *const groups = static_cast<uint32_t *>(in.groups.contents);
+  // From the end, so that no step runs without those before it.
+  for (size_t back = 0; back < in.loose.size(); back++) {
+    size_t &steps = in.loose[in.loose.size() - 1 - back];
+    for (; steps > 0; steps--) {
+      std::atomic_ref(groups[in.row(in.count - back) + 3 * (steps - 1)]).store(0, std::memory_order_release);
+    }
+  }
 }
 
 void Gpu::wait(uint64_t number) {

@@ -118,6 +118,7 @@ class Model {
 
   double gpu_seconds() const;  // for the last token; only if all experts are in memory
   Store::Counts experts() const;  // since the start; zeros if all are in memory
+  uint64_t ran_ahead() const;  // for so many layers, while it waited for the experts of an earlier one
 
   struct Inside;  // see inside.h
 

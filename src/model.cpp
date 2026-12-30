@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <stdexcept>
 #include <string_view>
 
@@ -382,8 +383,10 @@ void Model::Inside::update_table(size_t which) {
 // Meanwhile the GPU runs ahead. What it calculates without the missing experts is wrong and will be
 // repeated, but almost right: enough to guess which experts the next layers will need, so that the
 // SSD can read them already. Processors do the same while they wait for memory (runahead execution).
+// It gets the next layer before it has finished the last one, so that it never waits. And at the next
+// layer that lacks experts it goes on from where it was, though that is a little older then.
 bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
-  constexpr size_t kLayersAhead = 6;
+  constexpr size_t kLayersAhead = 12, kAtOnce = 2;
   Store &store = *weights.store;
   const Meeting &meeting = meetings[which];
   const auto chosen_ones = [&](size_t layer) {
@@ -406,34 +409,46 @@ bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
   if (all) return true;
 
   const uint64_t ahead = last;  // the only steps that look at what we change below
-  size_t next = which + 1;      // its experts come from the last steps that the GPU got
+  struct Run {
+    uint64_t number;  // of the steps
+    size_t layer;     // whose experts they choose
+  };
+  std::deque<Run> runs;
+  if (which + 1 < meetings.size()) runs.push_back({ahead, which + 1});
+  const size_t end = std::min(which + kLayersAhead + 1, meetings.size());
+  size_t next = std::max(which + 2, scouted);
   while (!store.ready(static_cast<int>(which))) {
-    if (!gpu.done(last)) {
-      __asm__ volatile("wfe");
-    } else if (next < meetings.size() && next <= which + kLayersAhead) {
-      store.prepare(static_cast<int>(next), chosen_ones(next));
-      if (++next == meetings.size()) continue;
+    if (!runs.empty() && gpu.done(runs.front().number)) {
+      const size_t layer = runs.front().layer;
+      runs.pop_front();
+      store.prepare(static_cast<int>(layer), chosen_ones(layer));
+      scouted = std::max(scouted, layer + 1);
+    } else if (runs.size() < kAtOnce && next < end) {
       const size_t from = meetings[next - 1].after, to = meetings[next].after;
       update_table(next);
-      last = gpu.submit(std::span(plan).subspan(from, to - from));
+      last = gpu.try_out(std::span(plan).subspan(from, to - from));
+      runs.push_back({last, next++}), ran_ahead++;
+    } else if (!runs.empty()) {
+      __asm__ volatile("wfe");
     } else {
       gpu.keep_awake();
     }
   }
+  gpu.take_back();
   if (!store.wait(static_cast<int>(which), 0)) throw std::runtime_error("cannot read an expert");
   gpu.wait(ahead);
 
   const Step &half = plan[meeting.after];
-  for (size_t i = 0, end = 0; i < needed.size(); i++) {
+  for (size_t i = 0, last_one = 0; i < needed.size(); i++) {
     if (right[i]) continue;
     chosen[i].gate = unit(i, 0), chosen[i].up = unit(i, 1), chosen[i].down = unit(i, 2);
-    if (again.empty() || end != i) {
+    if (again.empty() || last_one != i) {
       Step &run = again.emplace_back(half);
       run.waits = again.size() == 1, run.groups_y = 0;
       run.places[2].offset += i * sizeof(Chosen);
       run.places[3].offset += i * static_cast<size_t>(shape.expert_hidden) * sizeof(float);
     }
-    again.back().groups_y++, end = i + 1;  // together with a neighbor
+    again.back().groups_y++, last_one = i + 1;  // together with a neighbor
   }
   return false;
 }
@@ -499,6 +514,7 @@ void Model::Inside::send(bool choose) {
   // as if all of them were in memory: then it need not wait for the CPU if they are.
   const auto end = [&](size_t m) { return m < meetings.size() ? meetings[m].after : plan.size(); };
   const auto prepare = [&](size_t m) { if (m < meetings.size()) update_table(m); };
+  scouted = 0;
   prepare(0), submit(0, end(0));
   for (size_t m = 0; m < meetings.size(); m++) {
     const uint64_t before = last;
@@ -908,5 +924,7 @@ double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); 
 Store::Counts Model::experts() const {
   return inside_->weights.store ? inside_->weights.store->counts() : Store::Counts{};
 }
+
+uint64_t Model::ran_ahead() const { return inside_->ran_ahead; }
 
 }  // namespace rowhide

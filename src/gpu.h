@@ -78,7 +78,12 @@ class Gpu {
   Kernel kernel(const std::string &name, const std::vector<Constant> &constants, int library = 0);
 
   // Lets the GPU run the steps after all that it got before. Returns a number for wait.
-  uint64_t submit(std::span<const Step> steps);
+  uint64_t submit(std::span<const Step> steps) { return submit(steps, false); }
+
+  // The same for steps that may turn out to be of no use. After take_back(), the GPU leaves out those
+  // that it has not begun, always the last ones, and goes on with what it gets next.
+  uint64_t try_out(std::span<const Step> steps) { return submit(steps, true); }
+  void take_back();
 
   // Until the GPU has finished. The CPU core stays awake, because the GPU is faster meanwhile.
   // Throws std::runtime_error if the GPU has failed, but may notice it only at the next call.
@@ -98,6 +103,8 @@ class Gpu {
   double seconds(uint64_t number) const;  // that the GPU took; only of the last few
 
  private:
+  uint64_t submit(std::span<const Step> steps, bool loose);
+
   struct Inside;
   std::unique_ptr<Inside> inside_;
 };

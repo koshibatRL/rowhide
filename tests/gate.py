@@ -179,15 +179,15 @@ MUTANTS = [
     ),
     Mutant(
         "the GPU does not run ahead",
-        "kLayersAhead = 6;",
-        "kLayersAhead = 0;",
+        "kLayersAhead = 12,",
+        "kLayersAhead = 0,",
         "model.cpp",
         "writing",
     ),
     Mutant(
         "guesses for the wrong layer",
-        "store.prepare(static_cast<int>(next), chosen_ones(next));",
-        "store.prepare(static_cast<int>(next), chosen_ones(which));",
+        "store.prepare(static_cast<int>(layer), chosen_ones(layer));",
+        "store.prepare(static_cast<int>(layer), chosen_ones(which));",
         "model.cpp",
         "writing",
     ),
@@ -1514,6 +1514,57 @@ MUTANTS = [
         "lent",
         NONE,
     ),
+    Mutant(
+        "nothing is taken back",
+        "steps - 1)]).store(0, std::memory_order_release);",
+        "steps - 1)]).fetch_add(0);",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "the first steps are taken back first",
+        "groups[in.row(in.count - back) + 3 * (steps - 1)]",
+        "groups[in.row(in.count - (in.loose.size() - 1 - back)) + "
+        "3 * (in.loose[back] > 0 ? in.loose[back] - 1 : 0)]",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "all steps can be taken back",
+        "loose = loose && steps.size() <= kMostLoose;",
+        "loose = steps.size() <= kMostLoose;",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "steps on trial never run",
+        "its[0] = step.groups_x,",
+        "its[0] = 0,",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "room for fewer steps than on trial",
+        "loose = loose && steps.size() <= kMostLoose;",
+        "",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "the GPU runs ahead only once for each text",
+        "  scouted = 0;\n",
+        "",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "the guesses of a layer are those of the next",
+        "runs.push_back({last, next++}),",
+        "runs.push_back({last, ++next}),",
+        "model.cpp",
+        "guesses",
+        ("the store has no layer",),
+    ),
 ]
 
 
@@ -1794,13 +1845,16 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     # Does the GPU run ahead while it waits, and is that of any use? The numbers do not show it.
     less = engine(version, "--share", str(SHARE), "write", model, files[0], str(WRITTEN))
     rows = [json.loads(line) for line in less.splitlines()]
-    missing, guessed, right = (
-        sum(row[name] for row in rows) for name in ("missing", "guessed", "right")
+    missing, guessed, right, ahead = (
+        sum(row[name] for row in rows) for name in ("missing", "guessed", "right", "ahead")
     )
     if model.stem in ("no good expert", "qwen3", "llama"):  # no room for guesses, or no experts
         return True
     good = guessed > missing / 10 and right > guessed / 2
-    print(f"    {missing} experts from the SSD, {guessed} of them guessed, {right} right:", end=" ")
+    # The small one of this kind has experts in only two layers, so there is none to run ahead for.
+    good = good and (ahead > total / 2 or model.stem == "minicpm5_moe")
+    print(f"    {missing} experts from the SSD, {guessed} of them guessed, {right} right,", end=" ")
+    print(f"{ahead} layers ahead:", end=" ")
     print("ok" if good else "WRONG", flush=True)
     return good
 

@@ -29,6 +29,13 @@ using namespace metal;
 kernel void add_one(device uint *to [[buffer(1)]], uint i [[thread_position_in_grid]]) {
   to[i] += 1;
 }
+// Shows whether the step before it has run. Takes a while.
+kernel void count_on(constant int &step [[buffer(0)]], device uint *to [[buffer(1)]],
+                     uint i [[thread_position_in_grid]]) {
+  uint x = i + to[0];
+  for (int k = 0; k < 20000; k++) x = x*1664525u + 1013904223u;
+  if (i == 0) to[step] = to[step - 1] + (x == 1 ? 2 : 1);
+}
 )";
 
 template <typename Work>
@@ -83,6 +90,52 @@ void test_order_and_limits() {
   assert(contains(refusal([&] { gpu.submit(std::vector{step_of(add, memory, most + 1)}); }),
                   "too many threads"));
   assert(!refusal([&] { gpu.allocate(gpu.most_memory() + (1 << 20)); }).empty());
+}
+
+// Steps that the GPU gets on trial: either all of them run, or the first few, if they are taken back in
+// time. What comes later runs in any case.
+void test_trials() {
+  Gpu gpu;
+  const Kernel count = gpu.kernel("count_on", {}, gpu.add_library(kSource));
+  constexpr int kParts = 10, kSteps = 4, kAll = kParts * kSteps, kLater = kAll + 10;
+  const Memory memory = gpu.allocate((kLater + 101) * sizeof(uint32_t));
+  auto *const now = reinterpret_cast<uint32_t *>(memory.data);
+  const auto some = [&](int from, int steps) {
+    std::vector<Step> all;
+    for (int i = from; i < from + steps; i++) {
+      all.push_back(step_of(count, memory, 32));
+      all.back().set_numbers(i), all.back().waits = true;
+    }
+    return all;
+  };
+  gpu.take_back();  // nothing
+  int fewer = 0;
+  for (int round = 0; round < 60; round++) {
+    std::memset(memory.data, 0, memory.bytes);
+    now[0] = 1;
+    uint64_t last = 0;
+    for (int part = 0; part < kParts; part++) last = gpu.try_out(some(1 + part * kSteps, kSteps));
+    const bool back = round % 3 != 0;
+    if (round % 3 == 1) gpu.wait(last - 5);  // some have run
+    if (back) gpu.take_back();
+    if (round % 2 == 0) gpu.take_back();
+    const uint64_t later = gpu.submit(some(kLater, 1));
+    if (back) gpu.take_back();  // not this one
+    gpu.wait(later);
+    assert(now[kLater] == 1);
+    int ran = 0;
+    while (ran < kAll && now[ran + 1] == static_cast<uint32_t>(ran) + 2) ran++;
+    for (int i = ran + 1; i <= kAll; i++) assert(now[i] == 0);
+    if (!back && round % 2 != 0) assert(ran == kAll);
+    if (round % 3 == 1) assert(ran >= kAll - 5 * kSteps);
+    fewer += ran < kAll;
+  }
+  assert(fewer >= 40);
+  // So many at once that they cannot be taken back
+  now[0] = 1;
+  const uint64_t last = gpu.try_out(some(1, 100));
+  gpu.take_back(), gpu.wait(last);
+  assert(now[100] == 101);
 }
 
 // While the GPU runs ahead without some experts, a token may leave anything in its row of the cache,
@@ -140,6 +193,7 @@ void test_old_rows(int width) {
 
 int main() {
   test_order_and_limits();
+  test_trials();
   test_old_rows(64), test_old_rows(128);
   std::printf("gpu: ok\n");
 }

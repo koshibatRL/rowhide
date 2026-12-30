@@ -177,6 +177,8 @@ struct Model::Inside {
   void make_turns();
   void make_plan();
   void update_table(size_t which);
+  size_t scouted = 0;  // the GPU has guessed the experts of the layers before this one, for this token
+  uint64_t ran_ahead = 0;
   bool bring(size_t which, std::vector<Step> &again);
   void send(bool choose);
   void need(int count);  // the text will have so many tokens
