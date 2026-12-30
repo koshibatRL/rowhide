@@ -173,6 +173,10 @@ bool is_head(const Head &head) {
          head.offset < head.size && head.bytes <= head.size - head.offset;
 }
 
+std::runtime_error spoiled(const std::string &copy) {
+  return std::runtime_error("the SSD does not give back what was written; the right bytes are in " + copy);
+}
+
 // If an earlier tidy() has stopped in the middle, the part that it was at may be missing.
 void repair(const File &file, const Copy &copy) {
   Head missing{}, kept{};
@@ -180,12 +184,11 @@ void repair(const File &file, const Copy &copy) {
   if (found < 0 && errno != ENOATTR && errno != ENOTSUP) throw cannot("read the attributes of", file.path);
   const bool marked = found == static_cast<ssize_t>(sizeof(missing)) && is_head(missing);
   const Bytes page = make_bytes(kPage), part = make_bytes(kPart), old = make_bytes(kPart);
-  bool whole = copy.size() >= kPage;
-  if (whole) {
-    copy.read(page.get(), kPage, 0);
+  if (copy.size() >= sizeof(kept)) {
+    copy.read(page.get(), std::min<size_t>(copy.size(), kPage), 0);
     std::memcpy(&kept, page.get(), sizeof(kept));
-    whole = is_head(kept) && copy.size() >= kPage + kept.bytes;
   }
+  bool whole = is_head(kept) && copy.size() >= kPage + kept.bytes;
   if (whole) {
     copy.read(part.get(), kept.bytes, kPage);
     whole = head_of(part.get(), kept.size, kept.offset, kept.bytes) == kept;
@@ -195,12 +198,17 @@ void repair(const File &file, const Copy &copy) {
     file.read(old.get(), head.bytes, head.offset);
     return head_of(old.get(), head.size, head.offset, head.bytes) == head;
   };
-  if (!marked && !whole) {
-    // It stopped while it wrote the copy: then the file still has the part that the beginning of the copy
-    // tells, whether that is the old or the new one.
-    if (copy.size() < kPage || !is_head(kept) || fits(kept)) return;
-    throw std::runtime_error("a part of " + file.path + " may be missing, because rowhide tidy was stopped, and " +
-                             "the copy of it, " + copy.path + ", is damaged. Download the model again");
+  const std::string remove = "run: xattr -d " + std::string(kMissing) + " \"" + file.path + "\"";
+  const std::string by_hand = copy.size() == 0 ? remove : "delete " + copy.path + (found < 0 ? "" : " and " + remove);
+  if (!whole && (!marked || fits(missing))) {
+    // If it stopped while it wrote the copy, the file still has the part that the beginning of the copy
+    // tells, whether that is the old or the new one. Without that, nobody knows.
+    if ((marked || found < 0) && (copy.size() == 0 || (is_head(kept) && fits(kept)))) return;
+    throw std::runtime_error(
+        file.path + " may lack a part, because rowhide tidy was stopped" +
+        (copy.size() == 0 ? "" : ", and the copy of it, " + copy.path + ", is damaged, or something else") +
+        ". Compare the SHA-256 of the file with that of the original. If it is the same, " + by_hand +
+        ". If not, download the model again");
   }
   // The attribute gets lost on the way through some other file systems, or may be that of the part before.
   if (!marked || (whole && !(kept == missing) && fits(missing))) missing = kept;
@@ -208,9 +216,7 @@ void repair(const File &file, const Copy &copy) {
 
   const std::runtime_error changed(
       file.path + " does not fit " + copy.path + ", which rowhide tidy left there when it was stopped. If you have " +
-      "another file under this name now and it is complete, delete " + copy.path +
-      (marked ? " and run: xattr -d " + std::string(kMissing) + " \"" + file.path + "\"" : "") +
-      ". If not, download the model again");
+      "another file under this name now and it is complete, " + by_hand + ". If not, download the model again");
   if (missing.size != file.size()) throw changed;
   if (!whole || !(kept == missing)) {
     throw std::runtime_error("a part of " + file.path + " is missing, because rowhide tidy was stopped. The copy of " +
@@ -227,6 +233,7 @@ void repair(const File &file, const Copy &copy) {
   }
   file.write(part.get(), missing.bytes, missing.offset);
   file.settle();
+  if (!fits(missing)) throw spoiled(copy.path);
 }
 
 }  // namespace
@@ -266,6 +273,12 @@ Tidied tidy(const std::string &path, const std::function<bool(double)> &progress
   char *const part = ours.get() + kPage;
   Tidied done;
   size_t was = 0, is = 0;  // pieces of the parts that are written again
+  const auto time_of_change = [&] {
+    struct stat about {};
+    if (fstat(file.id, &about) != 0) throw cannot("look at", path);
+    return std::array{about.st_mtimespec.tv_sec, about.st_mtimespec.tv_nsec, static_cast<time_t>(about.st_size)};
+  };
+  auto last_change = time_of_change();
   for (uint64_t at = 0; at < file.size(); at += part_bytes) {
     const auto bytes = static_cast<size_t>(std::min<uint64_t>(part_bytes, file.size() - at));
     const size_t before = file.pieces(at, at + bytes);
@@ -290,13 +303,20 @@ Tidied tidy(const std::string &path, const std::function<bool(double)> &progress
       copy.needed = false;
       throw cannot("change the attributes of", path);
     }
+    const auto nothing_missing = [&] {
+      if (fremovexattr(file.id, kMissing, 0) != 0) throw cannot("change the attributes of", path);
+      copy.needed = false;
+    };
     const auto is_there = [&] {
       file.read(back.get(), bytes, at);
       if (std::memcmp(back.get(), part, bytes) != 0) return false;
-      if (fremovexattr(file.id, kMissing, 0) != 0) throw cannot("change the attributes of", path);
-      copy.needed = false;
+      nothing_missing();
       return true;
     };
+    if (time_of_change() != last_change) {
+      nothing_missing();
+      throw std::runtime_error("another program has written into " + path + " meanwhile");
+    }
     fpunchhole_t hole{0, 0, static_cast<off_t>(at), static_cast<off_t>(bytes)};
     if (fcntl(file.id, F_PUNCHHOLE, &hole) != 0) {
       const std::runtime_error error = cannot("write anew", path);
@@ -311,8 +331,9 @@ Tidied tidy(const std::string &path, const std::function<bool(double)> &progress
                                "use it. The part is in " + copy.path + ". Make some room on the SSD, and start " +
                                "rowhide tidy again");
     }
+    last_change = time_of_change();
     if (!is_there()) {
-      throw std::runtime_error("the SSD does not give back what was written; the right bytes are in " + copy.path);
+      throw spoiled(copy.path);
     }
     const size_t after = file.pieces(at, at + bytes);
     done.after += after, done.written++, was += before, is += after;
@@ -320,7 +341,7 @@ Tidied tidy(const std::string &path, const std::function<bool(double)> &progress
   }
   // As the bytes are the same, it is no new file for those who look at its time.
   const std::array<timespec, 2> times = {file.about.st_atimespec, file.about.st_mtimespec};
-  futimens(file.id, times.data());
+  if (time_of_change() == last_change) futimens(file.id, times.data());
   file.settle();
   return done;
 }

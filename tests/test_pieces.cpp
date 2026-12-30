@@ -48,6 +48,7 @@ off_t all_pieces = 0;  // if not 0, the pieces of all files seem to have this ma
 size_t die_before = SIZE_MAX;  // this one of the ops
 bool noting = false;
 bool quick = false;  // leaves out what takes most of the time: settling, and the look at all processes
+std::function<void()> meanwhile;  // happens once the attribute is there
 bool no_holes = false, no_places = false, no_locks = false, full = false, no_room = false, spoil = false;  // what goes wrong
 
 template <typename F> F *real(const char *name) {
@@ -105,6 +106,7 @@ int usleep(useconds_t time) { return no_room ? 0 : real<int(useconds_t)>("usleep
 int fsetxattr(int file, const char *name, const void *value, size_t bytes, uint32_t at, int how) {
   const auto *const data = static_cast<const char *>(value);
   note(Op::kMark, file, 0, {data, data + bytes});
+  if (meanwhile) meanwhile();
   return real<int(int, const char *, const void *, size_t, uint32_t, int)>("fsetxattr")(file, name, value, bytes, at, how);
 }
 int fremovexattr(int file, const char *name, int how) {
@@ -331,18 +333,28 @@ void test_power_loss() {
   const std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
   std::mt19937_64 random(9);
   State start{wanted, {}, {}};
-  int missing = 0;
+  int missing = 0, alarms = 0;
   for (int time = 0; time < 2; time++) {  // the second time while tidy() repairs the file
     set(start);
     all_pieces = 4096;  // so that it writes all parts
     ops.clear(), noting = true, tidy(), noting = false;
     const std::vector<Op> all = ops;
     assert(all.size() > 3 * 4);
+    const auto settled = std::find_if(all.begin(), all.end(), [](const Op &op) { return op.kind == Op::kSettle; });
+    const auto first = static_cast<size_t>(settled - all.begin());
     State next;
     for (size_t end = 0; end <= all.size(); end++) {
       for (int draw = 0; draw < 12; draw++) {
         State state = after(start, all, end, random);
-        set(state), tidy();
+        set(state);
+        if (const std::string said = why([] { rowhide::tidy(path, {}, kPart); }); !said.empty()) {
+          // The beginning of the first copy did not get there, and that looks like a damaged one.
+          assert(said.find("may lack a part") != std::string::npos && time == 0 && state.value.empty());
+          assert(state.file == wanted && now() == wanted && now(copy_of()) == state.copy);
+          for (size_t at = 0; at < 4096 && at < state.copy.size(); at++) assert(state.copy[at] == 0);
+          assert(end <= first + 1 && unlink(copy_of().c_str()) == 0);
+          alarms++, tidy();
+        }
         assert(now() == wanted && is_clean());
         if (state.file == wanted) continue;
         missing++, next = state;
@@ -354,7 +366,7 @@ void test_power_loss() {
     start = next;
     all_pieces = 0;
   }
-  assert(missing > 50);
+  assert(missing > 50 && alarms > 0);
 }
 
 // A part is missing, and somebody has done something with the files.
@@ -400,16 +412,38 @@ void test_changes() {
     put(path, other), mark(value), tidy();
     assert(now() == wanted && is_clean());
   }
-  // The attribute got lost, and the copy is not right: also if only the place where it belongs is not
-  for (const size_t change : {size_t{17}, size_t{40}, copy.size() - 1}) {
-    std::vector<char> other = copy;
-    other[change] ^= 0x40;
-    start(), mark({}), put(copy_of(), other);
-    assert(refuses("may be missing") && now() == broken && now(copy_of()) == other);
-    // But it can be like that if tidy() was stopped while it wrote the copy.
-    put(path, wanted);
-    if (change > 64) tidy(), assert(now() == wanted && is_clean());
+  // The attribute got lost, or is no such attribute, and the copy is not right. Nobody can tell then if
+  // the part is there, unless the head of the copy is: tidy() may have stopped while it wrote the rest.
+  std::vector<std::vector<char>> others;
+  for (const size_t change : places) others.push_back(copy), others.back()[change] ^= 0x40;
+  const size_t with_head = others.size() - 1;
+  others.push_back(copy), std::fill_n(others.back().begin(), 4096, 0);
+  others.push_back({copy.begin(), copy.begin() + 63});
+  others.push_back({'m', 'y', ' ', 'n', 'o', 't', 'e', 's'});
+  for (const size_t bytes : {size_t{64}, size_t{8192}, kStep, copy.size() - 1}) {
+    others.push_back({copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(bytes)});
   }
+  for (size_t i = 0; i < others.size(); i++) {
+    for (const std::vector<char> &no_head : {std::vector<char>(), std::vector<char>(64, 1), std::vector<char>(8, 1)}) {
+      start(), mark(no_head), put(copy_of(), others[i]);
+      assert(refuses("may lack a part") && now() == broken && now(copy_of()) == others[i]);
+      put(path, wanted);
+      if (no_head.empty() && ((i + 2 > with_head && i <= with_head) || i + 4 >= others.size())) {
+        tidy(), assert(now() == wanted && is_clean());
+      } else {
+        assert(refuses("may lack a part") && now() == wanted && now(copy_of()) == others[i]);
+      }
+    }
+    // The attribute is right, and so is the file. But what is it that lies next to it?
+    if (i < with_head - 1 || (i > with_head && i + 4 < others.size())) {
+      start(), put(path, wanted), put(copy_of(), others[i]);
+      assert(refuses("may lack a part") && now() == wanted && now(copy_of()) == others[i]);
+    }
+  }
+  start(), mark({1, 2, 3}), assert(unlink(copy_of().c_str()) == 0);
+  assert(refuses("may lack a part") && now() == broken && !is_there(copy_of()) && rowhide::is_half_tidy(path));
+  start(), mark({1, 2, 3}), tidy();  // the copy is all it needs
+  assert(now() == wanted && is_clean());
   // another file under the same name, also with the same size
   std::vector<char> next(truth.rbegin(), truth.rbegin() + kSize), longer = next, shorter = next;
   longer.push_back(1), shorter.resize(100'000);
@@ -434,13 +468,33 @@ void test_changes() {
   start(), assert(symlink(path.c_str(), link.c_str()) == 0 && rowhide::is_half_tidy(link));
   tidy(link);
   assert(now() == wanted && is_clean() && unlink(link.c_str()) == 0);
-  // what comes back from the SSD is not what was written
+  // what comes back from the SSD is not what was written, also if tidy() puts a part back
+  start(), noting = true, spoil = true;
+  assert(refuses("does not give back") && now(copy_of()) == copy && rowhide::is_half_tidy(path));
+  noting = false, assert(unlink(copy_of().c_str()) == 0);
   scatter(), ops.clear(), noting = true, spoil = true;
   assert(refuses("does not give back") && now() != wanted && rowhide::is_half_tidy(path));
   noting = false;
   assert(refuses("does not fit"));  // a wrong byte is neither a hole nor right
   assert(unlink(copy_of().c_str()) == 0);
   mark({});
+}
+
+// Another program writes into the file while tidy() has a part of it in memory.
+void test_writer() {
+  for (const off_t to : {off_t{100}, off_t{kSize - 100}}) {  // the first part, or another one
+    scatter();
+    std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
+    meanwhile = [&] {
+      const int file = open(path.c_str(), O_WRONLY);
+      assert(file >= 0 && real<ssize_t(int, const void *, size_t, off_t)>("pwrite")(file, "news", 4, to) == 4);
+      close(file);
+      meanwhile = {};
+    };
+    std::copy_n("news", 4, &wanted[static_cast<size_t>(to)]);
+    assert(refuses("has written into") && now() == wanted && is_clean());
+    tidy(), assert(now() == wanted && is_clean());
+  }
 }
 
 // Two at once, or another program that has the file open
@@ -490,6 +544,7 @@ int main() {
   quick = true;
   test_power_loss();
   test_changes();
+  test_writer();
   quick = false;
   test_others();
   unlink(path.c_str());
