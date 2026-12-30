@@ -38,7 +38,7 @@ std::vector<char> truth;
 // What tidy() asks the system to do goes through the functions below, which take the place of those
 // of macOS.
 struct Op {
-  enum Kind { kWrite, kHole, kMark, kUnmark, kSettle, kUnlink } kind;
+  enum Kind { kWrite, kHole, kMark, kUnmark, kSettle, kUnlink, kLook } kind;
   bool copy;  // or the file itself
   uint64_t offset = 0;
   std::vector<char> data;
@@ -46,9 +46,11 @@ struct Op {
 std::vector<Op> ops;
 off_t all_pieces = 0;  // if not 0, the pieces of all files seem to have this many bytes
 size_t die_before = SIZE_MAX;  // this one of the ops
+size_t write_before = SIZE_MAX;  // this one: another program writes there then
+off_t write_to = 0;
+timespec written;  // when it did
 bool noting = false;
 bool quick = false;  // leaves out what takes most of the time: settling, and the look at all processes
-std::function<void()> meanwhile;  // happens once the attribute is there
 bool no_holes = false, no_places = false, no_locks = false, full = false, no_room = false, spoil = false;  // what goes wrong
 
 template <typename F> F *real(const char *name) {
@@ -56,9 +58,18 @@ template <typename F> F *real(const char *name) {
   return reinterpret_cast<F *>(dlsym(RTLD_NEXT, name));
 }
 
+void write_news() {
+  const int file = open(path.c_str(), O_WRONLY);
+  assert(file >= 0 && real<ssize_t(int, const void *, size_t, off_t)>("pwrite")(file, "news", 4, write_to) == 4);
+  struct stat about;
+  assert(fstat(file, &about) == 0 && close(file) == 0);
+  written = about.st_mtimespec;
+}
+
 void note(Op::Kind kind, int file, uint64_t offset = 0, std::vector<char> data = {}) {
   if (!noting) return;
   if (ops.size() == die_before) kill(getpid(), SIGKILL);
+  if (ops.size() == write_before) write_news();
   char name[PATH_MAX];
   const bool known = file >= 0 && real<int(int, int, ...)>("fcntl")(file, F_GETPATH, name) == 0;
   ops.push_back({kind, !known || std::string(name).ends_with(".tidy"), offset, std::move(data)});
@@ -106,7 +117,6 @@ int usleep(useconds_t time) { return no_room ? 0 : real<int(useconds_t)>("usleep
 int fsetxattr(int file, const char *name, const void *value, size_t bytes, uint32_t at, int how) {
   const auto *const data = static_cast<const char *>(value);
   note(Op::kMark, file, 0, {data, data + bytes});
-  if (meanwhile) meanwhile();
   return real<int(int, const char *, const void *, size_t, uint32_t, int)>("fsetxattr")(file, name, value, bytes, at, how);
 }
 int fremovexattr(int file, const char *name, int how) {
@@ -125,6 +135,7 @@ int fstatfs(int, struct statfs *disk) {
 int proc_listpidspath(uint32_t type, uint32_t kind, const char *name, uint32_t how, void *to, int bytes) {
   // Whoever opens the file from now on can see that something is going on.
   assert(!noting || rowhide::is_half_tidy(name));
+  note(Op::kLook, -1);
   if (quick) return 0;
   return real<int(uint32_t, uint32_t, const char *, uint32_t, void *, int)>("proc_listpidspath")(type, kind, name, how,
                                                                                                 to, bytes);
@@ -453,7 +464,12 @@ void test_changes() {
       assert(refuses("does not fit") && now() == other && now(copy_of()) == copy);
       // It says what to do.
       assert(unlink(copy_of().c_str()) == 0);
-      if (marked) assert(refuses("") && now() == other), mark({});
+      if (marked) {
+        const std::string said = why([] { rowhide::tidy(path, {}, kPart); });
+        assert(said.find(other.size() == kSize ? "Put it back there" : "had another size") != std::string::npos);
+        assert(other.size() == kSize || said.find("run: xattr -d rowhide.tidy") != std::string::npos);
+        assert(now() == other), mark({});
+      }
       tidy();
       assert(now() == other && is_clean());
     }
@@ -480,21 +496,42 @@ void test_changes() {
   mark({});
 }
 
-// Another program writes into the file while tidy() has a part of it in memory.
+// Another program writes into the file before any of the steps. What it writes must stay, and the file must
+// have the time of that then. tidy() cannot notice it only while it writes a part itself: then the file
+// gets its old time, and what goes into that very part is lost.
 void test_writer() {
-  for (const off_t to : {off_t{100}, off_t{kSize - 100}}) {  // the first part, or another one
-    scatter();
+  all_pieces = 4096;  // so that it writes all parts
+  scatter(), ops.clear(), noting = true, tidy(), noting = false;
+  const std::vector<Op> all = ops;
+  int refused = 0, lost = 0, stopped = 0, passed = 0;
+  for (size_t part = 0; part < 4; part++) {
+    write_to = static_cast<off_t>(part * kPart + 100);
     std::vector<char> wanted(truth.begin(), truth.begin() + kSize);
-    meanwhile = [&] {
-      const int file = open(path.c_str(), O_WRONLY);
-      assert(file >= 0 && real<ssize_t(int, const void *, size_t, off_t)>("pwrite")(file, "news", 4, to) == 4);
-      close(file);
-      meanwhile = {};
-    };
-    std::copy_n("news", 4, &wanted[static_cast<size_t>(to)]);
-    assert(refuses("has written into") && now() == wanted && is_clean());
-    tidy(), assert(now() == wanted && is_clean());
+    std::copy_n("news", 4, &wanted[static_cast<size_t>(write_to)]);
+    for (size_t before = 0; before < all.size(); before++) {
+      scatter(), usleep(1000);
+      ops.clear(), noting = true, write_before = before;
+      const std::string said = why([] { rowhide::tidy(path, {}, kPart); });
+      noting = false;
+      struct stat about;
+      assert(ops.size() > before && stat(path.c_str(), &about) == 0);
+      const Op &op = all[before];
+      const bool missing = op.kind == Op::kHole || (op.kind == Op::kWrite && !op.copy);
+      if (missing && op.offset == part * kPart) {
+        assert(said.empty() && now() != wanted && is_clean()), lost++;
+      } else if (said.empty()) {
+        const bool shows = about.st_mtimespec.tv_sec == written.tv_sec && about.st_mtimespec.tv_nsec == written.tv_nsec;
+        assert(now() == wanted && is_clean() && (shows || missing)), passed++;
+      } else if (said.find("does not give back") != std::string::npos) {
+        assert(op.kind == Op::kSettle && now() == wanted && rowhide::is_half_tidy(path)), stopped++;
+        real<int(const char *)>("unlink")(copy_of().c_str());
+      } else {
+        assert(said.find("has written into") != std::string::npos && now() == wanted && is_clean()), refused++;
+      }
+    }
   }
+  write_before = SIZE_MAX, all_pieces = 0;
+  assert(lost == 6 && stopped == 3 && refused > 40 && passed > 30);
 }
 
 // Two at once, or another program that has the file open

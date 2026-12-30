@@ -318,8 +318,9 @@ MUTANTS = [
     ),
     Mutant(
         "a damaged copy without a word",
-        "if ((marked || found < 0) && (copy.size() == 0 || (is_head(kept) && fits(kept)))) return;",
-        "return;",
+        "if ((marked || found < 0) && "
+        "(copy.size() == 0 || (is_head(kept) && fits(kept)))) return false;",
+        "return false;",
         "pieces.cpp",
         "build/test_pieces",
     ),
@@ -353,8 +354,22 @@ MUTANTS = [
     ),
     Mutant(
         "loses what another program writes meanwhile",
-        "    if (time_of_change() != last_change) {\n",
-        "    if (last_change.empty()) {\n",
+        "    if (!same(file.now(), last_change)) {\n",
+        "    if (at == 0 && !same(file.now(), last_change)) {\n",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "takes a change by another program for its own",
+        "      last_change = file.now();\n      file.settle();\n",
+        "      file.settle();\n      last_change = file.now();\n",
+        "pieces.cpp",
+        "build/test_pieces",
+    ),
+    Mutant(
+        "hides that another program has changed the file",
+        "  if (same(file.now(), last_change)) futimens(",
+        "  futimens(",
         "pieces.cpp",
         "build/test_pieces",
     ),
@@ -388,8 +403,8 @@ MUTANTS = [
     ),
     Mutant(
         "nobody repairs the file",
-        "  repair(file, copy);\n",
-        "  if (path.empty()) repair(file, copy);\n",
+        "  const bool repaired = repair(file, copy);\n",
+        "  const bool repaired = path.empty() && repair(file, copy);\n",
         "pieces.cpp",
         "build/test_pieces",
     ),
@@ -416,8 +431,8 @@ MUTANTS = [
     ),
     Mutant(
         "the next copy comes before the part is on the SSD",
-        "      file.write(part, bytes, at);\n      file.settle();\n",
-        "      file.write(part, bytes, at);\n",
+        "      last_change = file.now();\n      file.settle();\n",
+        "      last_change = file.now();\n",
         "pieces.cpp",
         "build/test_pieces",
     ),
@@ -488,7 +503,7 @@ MUTANTS = [
     ),
     Mutant(
         "a new time for the same bytes",
-        "  if (time_of_change() == last_change) futimens(",
+        "  if (same(file.now(), last_change)) futimens(",
         "  if (times.empty()) futimens(",
         "pieces.cpp",
         "build/test_pieces",

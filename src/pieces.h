@@ -21,7 +21,8 @@ struct Tidied {
 
 // Writes those parts again. The bytes stay the same. Throws std::runtime_error if something goes wrong,
 // also if another program of the same user has the file open. It also stops if another one has written into
-// the file since then, but may notice that too late.
+// the file since then, but it cannot notice that while it writes a part itself, nor always if the other one
+// has mapped the file. So nobody should write into it meanwhile.
 // progress gets a number from 0 to 1, and returns whether to go on. The parts are smaller in tests.
 //
 // If the computer stops in the middle, one part of the file may be missing. The file has an attribute
