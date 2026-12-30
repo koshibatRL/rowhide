@@ -29,7 +29,6 @@ class Row(NamedTuple):
     title: str
     what: str
     share: float
-    gigabytes: float
     speeds: dict[str, float]  # tokens per second
 
 
@@ -41,8 +40,7 @@ def rows() -> list[Row]:
         for name in ("llama.cpp", "rowhide"):
             times = [a["ms"] for a in answers if a["program"] == name]
             speeds[name] = 1e3 * len(times) / sum(times)
-        memory = max(a["memory"] for a in answers if a["program"] == "rowhide")
-        found.append(Row(title, what, float(share), memory / 1e9, speeds))
+        found.append(Row(title, what, float(share), speeds))
     return found
 
 
@@ -98,7 +96,7 @@ def figure(theme: str, narrow: bool) -> str:
             f'<path d="M0 {y - 10.5:g}H{width}" class="rule"/>',
             text(0, y + 15, row.title, "b"),
             squares(0, y + 46, row.share),
-            text(0, y + 35, f"{row.what} in memory, {row.gigabytes:.1f} GB in all", "dim"),
+            text(0, y + 35, f"{row.what} in memory", "dim"),
             text(width, y + (98 if narrow else 31), times, "times", end=True),
             text(width, y + (116 if narrow else 49), "as fast", "dim", end=True),
             bars(0, y + 74, row, 180, scale) if narrow else bars(330, y + 10, row, 320, scale),

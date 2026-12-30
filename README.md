@@ -1,6 +1,6 @@
 # Rowhide
 
-Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. On my M2 Pro with 16&nbsp;GB, it writes answers with Qwen3-30B-A3B, an 18.6&nbsp;GB file, at 33 tokens per second. llama.cpp writes 12 with the same space for experts.
+Rowhide runs large language models on a MacBook with only a part of the model in memory. The rest stays on the SSD until it's needed. On my M2 Pro with 16&nbsp;GB, it writes answers with Qwen3-30B-A3B, an 18.6&nbsp;GB file, at 33 tokens per second. llama.cpp writes 12 with the same share of the model in memory.
 
 Rowhide is made for mixture-of-experts models. Such a model consists mostly of *experts*, small networks of which each token uses only a few. In Qwen3-30B-A3B, it's 8 of the 128 experts in a layer. The others can wait on the SSD. So far I've tested three models: this one, MiniCPM5-15B-A2.5B and LFM2.5-8B-A1B.
 
@@ -9,26 +9,25 @@ Rowhide is made for mixture-of-experts models. Such a model consists mostly of *
     <source media="(prefers-color-scheme: dark) and (min-width: 1160px)" srcset="docs/speed-dark.svg">
     <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark-narrow.svg">
     <source media="(max-width: 1159px)" srcset="docs/speed-light-narrow.svg">
-    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer, on a MacBook Pro with M2 Pro and 16 GB of memory. Qwen3-30B-A3B, an 18.6 GB file, with 45% of the experts in memory, 9.3 GB in all: llama.cpp 12.1, Rowhide 32.6, 2.7 times as fast. MiniCPM5-15B-A2.5B, a 9.1 GB file, with half of the experts in memory, 5.3 GB in all: llama.cpp 11.5, Rowhide 30.6, 2.7 times as fast. MiniCPM5 with all experts in memory, 9.3 GB in all: llama.cpp 67.3, Rowhide 104.4, 1.5 times as fast.">
+    <img src="docs/speed-light.svg" alt="Tokens per second while writing an answer, on a MacBook Pro with M2 Pro and 16 GB of memory. Qwen3-30B-A3B, an 18.6 GB file, with 45% of the experts in memory: llama.cpp 12.1, Rowhide 32.6, 2.7 times as fast. MiniCPM5-15B-A2.5B, a 9.1 GB file, with half of the experts in memory: llama.cpp 11.5, Rowhide 30.6, 2.7 times as fast. MiniCPM5 with all experts in memory: llama.cpp 67.3, Rowhide 104.4, 1.5 times as fast.">
   </picture>
 </p>
 
-In the upper two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. MiniCPM5 would fit into my 16&nbsp;GB, and then it's much faster, as the last row shows. For the middle row I limited the memory on purpose. That's for when other programs need it.
+In the upper two rows, llama.cpp had the same space for experts, and it also read the others from the SSD. Rowhide needed 9.3, 5.3 and 9.3&nbsp;GB of memory in all. MiniCPM5 would fit into my 16&nbsp;GB, and then it's much faster, as the last row shows. For the middle row I limited the memory on purpose, as if other programs needed it.
 
-llama.cpp is still faster at some first texts after a start. [All the numbers](#all-the-numbers) are further down.
+Rowhide isn't always faster: right after a start, llama.cpp sometimes reads the first text sooner. [All the numbers](#all-the-numbers) are further down.
 
 ## Why it's faster
 
-Writing with half of the experts on the SSD is mostly waiting for it. The SSD reads about 3.4 GB per second, the memory about 193 GB. Both programs ask for several experts at once, and both keep experts that were used often lately. These are the differences I know of:
+With half of the experts on the SSD, most of the time goes into waiting for it. The SSD reads about 3.4 GB per second, the memory about 193 GB. Both programs ask for several experts at once, and both keep experts that were used often lately. These are the differences I know of:
 
-- **The GPU runs ahead.** When experts are missing, the GPU doesn't stop. It goes on without them, up to six layers further. What it calculates there is wrong, but not by much, so it tells which experts these layers will probably need, and the SSD reads them early. As soon as the missing ones have arrived, the GPU calculates everything again, properly. The answer stays the same to the last bit. In a trial with MiniCPM5 and half of its experts in memory, half of the experts that would have been missing were found this way, and a token took 35 ms instead of 44.
-- **The layers share the space.** An expert that has to go can come from any layer, not only from the one that needs room. In a trial with MiniCPM5 and 75% of its experts in memory, a token took 8% less time than with a fixed number for each layer. With 25%, it made no difference.
-- **The GPU stays awake.** Without work, it slows down within a fraction of a millisecond. So if it still has to wait for the SSD, Rowhide gives it something useless to do. Before the GPU could run ahead, writing with half of the experts took about 1.4 times as long without this. I haven't measured how much power it costs.
+- **The GPU runs ahead.** When experts are missing, the GPU doesn't stop. It goes on without them, up to six layers further. What it calculates there is slightly wrong, but good enough to guess which experts these layers will need, so that the SSD can start early. When the missing ones have arrived, the GPU calculates everything again, properly. The answer stays the same to the last bit. In a trial with MiniCPM5 and half of its experts in memory, this found half of the missing experts in time, and a token took 35 ms instead of 44.
+- **The layers share the space.** An expert that has to go can come from any layer, not only from the one that needs room. In a trial with MiniCPM5 and 75% of its experts in memory, a token took 8% less time than with a fixed number for each layer. With less in memory, it brings little or nothing.
+- **The GPU stays awake.** Without work, it slows down within a fraction of a millisecond. So if it still has to wait for the SSD, Rowhide gives it something useless to do. In an older version that didn't run ahead yet, writing with half of the experts took about 1.4 times as long without this. While a CPU core waits for the GPU, it stays awake, too. I haven't measured how much power all this costs.
 - **Experts go straight to their place.** llama.cpp reads them into a buffer first and copies them from there. I haven't measured what this brings.
 - **Fewer steps on the GPU.** The GPU loses time between steps, so Rowhide merges small ones into large ones. This helps most when everything is in memory. The code of the steps is faster, too. I worked out both in an earlier project, [dram-per-token](https://github.com/koshibatRL/dram-per-token).
-- **The CPU helps with long texts.** While the GPU calculates most of the experts of a layer, the CPU calculates the others, up to 30% of them. In a trial with all experts in memory, 2,048 tokens then took 2.5 seconds instead of 2.9. It wouldn't bring much for writing. Even with everything in memory, writing is mostly fetching weights from there, and in a test the CPU and the GPU together did that only 6% faster than the GPU alone.
+- **The CPU helps with long texts.** While the GPU calculates most of the experts of a layer, the CPU calculates the others, up to 30% of them. In a trial with all experts in memory, 2,048 tokens then took 2.5 seconds instead of 2.9.
 - **The SSD reads ahead in long texts.** Both programs can take a long text through the model one layer at a time, so that each expert is read only once. In Rowhide, the SSD already reads the experts of the next layer while the GPU still works on this one.
-- **A CPU core stays awake as well,** while it waits for the GPU. In my earlier project, the same trick made llama.cpp 6% faster and cost about 3 watts.
 
 Most of these ideas aren't new. [SPICE](https://arxiv.org/abs/2608.21240) and [Speculating Experts](https://arxiv.org/abs/2603.19289) guess experts for graphics cards, but they also use some approximate results in the answer. Processors have run ahead like this for a long time while they wait for memory. [MiniMesh](https://arxiv.org/abs/2612.03838) reported before me that the GPU of an M4 slows down without work. [KTransformers](https://github.com/kvcache-ai/ktransformers) and others share the work between the CPU and a separate graphics card, and [FusionML](https://arxiv.org/abs/2607.22785) between the CPU and the GPU of a Mac.
 
@@ -46,6 +45,8 @@ curl -L -O https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.
 build/rowhide ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 ```
 
+All three models think before they answer, and `ask` shows that, too. It stops after 1,024 tokens at the latest, unless you put another number behind the question.
+
 Rowhide looks at how much memory is free and keeps as many experts there as fit. With all of them, this model needs 5.4&nbsp;GB. To try the SSD anyway, keep only half of them in memory, which needs 3.4&nbsp;GB:
 
 ```bash
@@ -56,10 +57,12 @@ build/rowhide --share 0.5 ask LFM2.5-8B-A1B-Q4_K_M.gguf "Why is the sky blue?"
 
 ```bash
 curl -L -O https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf
-build/rowhide ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?"
+build/rowhide ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?" 3000
 ```
 
-If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading an expert took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and it also makes the file faster for other programs. Don't use the file for anything else meanwhile:
+Close other programs first, because the speed depends on how many experts fit. With 45% I get 33 tokens per second, with 25% only 13. Rowhide says which share it keeps.
+
+If your SSD is nearly full, macOS may put such a file into many small gaps. Mine ended up in half a million pieces, and reading an expert took 1.7 times as long. Rowhide tells you when it finds that, and this repairs it without changing the content. It took 81 seconds, and it also makes the file faster for other programs. Make sure that a few GB are free, and don't use the file for anything else meanwhile:
 
 ```bash
 build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
@@ -83,11 +86,11 @@ After a restart, `chat` and `serve` have to read a long text again. With `--keep
 build/rowhide --keep 10 serve LFM2.5-8B-A1B-Q4_K_M.gguf
 ```
 
-Rowhide always picks the most likely token, unless you set a `--temperature`. `ask` stops after 1,024 tokens at the latest, or after the number that you put behind the question. In `chat` and `serve`, a conversation can have 8,192 tokens, unless you choose another `--context`. `build/rowhide` alone lists the options.
+Rowhide always picks the most likely token, unless you set a `--temperature`. In `chat` and `serve`, a conversation can have 8,192 tokens, unless you choose another `--context`. `build/rowhide` alone lists the options.
 
 ## What it can't do yet
 
-- **Three models only:** LFM2.5-8B-A1B, [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF), all as Q4_K_M files. There's code for Qwen3 and Llama models without experts, but I've only tried it with tiny ones made of random numbers, and Llama's chat format is still missing.
+- **Only three models tested:** LFM2.5-8B-A1B, [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF), all as Q4_K_M files. Others of the same three kinds may work, but I haven't tried any. There's code for Qwen3 and Llama models without experts, but I've only tried it with tiny ones made of random numbers, and Llama's chat format is still missing.
 - **It can't use all of the memory.** With 16 GB, 48% of the experts of Qwen3-30B-A3B is the most that works well. With 50%, macOS had too little memory left, and a token took about twice as long. Rowhide never chooses more than 48% by itself, and less for long conversations. I don't know how that is on Macs with more memory.
 - **Writing gets slower after a long text.** With MiniCPM5 and all experts in memory, a new token takes about 11 ms after a short text, but 15 ms after 8,000 tokens. llama.cpp slows down as well there, from 15 to 21 ms. (These are from a separate trial with a slightly older version, one or two runs each. That's why they don't quite fit the figure.)
 - **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so. At temperature 0, it accepts top-p, because there it changes nothing.
@@ -96,7 +99,7 @@ Rowhide always picks the most likely token, unless you set a `--temperature`. `a
 
 ## All the numbers
 
-How much Rowhide gains depends on how many experts are in memory. These are tokens per second, from the mean time of a token:
+How much Rowhide gains depends on how many experts are in memory. These are tokens per second while writing, from the mean time of a token:
 
 | Model | Experts in memory | llama.cpp | Rowhide |
 |---|---|---|---|
@@ -110,7 +113,7 @@ How much Rowhide gains depends on how many experts are in memory. These are toke
 | | 50% | 18.9 | 34.0 |
 | | 25% | 10.2 | 13.5 |
 
-The space for experts was the same for both, but llama.cpp needs more memory for the rest: 12.8&nbsp;GB in all with 45% of Qwen3-30B-A3B, and Rowhide 9.3.
+Rowhide needs some room for experts that only pass through, so the space is a little larger than the table says: with LFM2.5, 57% instead of 50%, and with the others at most 2 points more. llama.cpp got the same number of bytes, but it needs more memory for the rest. With 45% of Qwen3-30B-A3B, it used 12.8&nbsp;GB in all, and Rowhide 9.3.
 
 Before the answer, the model has to read the question, and with a long text that takes a while, too. These are the seconds for 2,048 tokens. The first text after a start takes Rowhide longer, and with `ask`, every text is such a first one:
 
@@ -125,13 +128,13 @@ Before the answer, the model has to read the question, and with a long text that
 | | 50% | 2.4 | 1.6 | 1.4 |
 | | 25% | 2.8 | 1.6 | 1.4 |
 
-The 3.2 seconds are the mean of 2.6 and 3.8, and I don't know yet why one start took so much longer. With MiniCPM5, llama.cpp is also faster at a first text of 512 tokens, by up to 0.6 seconds. I haven't measured that with Qwen3-30B-A3B. For 2,048 tokens, Rowhide needs up to 0.5 GB more memory than in the figure. After that, each 1,000 tokens need about 0.1 GB more with Qwen3-30B-A3B, and 0.03 GB with MiniCPM5. I haven't compared the time for reading more than 2,048 tokens.
+The 3.2 seconds are the mean of 2.6 and 3.8, and I don't know yet why one start took so much longer. With MiniCPM5, llama.cpp is also faster at a first text of 512 tokens, by up to 0.6 seconds. I haven't measured that with the other two. For 2,048 tokens, Rowhide needs up to 0.5 GB more memory than in the figure. After that, each 1,000 tokens need about 0.1 GB more with Qwen3-30B-A3B, and 0.03 GB with MiniCPM5. I haven't compared the time for reading more than 2,048 tokens.
 
 ## How I measured
 
-For writing, both programs answered the same 12 questions, and each answer was 128 tokens long. For reading, they got four texts: English, Japanese, C++ and Python. They took turns, and everything ran twice. Both used the same files, and I had repaired the one of Qwen3-30B-A3B with `tidy` before. Both always took the most likely token, without speculative decoding. For Rowhide, the test command `write` took the times. Those of llama.cpp are the ones that `llama-server` reports.
+For writing, both programs answered the same 12 questions, and wrote 128 tokens each time. Most of these belong to the model's thinking before the answer. For reading, they got four texts: English, Japanese, C++ and Python. They took turns, and everything ran twice. Both used the same files, and I had repaired the one of Qwen3-30B-A3B with `tidy` before. Both always took the most likely token, without speculative decoding. Rowhide's times come from a test command of its own, those of llama.cpp are the ones that `llama-server` reports.
 
-llama.cpp is b13728 from December 27, 2026, built from source (commit 3aac6b7). With experts on the SSD, it ran with `-cmoe --no-repack --no-warmup` and `--moe-cache-mib` set to the size of Rowhide's space for experts. That space is a little larger than the tables say, because Rowhide needs some room for experts that only pass through: with LFM2.5, 57% instead of 50%, and with the others at most 2 points more. I tried other settings for Qwen3-30B-A3B, but none was more than 1% faster: less space, the copies that macOS keeps in memory, and a fifth of the missing experts on the CPU. llama.cpp can also choose its settings by itself (`--moe-cache-fit`). When I tried that, it set up no space for experts, and the Mac ran out of memory.
+llama.cpp is b13728 from December 27, 2026, built from source (commit 3aac6b7). With experts on the SSD, it ran with `-cmoe --no-repack --no-warmup` and `--moe-cache-mib` set to the size of Rowhide's space for experts. I also tried other settings with Qwen3-30B-A3B. With less space for experts, llama.cpp got slower, so it wasn't short of memory. Letting it use the copies that macOS keeps of files changed nothing, and with a fifth of the missing experts on the CPU, it was slower. llama.cpp can also choose its settings by itself (`--moe-cache-fit`). In my try, it set up no space for experts, macOS began to swap, and I stopped it. Maybe I used it wrongly.
 
 macOS likes to keep a copy of files in spare memory. When experts were on the SSD, neither program could get them from that copy (for llama.cpp, `LLAMA_MOE_CACHE_DIRECT_IO=1`). For the models that would fit into memory, that isn't what llama.cpp does by default. It read 512 tokens at a time by default, too, but I let it read the whole text at once, because that was faster.
 
@@ -145,7 +148,7 @@ Every single time is in [bench](bench). The [log](docs/log.md) has more, but it'
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 203 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 203 into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5. At the other one, the best two tokens of llama.cpp were almost tied (8.2% and 8.0%).
 
 `make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model, which takes about half an hour.
 
