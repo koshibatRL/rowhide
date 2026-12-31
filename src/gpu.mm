@@ -260,7 +260,7 @@ uint64_t Gpu::submit(std::span<const Step> steps, bool loose) {
         [encoder setThreadgroupMemoryLength:(step.group_memory + 15) / 16 * 16 atIndex:0];
       }
       const MTLSize threads = MTLSizeMake(step.threads, 1, 1);
-      if (loose) {
+      if (loose && step.groups_x * step.groups_y > 1) {
         uint32_t *const its = static_cast<uint32_t *>(in.groups.contents) + place_of_groups;
         its[0] = step.groups_x, its[1] = step.groups_y, its[2] = 1;
         [encoder dispatchThreadgroupsWithIndirectBuffer:in.groups
@@ -290,7 +290,7 @@ size_t Gpu::take_back() {
   Inside &in = *inside_;
   auto *const groups = static_cast<uint32_t *>(in.groups.contents);
   size_t unfinished = 0;
-  // From the end, so that no step runs without those before it.
+  // From the end, so that no step runs without those before it, except for those with one threadgroup.
   for (size_t back = 0; back < in.loose.size(); back++) {
     size_t &steps = in.loose[in.loose.size() - 1 - back];
     if (steps > 0 && !done(in.count - back)) unfinished += steps;

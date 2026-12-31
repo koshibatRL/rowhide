@@ -171,7 +171,9 @@ void Model::Inside::attention(const std::string &layer, int heads_kv, Place x, P
   const size_t cache = static_cast<size_t>(all_kv) * static_cast<size_t>((context + 31) / 32 * 32) * 2;
   const Place keys = piece(cache, kPage), values = piece(cache, kPage);
   kept.push_back({{keys, values}, 2, false, static_cast<size_t>(all_kv) * 2});
-  constexpr int16_t kNsg = 16;
+  // Two such threadgroups fit into the registers of a core, see most_threads in gpu.h. With 16
+  // simdgroups and 4 rows at a time, the driver of the GPU took 0.2 GB more for itself.
+  constexpr int16_t kNsg = 14;
   Step step = make("attend_" + std::to_string(width),
                    {{AS_NSG, kNsg}, {AS_GATE, gate}, {AS_QK, shape.qk_norm},
                     {AS_NEIGHBORS, shape.neighbors}},

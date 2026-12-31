@@ -418,7 +418,7 @@ kernel void attend(constant Attend &args [[buffer(0)]], device const float *q [[
                    uint group [[threadgroup_position_in_grid]],
                    ushort lane [[thread_index_in_simdgroup]],
                    ushort sg [[simdgroup_index_in_threadgroup]]) {
-  enum { NQ = 2, NR = 4 };  // queries, and rows that a simdgroup loads at once
+  enum { NQ = 2, NR = 3 };  // queries, and rows that a simdgroup loads at once
   const int head = NQ*group, first = head/args.shared_by*D;
   threadgroup F *tq = (threadgroup F *)shared;  // the queries, then the new key and value
   threadgroup float *tm = shared + (NQ + 2)*D;
