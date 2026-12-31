@@ -711,6 +711,20 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         file = folder / f"ids {text}"
         file.write_text(text and text + "\n")
         commands.append((["write", path, file, "5"], reason))
+    copy = folder / "copy"
+    good = ask([ENGINE, "copy", path, copy])
+    if good.code != 0 or "is complete" not in good.out:
+        yield "copy", f"has code {good.code} and says {(good.out + good.error).strip()!r}"
+    commands += [
+        (["copy", path, folder / "other", share], "SHARE is a number")
+        for share in ("0", "-1", "1.5", "nan", "x", "")
+    ]
+    commands += [
+        (["copy", path, copy], "exists"),
+        (["--copy", "", "write", path, tokens, "5"], "--copy needs a file"),
+        (["--copy", folder / "none", "write", path, tokens, "5"], "cannot open"),
+        (["--copy", path, "write", path, tokens, "5"], "is no complete copy"),
+    ]
     for command, reason in commands:
         answer = ask([ENGINE, *command])
         if answer.code != 1 or reason not in answer.error:

@@ -4,11 +4,13 @@
 //   rowhide chat MODEL                        the same for each line of the input, in one text
 //   rowhide serve MODEL                       the same for other programs, see server.h
 //   rowhide tidy MODEL                        puts the pieces of the file together, see pieces.h
+//   rowhide copy MODEL FILE [SHARE]           writes a copy for a second SSD, see copy.h
 // The others are for tests, see trials.h. Before all that, there can be options, see below. Without
 // --share, the tests keep all experts in memory, and the others as many as fit.
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -32,6 +34,7 @@
 #include <system_error>
 #include <vector>
 
+#include "copy.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "model.h"
@@ -193,6 +196,7 @@ struct Options {
   int port = 8080;
   bool single = false, seeded = false;
   uint64_t keep = 0;  // bytes on the SSD for texts
+  std::string copy;   // of the model, on a second SSD
   rowhide::Sampling sampling;
 
   int context_of_talk() const { return context > 0 ? context : 8192; }
@@ -225,6 +229,9 @@ struct Options {
           throw std::runtime_error("--keep needs a number of GB, for example 10");
         }
         keep = static_cast<uint64_t>(wanted * 1e9);
+      } else if (name == "--copy") {
+        copy = value;
+        if (copy.empty()) throw std::runtime_error("--copy needs a file that rowhide copy has made");
       } else if (name == "--port") {
         const double wanted = number(value);
         if (!(wanted >= 0 && wanted <= 65535 && wanted == std::floor(wanted))) {
@@ -274,6 +281,30 @@ void put_together(const std::string &path) {
   }
 }
 
+void copy_model(const Gguf &file, std::string path, double share) {
+  struct stat about {};
+  if (stat(path.c_str(), &about) == 0 && S_ISDIR(about.st_mode)) {  // for example /Volumes/Fast
+    path += "/" + file.path().substr(file.path().rfind('/') + 1) + ".copy";
+  }
+  const bool seen = isatty(STDERR_FILENO) != 0;
+  std::signal(SIGINT, [](int) { stopped = 1; });
+  const bool done = rowhide::write_copy(file, path, share, [&](double part) {
+    if (seen && stopped == 0) std::fprintf(stderr, "\r%3.0f%%", part * 100);
+    return stopped == 0;
+  });
+  if (seen) std::fprintf(stderr, "\r    \r");
+  if (!done) {
+    std::printf("Stopped. There is no copy.\n");
+    return;
+  }
+  std::printf("%s is complete. This uses it: rowhide --copy \"%s\" chat \"%s\"\n", path.c_str(), path.c_str(),
+              file.path().c_str());
+  struct stat model {};
+  if (stat(file.path().c_str(), &model) == 0 && stat(path.c_str(), &about) == 0 && model.st_dev == about.st_dev) {
+    std::printf("But it lies on the same SSD as the model, and only a second SSD makes the model faster.\n");
+  }
+}
+
 int run(int argc, char **argv) {
   const Options options(argc, argv);
   double share = options.share > 0 ? options.share : 1;  // for the tests
@@ -283,17 +314,21 @@ int run(int argc, char **argv) {
   };
   if (what == "ask" && argc > 5) throw std::runtime_error("put the question in quotes");
   const bool trial = argc > 3 && rowhide::is_trial(what, static_cast<size_t>(argc) - 4);
-  if (!(what == "ask" && has({4, 5})) && !((what == "chat" || what == "serve" || what == "tidy" || what == "drop") && has({3})) &&
-      !((what == "tokens" || what == "share") && has({4})) && !trial) {
+  const bool alone = what == "chat" || what == "serve" || what == "tidy" || what == "drop";
+  if (!(what == "ask" && has({4, 5})) && !(alone && has({3})) &&
+      !((what == "tokens" || what == "share") && has({4})) && !(what == "copy" && has({4, 5})) && !trial) {
     std::fprintf(stderr, "usage: rowhide [OPTIONS] ask MODEL \"QUESTION\" [COUNT]\n"
                          "       rowhide [OPTIONS] chat MODEL\n"
                          "       rowhide [OPTIONS] serve MODEL\n"
-                         "       rowhide tidy MODEL\n\n"
+                         "       rowhide tidy MODEL\n"
+                         "       rowhide copy MODEL FILE [SHARE]\n\n"
                          "MODEL is a GGUF file, and COUNT the most tokens of the answer (1024).\n"
                          "chat reads one question per line and remembers those before.\n"
                          "serve answers programs that know the API of OpenAI, only on this Mac.\n"
                          "tidy writes the parts of the file again that lie in many small pieces on the\n"
-                         "SSD. No program may use the file meanwhile.\n\n"
+                         "SSD. No program may use the file meanwhile.\n"
+                         "copy writes the model to a second SSD, or only this share of it, so that both\n"
+                         "bring the experts at once.\n\n"
                          "  --share S        share of the experts that stays in memory, up to 1\n"
                          "                   (as many as fit)\n"
                          "  --cpu S          share of the experts that the CPU calculates while the\n"
@@ -307,6 +342,7 @@ int run(int argc, char **argv) {
                          "  --keep GB        keeps what the model remembers of long texts in\n"
                          "                   ~/Library/Caches/rowhide, at most so much, and goes on\n"
                          "                   with them after a new start without reading them again\n"
+                         "  --copy FILE      the copy on the second SSD\n"
                          "  --port N         for serve (8080)\n\n"
                          "The tests use some more, see src/trials.h.\n");
     return 2;
@@ -331,6 +367,15 @@ int run(int argc, char **argv) {
     std::printf("%.2f\n", choose_share(Needs(file, options.context_of_talk()), number(argv[3]), INFINITY));
     return 0;
   }
+  if (what == "copy") {
+    const double wanted = argc == 5 ? number(argv[4]) : 1;
+    if (!(wanted > 0 && wanted <= 1)) throw std::runtime_error("SHARE is a number above 0 and up to 1");
+    copy_model(file, argv[3], wanted);
+    return 0;
+  }
+  std::optional<rowhide::Copy> second;
+  if (!options.copy.empty()) second = rowhide::find_copy(file, options.copy);
+  const rowhide::Copy *const copy = second ? &*second : nullptr;
   if (what == "tokens") {
     std::ifstream in(argv[3], std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -363,7 +408,7 @@ int run(int argc, char **argv) {
     warn_of_memory(needs, share);
     warn_of_pieces(file, share);
     const std::string mark = rowhide::mark_of_file(file.path());
-    rowhide::Weights weights(gpu, file, share, size);
+    rowhide::Weights weights(gpu, file, share, size, copy);
     weights.cpu = options.cpu;
     Model model(weights, size);
     model.choose_by(options.sampling);
@@ -396,7 +441,7 @@ int run(int argc, char **argv) {
   wait_for_turn(file);
   const int context = rowhide::context_for(what, texts, others, options.context);
   warn_of_memory(Needs(file, context), share);
-  rowhide::Weights weights(gpu, file, share, context);
+  rowhide::Weights weights(gpu, file, share, context, copy);
   weights.cpu = options.cpu;
   const size_t all = weights.text_start > 0 ? weights.text_start : weights.memory.bytes;
   const size_t experts = weights.store ? all - weights.store_start : 0;

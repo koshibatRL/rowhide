@@ -84,7 +84,7 @@ class Mutant:
 
 
 CORES = ("cores.cpp", "build/test_cores")
-OWN = ("reading", "many", "guesses", "access", "writing", "again", "lent")  # tests, see Mutant
+OWN = ("reading", "many", "guesses", "access", "writing", "again", "lent", "copy")  # see Mutant
 
 # What the engine says if it gets numbers that are none: at the end, or when it chooses experts, for
 # one token or for many
@@ -533,8 +533,8 @@ MUTANTS = [
     ),
     Mutant(
         "all threads read guesses",
-        "!later.empty() && patient < setup.patient",
-        "!later.empty()",
+        "if (own.patient >= setup.patient) return {};",
+        "",
         "reader.cpp",
         "build/test_reader",
     ),
@@ -1604,8 +1604,8 @@ MUTANTS = [
     ),
     Mutant(
         "urgent pieces count as those that can wait",
-        "for (const Work::Job &job : work_->later) bytes",
-        "for (const Work::Job &job : work_->urgent) bytes",
+        "for (const Work::Job &job : drive.later) bytes",
+        "for (const Work::Job &job : drive.urgent) bytes",
         "reader.cpp",
         "build/test_reader",
     ),
@@ -1666,6 +1666,154 @@ MUTANTS = [
         "gpu.mm",
         "build/test_gpu",
     ),
+    Mutant(
+        "both SSDs bring the same half",
+        "const Piece rest = {piece.offset + front,",
+        "const Piece rest = {piece.offset,",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "the place in the copy is that in the file",
+        "good = fetch(drive.file, place, bytes, to, own);",
+        "good = fetch(drive.file, offset, bytes, to, own);",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "the copy has more than it has",
+        "std::min(piece.offset + front, piece.offset + there) / kBlock * kBlock;",
+        "(piece.offset + front) / kBlock * kBlock;",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "a block belongs to both SSDs",
+        "std::min(piece.offset + front, piece.offset + there) / kBlock * kBlock;",
+        "std::min(piece.offset + front, piece.offset + there);",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "a lost copy fails",
+        "    if (!good) {\n      good = fetch(drives[0].file,",
+        "    if (!good && &drive == &drives[0]) {\n      good = fetch(drives[0].file,",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "a lost copy is asked again and again",
+        "if (lost.load(std::memory_order_relaxed)) return 0;",
+        "",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "no SSD helps the other one",
+        "if (queue.empty() || other.waiting <= setup.help) return false;",
+        "return false;",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "an SSD helps at once",
+        "if (queue.empty() || other.waiting <= setup.help) return false;",
+        "if (queue.empty()) return false;",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "only one half becomes urgent",
+        "drive.later, job);\n    drive.wake.notify_one();",
+        "drive.later, job);\n    return drive.wake.notify_one();",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "a faster copy gets less to do",
+        "divide(speeds[1] / (speeds[0] + speeds[1]))",
+        "divide(speeds[0] / (speeds[0] + speeds[1]))",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "the copy lacks the last block of a matrix",
+        "runs.push_back({begin, end - begin, 0});",
+        "runs.push_back({begin, (end - begin) / kBlock * kBlock, 0});",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a half without a care for the experts",
+        "tensor->shape[2]) : 1, bytes",
+        "tensor->shape[2]) * 0 + 1 : 1, bytes",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "writes over a file",
+        "O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW",
+        "O_RDWR | O_CREAT | O_NOFOLLOW",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "what is not complete stays there",
+        "if (!complete) unlink(path.c_str());",
+        "",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "the copy of a model with other settings",
+        "CC_SHA256_Update(&sum, settings.get(), static_cast<CC_LONG>(start));",
+        "",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "the copy of a model with other weights",
+        "if (!same(model, copy, run, from, part, room.get())) throw wrong",
+        "if (!same(model, copy, run, from, part, room.get()) && false) throw wrong",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "looks only at the first weights",
+        "const uint64_t from = bytes / kSamples * sample - before;",
+        "const uint64_t from = 0;",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a copy that has become shorter",
+        "head.all != copy.size() || head.runs == 0",
+        "head.runs == 0",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a copy that nobody has finished",
+        "copy.write(reinterpret_cast<const char *>(&head), sizeof(Head), 0);",
+        "",
+        "copy.cpp",
+        "build/test_copy",
+        ("is no complete copy",),
+    ),
+    Mutant(
+        "a copy that nobody uses",
+        "std::make_unique<Reader>(file.path(), reading, copy);",
+        "std::make_unique<Reader>(file.path(), reading);",
+        "model.cpp",
+        "copy",
+    ),
+    Mutant(
+        "any share of a copy",
+        '!(wanted > 0 && wanted <= 1)) throw std::runtime_error("SHARE',
+        'false) throw std::runtime_error("SHARE',
+        "main.cpp",
+        "broken wrong_commands",
+    ),
 ]
 
 
@@ -1678,6 +1826,7 @@ class Version:
     # So many experts may be in each part of the memory that lies idle. Only real models get as many
     # as there is room for, as usual: small ones would not need the SSD any more.
     lent: int | None = 0
+    copy: Path | None = None  # of the model, as if on a second SSD
 
 
 def together(*lists: Sequence[Any]) -> Iterator[Any]:
@@ -1733,6 +1882,9 @@ def engine(version: Version, *arguments: str | Path) -> str:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     if version.lent is not None:
         environment["ROWHIDE_LEND"] = str(version.lent)
+    if version.copy:  # small models have small matrices, and those would stay whole
+        environment["ROWHIDE_DIVIDED"] = "1"
+        arguments = ("--copy", version.copy, *arguments)
     good = version.program == Version().program and not version.kernels
     patience = None if good else 150  # a broken one may never end
     for more_tries in range(9, -1, -1):
@@ -2187,6 +2339,34 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
     return good and check_back(some, case, folder) and check_talks(some, case, folder, SHARE, 40)
 
 
+def check_copy(version: Version, case: Case, folder: Path) -> bool:
+    """With a copy of the model, or of a part of each matrix, that brings some of the bytes"""
+    model, texts = case.model, list(case.texts.values())
+    tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
+    ends, brought = [], []
+    for share in (None, 1, 0.5):
+        copy = folder / "second"
+        copy.unlink(missing_ok=True)
+        if share:
+            engine(version, "copy", model, copy, str(share))
+        its = replace(version, copy=copy if share else None)
+        read = run(its, model, texts, folder, share=SHARE, single=False)
+        write_lines(tokens, texts)
+        said = engine(its, "--share", str(SHARE), "write", model, tokens, str(WRITTEN), *out)
+        rows = [json.loads(line) for line in said.splitlines()]
+        ends.append([read, [row["tokens"] for row in rows], *(path.read_bytes() for path in out)])
+        brought.append(sum(row["copy_mb"] for row in rows))
+    good = all(each == ends[0] for each in ends)
+    experts = "_exps." in model.read_bytes()[: 1 << 20].decode("latin-1")
+    used = brought[0] == 0 and (not experts or 0 < brought[2] < brought[1])
+    print(
+        f"    with a copy: {', '.join(f'{each:.1f}' for each in brought)} MB from there,", end=" "
+    )
+    print("the same bits" if good else "OTHER NUMBERS", end=" ")
+    print("ok" if good and used else "WRONG" if used else "but NO USE WRONG", flush=True)
+    return good and used
+
+
 def passes(case: Case, folder: Path, everything: bool) -> bool:
     print(f"== {case.model.name}", flush=True)
     now = Version(lent=None) if case.real else Version()
@@ -2198,6 +2378,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check_parts(now, case, folder)
             and (case.real or check_guesses(now, case, folder))
             and check_lent(now, case, folder)
+            and (case.real or check_copy(now, case, folder))
             and (case.real or check_access(now, case, folder))
             and check_writing(now, case, folder)
             and check_back(now, case, folder)
@@ -2234,6 +2415,8 @@ def is_noticed(mutant: Mutant, cases: list[Case], folder: Path) -> bool:
                 good = check_guesses(version, case, folder)
             elif mutant.test == "lent":
                 good = check_lent(version, case, folder)
+            elif mutant.test == "copy":
+                good = check_copy(version, case, folder)
             elif mutant.test == "access":
                 good = check_access(version, case, folder)
             elif mutant.test == "again":

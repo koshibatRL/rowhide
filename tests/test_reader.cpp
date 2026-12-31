@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -23,6 +24,7 @@
 
 namespace {
 
+using rowhide::Copy;
 using rowhide::Pending;
 using rowhide::Piece;
 using rowhide::Reader;
@@ -34,10 +36,15 @@ constexpr char kGuard = 0x5a;
 std::string path = temporary("test_reader");
 std::vector<char> truth(kSize);  // what is in the file
 
+// Copies of it, as if on a second SSD: all of it, and about half of it in many parts, in any order.
+// Between them are bytes that nobody should see.
+Copy whole{temporary("test_reader"), {}}, parts{temporary("test_reader"), {}};
+void remove_all() { unlink(path.c_str()), unlink(whole.path.c_str()), unlink(parts.path.c_str()); }
+
 void make_file() {
   const int file = mkstemp(path.data());
   assert(file >= 0);
-  std::signal(SIGABRT, [](int) { unlink(path.c_str()); });  // also if an assert fails
+  std::signal(SIGABRT, [](int) { remove_all(); });  // also if an assert fails
   std::mt19937_64 random(1);
   for (size_t i = 0; i + 8 <= kSize; i += 8) {
     const uint64_t value = random();
@@ -52,17 +59,46 @@ void make_file() {
   close(file);
 }
 
+void make_copy(Copy &copy, bool all) {
+  const int file = mkstemp(copy.path.data());
+  assert(file >= 0);
+  std::mt19937_64 random(3);
+  uint64_t at = 0;
+  if (all) copy.runs = {{0, kSize, 8192}};
+  while (!all && at < kSize) {
+    at += random() % 200000;
+    if (at >= kSize) break;
+    const uint64_t bytes = std::min<uint64_t>(1 + random() % 400000, kSize - at);
+    copy.runs.push_back({at, bytes, 0});
+    at += bytes + 1;
+  }
+  std::vector<size_t> order(copy.runs.size());
+  for (size_t i = 0; i < order.size(); i++) order[i] = i;
+  std::shuffle(order.begin(), order.end(), random);
+  std::string bytes(8192, 'z');
+  for (const size_t i : order) {
+    Copy::Run &run = copy.runs[i];
+    bytes.append((run.offset - bytes.size()) % 4096, 'z');
+    run.place = bytes.size();
+    bytes.append(&truth[run.offset], run.bytes);
+  }
+  assert(write(file, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+  assert(fsync(file) == 0);
+  close(file);
+}
+
 // Drops the file from the page cache, or only counts its pages that are there.
-size_t cached_pages(bool drop) {
-  const int file = open(path.c_str(), O_RDONLY);
-  void *const map = mmap(nullptr, kSize, PROT_READ, MAP_SHARED, file, 0);
+size_t cached_pages(bool drop, const std::string &name = path) {
+  const int file = open(name.c_str(), O_RDONLY);
+  const auto size = static_cast<size_t>(lseek(file, 0, SEEK_END));
+  void *const map = mmap(nullptr, size, PROT_READ, MAP_SHARED, file, 0);
   assert(map != MAP_FAILED);
   close(file);
-  if (drop) assert(msync(map, kSize, MS_INVALIDATE) == 0);
+  if (drop) assert(msync(map, size, MS_INVALIDATE) == 0);
   const auto page = static_cast<size_t>(getpagesize());
-  std::vector<char> in((kSize + page - 1) / page);
-  assert(mincore(map, kSize, in.data()) == 0);
-  munmap(map, kSize);
+  std::vector<char> in((size + page - 1) / page);
+  assert(mincore(map, size, in.data()) == 0);
+  munmap(map, size);
   return static_cast<size_t>(
       std::count_if(in.begin(), in.end(), [](char c) { return (c & MINCORE_INCORE) != 0; }));
 }
@@ -108,7 +144,7 @@ std::vector<Piece> random_pieces(std::mt19937_64 &random, Arena &arena, size_t l
   }
 }
 
-void test_random_pieces() {
+void test_random_pieces(const Copy *copy) {
   std::mt19937_64 random(2);
   Arena arena(24 * kMega);
   const struct { Reader::Setup setup; size_t bytes; int rounds; } cases[] = {
@@ -116,10 +152,14 @@ void test_random_pieces() {
       {{3, 300001}, 5 * kMega, 4}, {{4, 4096}, 100000, 1},         {{4, 5000}, 100000, 1},
       {{2, 7}, 300, 1}};
   cached_pages(true);
-  for (const auto &[setup, largest, rounds] : cases) {
-    Reader reader(path, setup);
+  if (copy != nullptr) cached_pages(true, copy->path);
+  for (auto [setup, largest, rounds] : cases) {
+    setup.divided = random() % 2 == 0 ? 0 : 100000;
+    setup.help = random() % 2 == 0 ? 0 : kMega;
+    Reader reader(path, setup, copy);
     uint64_t sum = 0;
     for (int round = 0; round < rounds; round++) {
+      if (round % 3 > 0) reader.divide(static_cast<double>(random() % 101) / 100);
       std::vector<Piece> pieces = random_pieces(random, arena, largest);
       if (largest < 5 * kMega) pieces.resize(std::min<size_t>(pieces.size(), 400));
       Pending pending;
@@ -132,8 +172,10 @@ void test_random_pieces() {
       arena.check(pieces);
       assert(reader.bytes_read() == sum);
     }
+    if (largest >= 100000) assert((reader.bytes_of_copy() > 0) == (copy != nullptr));
   }
   assert(cached_pages(false) == 0);
+  if (copy != nullptr) assert(cached_pages(false, copy->path) == 0);
 }
 
 void test_end_of_file() {
@@ -190,8 +232,8 @@ void test_shorter_than_it_was() {
   close(file);
 }
 
-void test_many_callers() {
-  Reader reader(path, {8, 65536});
+void test_many_callers(const Copy *copy) {
+  Reader reader(path, {8, 65536, 3, 30000, 200000}, copy);
   Pending shared;
   std::vector<std::thread> callers;
   for (uint64_t caller = 0; caller < 12; caller++) {
@@ -222,26 +264,28 @@ void test_many_callers() {
 // Keeps the only thread busy while others queue up. Says whether that was long enough.
 class Blocker {
  public:
-  explicit Blocker(Reader &reader, bool urgent = false) : room_(5 * kMega) {
+  explicit Blocker(Reader &reader, bool urgent = false, bool two = false) : room_(5 * kMega), all_(two ? 2 : 1) {
     reader.read({7, room_.size(), room_.data()}, pending_, urgent);
-    while (reader.bytes_read() == 0) std::this_thread::yield();
+    while (reader.bytes_read() == reader.bytes_of_copy()) std::this_thread::yield();
+    while (two && reader.bytes_of_copy() == 0) std::this_thread::yield();
   }
-  bool busy() const { return pending_.left == 1; }
+  bool busy() const { return pending_.left == all_; }
   bool wait() { return Reader::wait(pending_, 0); }
   char *to() { return room_.data(); }
 
  private:
   std::vector<char> room_;
+  int all_;  // pieces, or halves
   Pending pending_;
 };
 
-void test_waiting() {
+void test_waiting(const Copy *copy) {
   constexpr size_t kBytes = 30000;
   for (int attempt = 0;; attempt++) {
     assert(attempt < 20);
     std::array<std::vector<char>, 3> rooms;
-    Reader reader(path, {1, 8192});
-    Blocker blocker(reader, true);
+    Reader reader(path, {1, 8192, 3, 0, SIZE_MAX}, copy);
+    Blocker blocker(reader, true, copy != nullptr);
     std::array<Pending, 3> pending;
     const size_t before = reader.waiting();
     for (size_t i = 0; i < rooms.size(); i++) {
@@ -260,7 +304,7 @@ void test_waiting() {
     assert(reader.waiting() == 0);
     break;
   }
-  Reader reader(path, {1, 8192});
+  Reader reader(path, {1, 8192}, copy);
   Blocker blocker(reader);  // not urgent, and a thread has begun it
   assert(reader.waiting() < 5 * kMega && blocker.wait() && reader.waiting() == 0);
 }
@@ -304,7 +348,7 @@ void test_overtaking() {
   }
 }
 
-void test_destructor() {
+void test_destructor(const Copy *copy) {
   constexpr size_t kBytes = kMega / 2 + 1, kCount = 40;
   for (const int threads : {1, 3, 8}) {
     std::vector<char> room(kCount * kBytes);
@@ -312,7 +356,7 @@ void test_destructor() {
     Pending all;
     std::vector<std::thread> waiting;
     {
-      Reader reader(path, {threads, 65536});
+      Reader reader(path, {threads, 65536}, copy);
       const auto place = [&](size_t i) {
         return Piece{i * kBytes, kBytes / 2, &room[i * kBytes]};
       };
@@ -373,6 +417,110 @@ void test_patience() {
   assert(false);
 }
 
+// Which SSD brings how much
+void test_dividing() {
+  constexpr size_t kBytes = 5 * kMega;
+  const auto of_copy = [&](const Copy &copy, double share, size_t help, uint64_t offset, bool urgent) {
+    std::vector<char> room(kBytes);
+    Reader reader(path, {4, 65536, 2, 100000, help}, &copy);
+    if (share >= 0) reader.divide(share);
+    Pending pending;
+    reader.read({offset, kBytes, room.data()}, pending, urgent);
+    assert(Reader::wait(pending, 0) && same(room.data(), offset, kBytes) && reader.bytes_read() == kBytes);
+    return reader.bytes_of_copy();
+  };
+  for (const bool urgent : {false, true}) {
+    // ends with a block
+    assert(of_copy(whole, -1, SIZE_MAX, 4096, urgent) == kBytes / 2);
+    assert(of_copy(whole, 0.25, SIZE_MAX, 10000, urgent) == (10000 + kBytes / 4) / 4096 * 4096 - 10000);
+    assert(of_copy(whole, 1, SIZE_MAX, 4096, urgent) == kBytes);
+    assert(of_copy(whole, 0, SIZE_MAX, 4096, urgent) == 0);
+    // with help, both have something to do
+    for (const double share : {0.0, 1.0}) {
+      const uint64_t some = of_copy(whole, share, kMega, 4096, urgent);
+      assert(some > 0 && some < kBytes);
+    }
+  }
+  // Only what the copy has, and only from the beginning of the piece on
+  int tried = 0;
+  for (const Copy::Run &run : parts.runs) {
+    if (run.offset % 4096 != 0 && run.bytes > 5000 && run.offset + kBytes < kSize && tried++ < 10) {
+      const uint64_t last = (run.offset + run.bytes) / 4096 * 4096;
+      assert(of_copy(parts, 1, SIZE_MAX, run.offset, true) == last - run.offset);
+      assert(of_copy(parts, 1, SIZE_MAX, run.offset - 1, true) == 0);
+    }
+  }
+  std::vector<char> room(100);
+  Reader reader(path, {4, 65536, 2, 101}, &whole);
+  Pending pending;
+  reader.read({4090, 100, room.data()}, pending, true);  // too small to be divided
+  assert(pending.left <= 1 && Reader::wait(pending, 0) && reader.bytes_of_copy() == 0);
+}
+
+// Whoever brings more in the same time gets more to do.
+void test_balance() {
+  for (const bool copy_is_slow : {false, true}) {
+    std::vector<char> room(5 * kMega);
+    Reader reader(path, {4, kMega, 2, 0, SIZE_MAX}, &whole);
+    const auto bring = [&](uint64_t offset, size_t bytes, bool from_copy) {
+      reader.divide(from_copy ? 1 : 0);
+      Pending pending;
+      reader.read({offset, bytes, room.data()}, pending, true);
+      assert(Reader::wait(pending, 0));
+    };
+    assert(reader.balance() == 0.5);  // nobody knows yet
+    for (uint64_t i = 0; i < 100; i++) bring(4096 * 97 * i, 4096, copy_is_slow);  // the SSD likes no small ones
+    assert(reader.balance() == (copy_is_slow ? 1 : 0));  // only one of them has done something
+    for (uint64_t i = 0; i < 4; i++) bring(5 * kMega * i, 5 * kMega, !copy_is_slow);
+    const double share = reader.balance();
+    assert(copy_is_slow ? share < 0.4 : share > 0.6);
+    const uint64_t before = reader.bytes_of_copy();
+    Pending pending;
+    reader.read({0, 5 * kMega, room.data()}, pending, true);
+    assert(Reader::wait(pending, 0));
+    assert(std::abs(static_cast<double>(reader.bytes_of_copy() - before) / (5 * kMega) - share) < 0.01);
+  }
+}
+
+// The copy cannot be read any more. Everything arrives nevertheless.
+void test_losing_the_copy() {
+  Copy copy = whole;
+  copy.path = temporary("test_reader");
+  std::vector<char> bytes(8192 + kSize);
+  std::memcpy(&bytes[8192], truth.data(), kSize);
+  const int file = mkstemp(copy.path.data());
+  assert(file >= 0 && write(file, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()));
+  std::mt19937_64 random(4);
+  Arena arena(24 * kMega);
+  Reader reader(path, {4, 65536, 3, 10000, kMega}, &copy);
+  uint64_t before = 0;
+  for (int round = 0; round < 4; round++) {
+    const std::vector<Piece> pieces = random_pieces(random, arena, 5 * kMega);
+    Pending pending;
+    for (const Piece &piece : pieces) reader.read(piece, pending, random() % 2 == 0);
+    if (round == 1) assert(ftruncate(file, 0) == 0);
+    if (round == 3) {  // it is there again, but nobody knows what has happened to it
+      assert(pwrite(file, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()));
+    }
+    assert(Reader::wait(pending, 0));
+    arena.check(pieces);
+    assert(round < 2 || reader.bytes_of_copy() == before);
+    before = reader.bytes_of_copy();
+    assert(before > 0);
+  }
+  close(file), unlink(copy.path.c_str());
+}
+
+bool refuses_copy(Copy::Run run, const std::string &name = whole.path) {
+  const Copy copy{name, {{0, 100, 0}, run}};
+  try {
+    const Reader reader(path, {}, &copy);
+  } catch (const std::runtime_error &) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 // The first part of a long piece is on its way, and the others wait. It cannot be dropped any more.
@@ -393,12 +541,12 @@ void test_dropping_what_has_begun() {
 }
 
 // What nobody has begun can be dropped, and nothing else. The others arrive as if nothing had been.
-void test_dropping() {
+void test_dropping(const Copy *copy) {
   constexpr size_t kBytes = 5000, kPairs = 40;
   for (int tries = 0; tries < 200; tries++) {
     std::vector<char> room(2 * kPairs * kBytes, 'x');
-    Reader reader(path, {1, 8192});
-    Blocker blocker(reader);
+    Reader reader(path, {1, 8192, 3, 0, SIZE_MAX}, copy);
+    Blocker blocker(reader, false, copy != nullptr);
     std::vector<Pending> pending(kPairs + 2);
     Pending &mixed = pending[kPairs], &urgent = pending[kPairs + 1];
     for (size_t i = 0; i < 2 * kPairs; i++) {
@@ -429,18 +577,31 @@ void test_dropping() {
 
 int main() {
   make_file();
-  test_random_pieces();
+  make_copy(whole, true), make_copy(parts, false);
+  assert(parts.runs.size() > 100);
+  for (const Copy *copy : std::initializer_list<const Copy *>{nullptr, &whole, &parts}) {
+    test_random_pieces(copy);
+    test_many_callers(copy);
+    test_destructor(copy);
+  }
+  for (const Copy *copy : std::initializer_list<const Copy *>{nullptr, &whole}) {
+    test_waiting(copy);
+    test_dropping(copy);
+  }
   test_end_of_file();
   test_shorter_than_it_was();
-  test_many_callers();
-  test_waiting();
   test_overtaking();
-  test_dropping();
   test_dropping_what_has_begun();
   test_patience();
-  test_destructor();
+  test_dividing();
+  test_balance();
+  test_losing_the_copy();
   assert(refuses(path + ".not", {}) && refuses("/tmp", {}));
   assert(refuses(path, {0, kMega}) && refuses(path, {1, 0}) && refuses(path, {1, ~size_t{0}}));
-  unlink(path.c_str());
+  assert(!refuses_copy({4097, 10, 1}) && refuses_copy({4097, 10, 2}) && refuses_copy({99, 10, 99}));
+  assert(refuses_copy({4097, 0, 1}) && refuses_copy({4097, kSize, 1}));
+  assert(refuses_copy({4096, 10, kSize / 4096 * 4096 + 12288}));
+  assert(refuses_copy({4097, 10, 1}, path + ".not"));
+  remove_all();
   puts("reader: ok");
 }

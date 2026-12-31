@@ -534,7 +534,7 @@ size_t work_for(const Shape &s, int context);
 size_t rows_in_cache(int context) { return static_cast<size_t>((context + 31) / 32 * 32); }
 }  // namespace
 
-Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), file(f) {
+Weights::Weights(Gpu &g, const Gguf &f, double share, int context, const Copy *copy) : gpu(g), file(f) {
   // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
   // into it directly. Neighbors in the file stay neighbors, and are read in one piece.
   constexpr size_t kBlock = 4096, kPiece = 8 << 20;
@@ -584,6 +584,7 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
   // read the file, both would not fit. It would rather compress our memory than let the copy go,
   // and in 2 of 3 trials a token took almost twice as long.
   drop_from_cache(file.path());
+  if (copy != nullptr) drop_from_cache(copy->path);  // else it would seem faster than it is
   zeros = store_start = blocks(used_bytes);
   size_t largest = 0;
   for (const Experts &each : layers) largest = std::max({largest, each.bytes[0], each.bytes[1], each.bytes[2]});
@@ -613,7 +614,10 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
   memory = gpu.allocate(bytes, largest, text_start > 0 ? text_start : SIZE_MAX);
   second_ = memory.second == SIZE_MAX ? UINT32_MAX : static_cast<uint32_t>(memory.second / UNIT);
 
-  reader = std::make_unique<Reader>(file.path(), Reader::Setup{});
+  Reader::Setup reading;
+  const char *const divided = std::getenv("ROWHIDE_DIVIDED");  // for tests, as small models have small experts
+  if (divided) reading.divided = std::strtoul(divided, nullptr, 10);
+  reader = std::make_unique<Reader>(file.path(), reading, copy);
   Pending pending;  // stays until nothing is on its way any more
   try {
     for (const Run &run : runs) {
@@ -627,6 +631,7 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
     throw;
   }
   if (!Reader::wait(pending, 0)) throw std::runtime_error("cannot read " + file.path());
+  if (copy != nullptr) reader->balance();
   if (!layers.empty()) {
     store = std::make_unique<Store>(*reader, layers, setup, memory.data + store_start);
     store->fill();
@@ -918,6 +923,8 @@ void Model::finish() {
 }
 
 double Model::gpu_seconds() const { return inside_->gpu.seconds(inside_->last); }
+uint64_t Model::bytes_of_copy() const { return inside_->weights.reader->bytes_of_copy(); }
+
 Store::Counts Model::experts() const {
   return inside_->weights.store ? inside_->weights.store->counts() : Store::Counts{};
 }

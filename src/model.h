@@ -23,7 +23,8 @@ class Weights {
   // context: that of the first Model that will use the weights. If not all experts are in memory, that
   // model gets its own memory from here, and what it does not need yet holds experts meanwhile. A later
   // one gets memory of its own, even if the first is gone, or shares that of another model.
-  Weights(Gpu &gpu, const Gguf &file, double share = 1, int context = 0);
+  // copy: on a second SSD, which then brings a part of everything.
+  Weights(Gpu &gpu, const Gguf &file, double share = 1, int context = 0, const Copy *copy = nullptr);
   ~Weights();
 
   Place at(const Tensor &tensor) const;
@@ -118,6 +119,7 @@ class Model {
 
   double gpu_seconds() const;  // for the last token; only if all experts are in memory
   Store::Counts experts() const;  // since the start; zeros if all are in memory
+  uint64_t bytes_of_copy() const;  // that a second SSD has brought since the start
   uint64_t ran_ahead() const;  // for so many layers, while it waited for the experts of an earlier one
   // So many of these steps, as the experts came before they had finished; see Gpu::take_back()
   uint64_t taken_back() const;
