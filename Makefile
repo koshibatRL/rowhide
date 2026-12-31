@@ -6,13 +6,13 @@ PARTS = $(patsubst %,$(OUT)/%.o,pieces copy json gguf unicode tokenizer reader s
 
 all: $(OUT)/rowhide
 
-$(OUT)/%.o: src/%.cpp $(wildcard src/*.h)
+$(OUT)/%.o: src/%.cpp $(wildcard src/*.h) Makefile
 	@mkdir -p $(OUT)
 	clang++ $(FLAGS) -c $< -o $@
 
 $(OUT)/cores.o: FLAGS += -DACCELERATE_NEW_LAPACK -O3
 
-$(OUT)/%.o: src/%.mm $(wildcard src/*.h)
+$(OUT)/%.o: src/%.mm $(wildcard src/*.h) Makefile
 	@mkdir -p $(OUT)
 	clang++ $(FLAGS) -fobjc-arc -c $< -o $@
 
@@ -25,8 +25,8 @@ $(OUT)/kernels.o: src/shared.h src/kernels.metal src/batch.metal
 $(OUT)/rowhide: $(OUT)/main.o $(PARTS)
 	clang++ $^ $(LINK) -o $@
 
-$(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o
-	clang++ $(FLAGS) -O3 $^ -o $@
+$(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o Makefile
+	clang++ $(FLAGS) -O3 $(filter %.cpp %.o,$^) -o $@
 
 # each test needs only the parts that it tests
 $(OUT)/test_pieces: $(OUT)/pieces.o
@@ -41,8 +41,8 @@ $(OUT)/test_watch: $(OUT)/watch.o
 $(OUT)/test_cores: $(OUT)/cores.o $(OUT)/gguf.o
 $(OUT)/test_gpu: $(OUT)/gpu.o $(OUT)/kernels.o
 $(OUT)/test_sampling: $(OUT)/gpu.o $(OUT)/kernels.o
-$(OUT)/test_%: tests/test_%.cpp
-	clang++ $(FLAGS) $^ $(LINK) -o $@
+$(OUT)/test_%: tests/test_%.cpp $(wildcard tests/*.h) Makefile
+	clang++ $(FLAGS) $(filter %.cpp %.o,$^) $(LINK) -o $@
 
 TESTS = $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/test_*.cpp))
 check: $(TESTS) $(OUT)/rowhide

@@ -2522,8 +2522,9 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
     try:
         good = (
             check(now, case, folder, everything, single=True)
-            and check(now, case, folder, everything, single=False, cpu=0)
-            and check(now, case, folder, everything, single=False)
+            # Results after each token would make the engine read these one by one, too.
+            and check(now, case, folder, False, single=False, cpu=0)
+            and check(now, case, folder, False, single=False)
             and check_parts(now, case, folder)
             and (case.real or check_guesses(now, case, folder))
             and check_lent(now, case, folder)

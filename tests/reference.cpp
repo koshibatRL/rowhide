@@ -360,6 +360,7 @@ class Reference {
       if (e >= p.size() || in[e]) throw std::runtime_error("the chosen experts make no sense");
       in[e] = true;
     }
+    // The sums need 64 bits. With 32, near experts would become equal, and any order of them right.
     double least = 1e9, best = -1e9;  // of those chosen, and of the others
     for (size_t e = 0; e < p.size(); e++) {
       if (in[e]) least = std::min(least, p[e] + bias[e]);
