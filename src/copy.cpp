@@ -17,12 +17,12 @@
 
 #include "file.h"
 #include "pieces.h"
+#include "watch.h"
 
 namespace rowhide {
 namespace {
 
 constexpr size_t kBlock = 4096, kPart = 8 << 20;
-constexpr uint64_t kLeast = 1 << 30;  // bytes that stay free on the SSD
 constexpr uint64_t kMost = 1 << 24;   // runs
 constexpr uint64_t kSamples = 64;     // blocks, about, that also a small copy has to have right
 constexpr char kKind[8] = {'R', 'o', 'w', 'h', 'C', 'o', 'p', '1'};
@@ -129,7 +129,7 @@ bool for_all_parts(const std::vector<Copy::Run> &runs, const What &what) {
 }  // namespace
 
 bool write_copy(const Gguf &file, const std::string &path, double share,
-                const std::function<bool(double)> &progress) {
+                const std::function<bool(double)> &progress, uint64_t spare) {
   if (!(share > 0 && share <= 1)) throw std::runtime_error("a copy needs a share above 0 and up to 1");
   const File model(file.path(), O_RDONLY);
   std::vector<Copy::Run> runs = runs_for(file, share);
@@ -149,8 +149,8 @@ bool write_copy(const Gguf &file, const std::string &path, double share,
   struct statfs disk {};
   if (fstatfs(copy.id, &disk) != 0) throw cannot("look at the SSD of", path);
   const uint64_t free = static_cast<uint64_t>(disk.f_bavail) * disk.f_bsize;
-  if (free < head.all + kLeast) {
-    throw std::runtime_error("the copy needs " + std::to_string((head.all + kLeast) / 1'000'000'000 + 1) +
+  if (free < head.all + spare) {
+    throw std::runtime_error("the copy needs " + std::to_string((head.all + spare) / 1'000'000'000 + 1) +
                              " GB of free space, and there are " + std::to_string(free / 1'000'000'000));
   }
   uint64_t bytes = 0, done = 0;
@@ -168,6 +168,7 @@ bool write_copy(const Gguf &file, const std::string &path, double share,
     return false;
   }
   copy.settle();
+  drop_from_cache(path);  // some of what was written is still there, and would be compared with itself
   if (!for_all_parts(runs, [&](const Copy::Run &run, uint64_t at, size_t part) {
         if (same(model, copy, run, at, part, room.get())) return go_on(part);
         throw std::runtime_error("the SSD does not give back what was written into " + path);
@@ -200,14 +201,15 @@ std::vector<uint64_t> places_to_compare(const std::vector<Copy::Run> &runs) {
 }
 
 Copy find_copy(const Gguf &file, const std::string &path) {
-  const File model(file.path(), O_RDONLY);
-  const auto opened = std::make_shared<const File>(path, O_RDONLY);
-  const File &copy = *opened;
+  const auto first = std::make_shared<const File>(file.path(), O_RDONLY);
+  const auto second = std::make_shared<const File>(path, O_RDONLY);
+  const File &model = *first, &copy = *second;
   const auto wrong = [&](const std::string &what) { return std::runtime_error(path + " " + what); };
   // tidy moves the parts of any file, so one of them may be missing. But it does not begin while this is open.
   if (is_half_tidy(path)) throw wrong("is not whole: rowhide tidy is not done with it, or was stopped");
   Head head{};
   if (copy.size() >= sizeof(Head)) copy.read(reinterpret_cast<char *>(&head), sizeof(Head), 0);
+  if (std::memcmp(head.kind, "GGUF", 4) == 0) throw wrong("is a model and no copy that rowhide copy has made");
   if (std::memcmp(head.kind, kKind, sizeof(kKind)) != 0) {
     throw wrong("is no complete copy. If rowhide copy was stopped, delete this file and start it again");
   }
@@ -216,7 +218,7 @@ Copy find_copy(const Gguf &file, const std::string &path) {
     throw wrong("is damaged");
   }
   if (head.size != model.size()) throw wrong("is the copy of another model");
-  Copy found{path, std::vector<Copy::Run>(head.runs), opened};
+  Copy found{path, std::vector<Copy::Run>(head.runs), second, first};
   copy.read(reinterpret_cast<char *>(found.runs.data()), head.runs * sizeof(Copy::Run), sizeof(Head));
   Head right = head;
   sign(right, found.runs, model, start_of(file));

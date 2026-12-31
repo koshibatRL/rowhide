@@ -151,7 +151,7 @@ Memory Gpu::allocate(size_t bytes, size_t longest, size_t written) {
         MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
     const auto id_of_next = static_cast<int>(in.memories.size());
     const std::string none = "no memory for " + std::to_string(bytes) +
-                             " bytes in one piece; try a smaller --context or --share";
+                             " bytes; try a smaller --context or --share";
     // If it is too much for one buffer, two of them see the same memory. They overlap, so that
     // whatever a kernel needs from a place lies in one of them.
     const size_t page = NSPageSize(), all = (bytes + page - 1) / page * page;

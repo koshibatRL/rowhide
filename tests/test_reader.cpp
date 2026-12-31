@@ -38,12 +38,14 @@ struct Gate {
   std::atomic<bool> closed{true};
 };
 std::atomic<Gate *> gates[4];
+std::atomic<ino_t> slow{0};  // a file whose reads take 100 ms more
 extern "C" ssize_t preadv(int file, const iovec *to, int count, off_t offset) {
   static const auto real =
       reinterpret_cast<ssize_t (*)(int, const iovec *, int, off_t)>(dlsym(RTLD_NEXT, "preadv"));
+  struct stat about {};
+  if (slow != 0 && fstat(file, &about) == 0 && about.st_ino == slow) usleep(100'000);
   for (std::atomic<Gate *> &each : gates) {
     Gate *const gate = each.load();
-    struct stat about {};
     if (gate == nullptr || offset < gate->from || offset >= gate->to) continue;
     if (gate->file != 0 && (fstat(file, &about) != 0 || about.st_ino != gate->file)) continue;
     gate->waiting++;
@@ -488,6 +490,48 @@ void test_balance() {
   }
 }
 
+ino_t number_of(const std::string &name) {
+  struct stat about {};
+  assert(stat(name.c_str(), &about) == 0);
+  return about.st_ino;
+}
+
+// A drive that is much slower than the other one gets nothing, and only helps if really much waits.
+void test_slow_drive() {
+  for (const bool copy_is_slow : {false, true}) {
+    slow = number_of(copy_is_slow ? whole.path : path);
+    std::vector<char> room(20 * kMega);
+    Reader reader(path, {4, kMega, 2, 0, kMega / 2}, &whole);
+    const auto bring = [&](size_t bytes) {
+      const uint64_t before = reader.bytes_of_copy();
+      Pending pending;
+      reader.read({0, bytes, room.data()}, pending, true);
+      assert(Reader::wait(pending, 0) && same(room.data(), 0, bytes));
+      return reader.bytes_of_copy() - before;
+    };
+    for (const double share : {0.0, 1.0}) reader.divide(share), bring(kMega);
+    assert(reader.balance() == (copy_is_slow ? 0 : 1));
+    assert(bring(6 * kMega) == (copy_is_slow ? 0 : 6 * kMega));
+    slow = 0;
+  }
+}
+
+// What the program says on stderr meanwhile. There must be no assert in it, as nobody would see that.
+std::string said_by(const std::function<void()> &what) {
+  std::fflush(stderr);
+  FILE *const file = std::tmpfile();
+  const int before = dup(STDERR_FILENO);
+  assert(file != nullptr && before >= 0 && dup2(fileno(file), STDERR_FILENO) >= 0);
+  what();
+  std::fflush(stderr);
+  assert(dup2(before, STDERR_FILENO) >= 0 && close(before) == 0);
+  std::string text(1 << 16, '\0');
+  std::rewind(file);
+  text.resize(std::fread(text.data(), 1, text.size(), file));
+  std::fclose(file);
+  return text;
+}
+
 // The copy cannot be read any more. Everything arrives nevertheless.
 void test_losing_the_copy() {
   Copy copy = whole;
@@ -517,6 +561,26 @@ void test_losing_the_copy() {
   close(file), unlink(copy.path.c_str());
 }
 
+void test_saying_it_once() {
+  Copy copy{temporary("test_reader"), {{0, kMega, 0}}};
+  const int file = mkstemp(copy.path.data());
+  assert(file >= 0 && ftruncate(file, kMega) == 0);
+  Reader reader(path, {4, 65536, 3, 10000, SIZE_MAX}, &copy);
+  assert(ftruncate(file, 0) == 0);
+  std::vector<char> room(kMega);
+  bool good = true;
+  const std::string said = said_by([&] {
+    for (int i = 0; i < 3; i++) {
+      Pending pending;
+      reader.read({0, kMega, room.data()}, pending, true);
+      good = good && Reader::wait(pending, 0) && same(room.data(), 0, kMega);
+    }
+  });
+  const std::string words = "cannot read the copy";
+  assert(good && said.find(words) != std::string::npos && said.find(words) == said.rfind(words));
+  close(file), unlink(copy.path.c_str());
+}
+
 // Neither the file nor the copy can be read any more. This must not look like success.
 void test_losing_both() {
   Copy both = {temporary("test_reader"), {{0, kMega, 0}}};
@@ -535,11 +599,6 @@ void test_losing_both() {
   unlink(file.c_str()), unlink(both.path.c_str());
 }
 
-ino_t number_of(const std::string &name) {
-  struct stat about {};
-  assert(stat(name.c_str(), &about) == 0);
-  return about.st_ino;
-}
 bool soon(const std::function<bool()> &what) {
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (!what()) {
@@ -735,7 +794,9 @@ int main() {
   test_patience();
   test_dividing();
   test_balance();
+  test_slow_drive();
   test_losing_the_copy();
+  test_saying_it_once();
   test_losing_both();
   test_losing_the_copy_at_the_end();
   test_waking();

@@ -16,11 +16,11 @@ namespace rowhide {
 // in the end. progress gets a number from 0 to 1, and returns whether to go on. Returns whether it has
 // become complete. If not, or if it throws std::runtime_error, there is no file. Never writes over one.
 bool write_copy(const Gguf &file, const std::string &path, double share,
-                const std::function<bool(double)> &progress = {});
+                const std::function<bool(double)> &progress = {}, uint64_t spare = uint64_t{1} << 30);
 
 // Throws std::runtime_error if the file is no complete copy of the model: if the settings are others, or the
 // weights at some places, see below. If the model has another date than when it was copied, this compares all,
-// which takes about as long as to read both. The copy stays open.
+// which takes about as long as to read both. Both stay open.
 Copy find_copy(const Gguf &file, const std::string &path);
 
 // The places in the copy where it looks: at least one in any 8 MB of the file, wherever they begin, and one at

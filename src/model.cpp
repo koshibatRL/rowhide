@@ -648,7 +648,9 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context, const Copy *c
     throw;
   }
   if (!Reader::wait(pending, 0)) throw std::runtime_error("cannot read " + file.path());
-  if (copy != nullptr) reader->balance();
+  if (copy != nullptr && reader->balance() == 0) {
+    std::fprintf(stderr, "the copy is on a much slower drive than the model, so it brings almost nothing\n");
+  }
   for (int l = shape.dense_layers; !shape.softmax && l < shape.layers; l++) {
     const Tensor &bias = file.tensor("blk." + std::to_string(l) + ".exp_probs_b.bias");
     if (bias.format != Format::kF32 || bias.bytes == 0) continue;  // the model will complain about it

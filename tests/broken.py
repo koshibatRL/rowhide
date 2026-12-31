@@ -737,7 +737,7 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         (["copy", path, copy], "exists"),
         (["--copy", "", "write", path, tokens, "5"], "--copy needs a file"),
         (["--copy", folder / "none", "write", path, tokens, "5"], "cannot open"),
-        (["--copy", path, "write", path, tokens, "5"], "is no complete copy"),
+        (["--copy", path, "write", path, tokens, "5"], "is a model and no copy"),
         (["--share", "0.5", "copy", path, folder / "other"], "comes last"),
         (["--copy", copy, "copy", path, folder / "other"], "not both at once"),
     ]

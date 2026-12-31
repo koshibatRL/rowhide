@@ -32,14 +32,14 @@ struct Copy {
   };
   std::string path;
   std::vector<Run> runs;  // in rising order, and none touches the next one
-  // The copy that somebody has looked at and still holds open, so that nobody can put another file there
-  // before the reader has it, and rowhide tidy leaves it alone.
-  std::shared_ptr<const File> file{};
+  // The copy and the model that somebody has compared and still holds open, so that nobody can put another
+  // file there before the reader has them, and rowhide tidy leaves them alone.
+  std::shared_ptr<const File> file{}, model{};
 };
 
-// With a copy, two SSDs bring a piece together: one its beginning, the other the rest. If one has much
-// more to do than the other, that one helps. If the copy cannot be read any more, for example because
-// somebody has pulled the plug, the file alone does the rest.
+// With a copy, two SSDs bring a piece together: one its beginning, the other the rest. If one needs much
+// longer for what it has to do than the other, that one helps. If the copy cannot be read any more, for
+// example because somebody has pulled the plug, the file alone does the rest.
 class Reader {
  public:
   // How the reader works. The defaults come from measurements on an M2 Pro.
@@ -49,7 +49,8 @@ class Reader {
     int patient = 3;           // threads that may work on pieces that are not urgent
     // For two SSDs. Each has as many threads as above.
     size_t divided = 128 << 10;  // smaller pieces stay whole
-    size_t help = 4 << 20;       // bytes that wait for one SSD before the other one helps
+    // One SSD helps the other one if that needs longer for what waits for it than the first one for this.
+    size_t help = 4 << 20;
   };
 
   // Throws std::runtime_error.
@@ -82,6 +83,7 @@ class Reader {
   void divide(double share);
   // The same with the share that lets both end at once, if they stay as fast as they were so far
   // while they had something to do. Returns it. Changes nothing if one of them has read nothing yet.
+  // One that would get less than a tenth gets nothing: a piece would wait for it longer than it helps.
   double balance();
 
  private:

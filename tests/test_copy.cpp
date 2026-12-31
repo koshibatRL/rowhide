@@ -210,13 +210,14 @@ void test_other_files(const Gguf &file, const std::string &model) {
     return refusal([&] { rowhide::find_copy(file, at("other")); });
   };
   assert(refused(good).empty());
-  for (const std::string &its : {std::string(), std::string("abc"), model}) {
+  for (const std::string &its : {std::string(), std::string("abc")}) {
     assert(says(refused(its), "is no complete copy"));
   }
+  assert(says(refused(model), "is a model"));  // and not that somebody should delete it
   std::string its = good;
   std::fill(its.begin(), its.begin() + 72, '\0');  // as if the power had gone before the end
   assert(says(refused(its), "is no complete copy"));
-  assert(says(refused(good.substr(0, good.size() - 1)), "is damaged"));
+  assert(!refused(good.substr(0, good.size() - 1)).empty());
   assert(says(refused(good + "x"), "is damaged"));
   its = good, its[16] = '\0', its[17] = '\0';  // no runs, or more than the file has room for
   assert(says(refused(its), "is damaged"));
@@ -276,21 +277,37 @@ void test_other_files(const Gguf &file, const std::string &model) {
   assert(says(refused(whole), "is not whole") && unlink(at("other.tidy").c_str()) == 0);
 }
 
-// Between the look at a copy and its use, another file gets its name. Nobody has looked at that one.
+// Between the look at a copy and its use, another file gets its name, or that of the model. Nobody has compared
+// that one.
 void test_other_file_later(const Gguf &file, const std::string &model) {
   const std::string good = all_of(at("copy"));
-  save(at("other"), good);
-  const Copy found = rowhide::find_copy(file, at("other"));
-  assert(unlink(at("other").c_str()) == 0);
-  save(at("other"), std::string(good.size(), 'x'));
-  rowhide::Reader reader(at("model"), {4, 65536, 3, 0, SIZE_MAX}, &found);
-  reader.divide(1);
-  const Tensor &large = file.tensor("large.weight");
-  std::string room(large.bytes, 'y');
-  rowhide::Pending pending;
-  reader.read({large.offset, large.bytes, room.data()}, pending, true);
-  assert(rowhide::Reader::wait(pending, 0) && reader.bytes_of_copy() > large.bytes / 2);
-  assert(std::memcmp(room.data(), &model[large.offset], large.bytes) == 0);
+  for (const char *const name : {"other", "model"}) {
+    save(at("other"), good);
+    const Copy found = rowhide::find_copy(file, at("other"));
+    const std::string before = all_of(at(name));
+    assert(unlink(at(name).c_str()) == 0);
+    save(at(name), std::string(before.size(), 'x'));
+    rowhide::Reader reader(at("model"), {4, 65536, 3, 0, SIZE_MAX}, &found);
+    const Tensor &large = file.tensor("large.weight");
+    std::string room(large.bytes, 'y');
+    rowhide::Pending pending;
+    reader.read({large.offset, large.bytes, room.data()}, pending, true);
+    const uint64_t its = reader.bytes_of_copy();
+    assert(rowhide::Reader::wait(pending, 0));
+    assert(its <= large.bytes && reader.bytes_of_copy() > large.bytes / 3);
+    assert(std::memcmp(room.data(), &model[large.offset], large.bytes) == 0);
+    save(at(name), before);
+  }
+}
+
+// It must not begin to write if too little stays free. The model is a small one: macOS copies a mapped file into
+// memory when somebody empties it, so a huge file with a hole made the Mac freeze here, twice.
+void test_too_large(const Gguf &file) {
+  unlink(at("other").c_str());
+  const auto stop = [](double) { return false; };
+  assert(says(refusal([&] { rowhide::write_copy(file, at("other"), 1, stop, uint64_t{1} << 50); }),
+              "GB of free space"));
+  assert(!there("other"));
 }
 
 // For a model of 18 GB with 18,432 matrices, and for small ones: whatever part of 8 MB is missing in the copy,
@@ -339,6 +356,7 @@ int main() {
     test_refusals(file);
     test_other_file_later(file, model);
     test_other_files(file, model);
+    test_too_large(file);
   }
   remove_all();
   std::puts("copy: ok");

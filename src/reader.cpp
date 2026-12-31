@@ -31,6 +31,7 @@ namespace {
 // file or in memory is not a multiple of this, and forgets only the first megabyte of it again.
 constexpr size_t kBlock = 4096;
 constexpr size_t kLargest = 1 << 30;  // a read of 2 GB or more is an error
+constexpr double kLeastShare = 0.1;   // of a piece that an SSD brings, see balance()
 
 // Changes whenever some Pending has reached zero. Those who sleep watch this and not their
 // Pending, because it may be gone as soon as its owner has seen the zero.
@@ -123,6 +124,7 @@ struct Reader::Work {
   std::array<Drive, 2> drives;  // of the file and of the copy, if there is one
   std::atomic<bool> lost{false};  // the copy
   std::atomic<double> share{0.5};  // of a piece that the copy brings
+  double speed = 1;  // of the copy, compared with the file; belongs to the mutex
 
   std::mutex mutex;  // for all below, and for the drives
   Jobs going;  // no part of these is left to begin
@@ -165,8 +167,9 @@ void Reader::Work::add(Drive &drive, const Job &job, bool urgent) {
 Reader::Work::Choice Reader::Work::next(const Drive &drive) {
   const bool first = &drive == &drives[0];
   Drive &own = drives[first ? 0 : 1], &other = drives[first ? 1 : 0];
+  const double times = first ? speed : 1 / speed;  // as fast as this one is the other one
   const auto helps = [&](const Jobs &queue) {
-    if (queue.empty() || other.waiting <= setup.help) return false;
+    if (queue.empty() || static_cast<double>(other.waiting) <= static_cast<double>(setup.help) * times) return false;
     if (first) return true;
     const Job &job = queue.front();
     uint64_t place = 0;
@@ -273,7 +276,7 @@ Reader::Reader(const std::string &path, Setup setup, const Copy *copy) : work_(s
     }
     return static_cast<uint64_t>(about.st_size);
   };
-  work.size = size_of(work.drives[0], path, nullptr);
+  work.size = size_of(work.drives[0], path, copy != nullptr ? copy->model.get() : nullptr);
   if (copy != nullptr) {
     const uint64_t size = size_of(work.drives[1], copy->path, copy->file.get());
     uint64_t end = 0;
@@ -399,7 +402,11 @@ double Reader::balance() {
     const auto bytes = static_cast<double>(drive.bytes_read.load(std::memory_order_relaxed));
     if (spent.count() > 0) speeds[i] = bytes / spent.count();
   }
-  if (speeds[0] > 0 && speeds[1] > 0) divide(speeds[1] / (speeds[0] + speeds[1]));
+  if (speeds[0] > 0 && speeds[1] > 0) {
+    const double part = speeds[1] / (speeds[0] + speeds[1]);
+    divide(part < kLeastShare ? 0 : part > 1 - kLeastShare ? 1 : part);
+    work_->speed = speeds[1] / speeds[0];
+  }
   return work_->share.load(std::memory_order_relaxed);
 }
 
