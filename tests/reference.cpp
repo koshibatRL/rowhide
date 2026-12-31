@@ -20,7 +20,8 @@
 // A few tokens make every tiny error grow from layer to layer, in any calculation. To see how much,
 // it calculates a token again if one of its errors is above USUAL, kShakes times, and changes each
 // result at random, by kEngine times as much as rounding it to 32 bits would. Then the errors of
-// ordinary tokens are as large as those of the engine, see docs/log.md. It prints
+// ordinary tokens are as large as those of the engine, see docs/log.md. Smaller changes would not do,
+// even if scaled up: what is left of the state without its rounding does not grow in proportion. It prints
 //   shaken_error, shaken_state   the errors of these, on average; 0 if there was no need
 #include <sys/mman.h>
 
