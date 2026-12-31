@@ -15,7 +15,7 @@ Rowhide is made for mixture-of-experts models. Such a model consists mostly of *
 
 In the upper two rows, llama.cpp had almost the same space for experts, and it also read the others from the SSD. From top to bottom, Rowhide needed 9.3, 5.3 and 9.3&nbsp;GB of memory in all. In the first row, llama.cpp needed 12.8. MiniCPM5 would fit into my 16&nbsp;GB, and then it's much faster, as the last row shows. For the middle row I limited the memory on purpose, as if other programs needed it, so llama.cpp couldn't use the copy of the file that macOS keeps in spare memory either.
 
-With only 25% of the experts in memory, Rowhide is about twice as fast, not three times. And the first prompt after a start can take longer (prefill): with half of the experts of MiniCPM5, 512 tokens took 2.6 seconds, and 2.0 with llama.cpp. [All the numbers](#all-the-numbers) are further down.
+With only 25% of the experts in memory, Rowhide is about twice as fast, not three times. And reading the first prompt after a start (prefill) can take longer than with llama.cpp: with half of the experts of MiniCPM5, 512 tokens took 2.6 seconds instead of 2.0. [All the numbers](#all-the-numbers) are further down.
 
 ## Why it's faster
 
@@ -99,7 +99,7 @@ Rowhide always picks the most likely token, unless you set a `--temperature`. In
 
 ## All the numbers
 
-How much Rowhide gains depends on how many experts are in memory. All of this is for one request at a time.
+All of this is for one request at a time.
 
 **Decode,** in tokens per second, from the mean time of a token. Rowhide is 1.8 to 2.2 times as fast with 25% of the experts in memory, 2.7 to 3.1 times with 45 to 75%, and 1.4 to 1.6 times with all:
 
@@ -115,7 +115,7 @@ How much Rowhide gains depends on how many experts are in memory. All of this is
 | LFM2.5-8B-A1B | 50% | 18.3 | 50.4 |
 | LFM2.5-8B-A1B | 25% | 10.0 | 19.1 |
 
-In both tables, the space is a little larger than the share says, because prefill needs room for experts that only pass through, and decode uses it, too: with LFM2.5, it's 57% instead of 50% and 32% instead of 25%, and with the others at most 2 points more. llama.cpp got the same number of bytes for its experts. For decode, Rowhide also had the idle memory of prefill, which I didn't count, 64 to 78 MB. So it had room for about 2 points more of the experts of LFM2.5 than llama.cpp, and for less than 1 point with the others. With experts on the SSD, llama.cpp still used more memory in all for decode.
+In both tables, the space is a little larger than the share says, because prefill needs room for experts that only pass through, and decode uses it, too: with LFM2.5, it's 57% instead of 50% and 32% instead of 25%, and with the others at most 2 points more. llama.cpp got the same number of bytes for its experts. For decode, Rowhide also had the idle memory of prefill, 64 to 78 MB, which I didn't count. That's room for about 2 points more of the experts of LFM2.5, and for less than 1 point with the others. With experts on the SSD, llama.cpp still used more memory in all for decode.
 
 **Prefill,** in seconds for a prompt of 2,048 tokens. That's most of the time until the first token of the answer. The first prompt after a start takes Rowhide longer, and with `ask`, every prompt is such a first one. llama.cpp takes about the same for both:
 
@@ -130,11 +130,13 @@ In both tables, the space is a little larger than the share says, because prefil
 | LFM2.5-8B-A1B | 50% | 2.4 | 1.7 | 1.4 |
 | LFM2.5-8B-A1B | 25% | 2.9 | 1.6 | 1.4 |
 
-With 512 tokens and half of the experts of MiniCPM5, the first prompt took 2.6 seconds and later ones 1.4, and llama.cpp needed 2.0. I haven't measured 512 tokens with the other two models. For 2,048 tokens, Rowhide needs up to 0.5 GB more memory than for decode. After that, each 1,000 tokens need about 0.1 GB more with Qwen3-30B-A3B, and 0.03 GB with MiniCPM5. I haven't compared prompts of more than 2,048 tokens.
+With 512 tokens and half of the experts of MiniCPM5, the first prompt took 2.6 seconds and later ones 1.4, and llama.cpp needed 2.0. I haven't measured 512 tokens with the other two models, nor any prefill with 75%. For 2,048 tokens, Rowhide needs up to 0.5 GB more memory than for decode. After that, each 1,000 tokens need about 0.1 GB more with Qwen3-30B-A3B, and 0.03 GB with MiniCPM5. I haven't compared prompts of more than 2,048 tokens.
 
 ## How I measured
 
-For decode, both programs answered the same 12 questions, and wrote 128 tokens each time. Most of these belong to the model's thinking before the answer. For prefill, they got four texts: English, Japanese, C++ and Python. They took turns, and everything ran twice. In five cases, llama.cpp was 6 to 12% slower than the day before. I repeated these measurements, and the tables show the run in which it was faster there. (One of the repeated runs stopped early, when the charger came off. The tables don't use it.) In two of the five it stayed slower. In the other cases, the difference was below 5%. With llama.cpp's times of the day before, 3.1 times in the figure would be 3.0, and 2.8 times for LFM2.5 would be 2.7. The choice also helped Rowhide once: in the other run, its later prompts with LFM2.5 took 1.5 seconds with a part of the experts on the SSD, not 1.4. Both used the same files, and I had repaired the one of Qwen3-30B-A3B with `tidy` before. Both always took the most likely token, without speculative decoding. After a while they write different texts, probably because they round differently: on average, the first 68 to 88 of the 128 tokens were the same. Rowhide's times come from a test command of its own, those of llama.cpp are the ones that `llama-server` reports.
+For decode, both programs answered the same 12 questions, and wrote 128 tokens each time. Most of these belong to the model's thinking before the answer. For prefill, they got four texts: English, Japanese, C++ and Python. They took turns, and everything ran twice. Both used the same files, and I had repaired the one of Qwen3-30B-A3B with `tidy` before. Both always took the most likely token, without speculative decoding. After a while they write different texts, probably because they round differently: on average, the first 68 to 88 of the 128 tokens were the same. Rowhide's times come from a test command of its own, those of llama.cpp are the ones that `llama-server` reports.
+
+In five cases, llama.cpp was 6 to 12% slower than the day before, elsewhere less than 5%. I repeated the runs with these five, and the tables show the run in which it was faster there. Two of the five stayed slower. (One repeated run stopped early, when the charger came off. The tables don't use it.) With the times of the day before, the 2.7 to 3.1 times above would be 2.6 to 3.0. The choice also helped Rowhide a little with LFM2.5: in the other run, later prompts took 1.5 seconds instead of 1.4 with a part of the experts on the SSD, and 2.8 times would be 2.7.
 
 llama.cpp is b13728 from December 27, 2026, built from source (commit 3aac6b7). With experts on the SSD, it ran with `-cmoe --no-repack --no-warmup` and `--moe-cache-mib` set to the size of Rowhide's space for experts. I also tried other settings with Qwen3-30B-A3B. With less space for experts, llama.cpp was slower, so 45% was the best that I tried, even if 12.8 of 16&nbsp;GB may already be a bit much. Letting it use the copies that macOS keeps of files changed nothing, and with a fifth of the missing experts on the CPU, it was slower. (That was one run with four of the questions.) llama.cpp can also choose the size by itself (`--moe-cache-fit`). I haven't measured that.
 
@@ -146,7 +148,7 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 python3 bench/speed.py path/to/llama-server Qwen3-30B-A3B-Q4_K_M.gguf 0.45 0.25
 ```
 
-Every single time is in [bench](bench), and those of the runs that the tables don't show are in [bench/other-runs](bench/other-runs).
+Every single time behind the tables is in [bench](bench), and those of the runs that they don't use are in [bench/other-runs](bench/other-runs). The times of the day before are in commit 4171124.
 
 ## Does it calculate correctly?
 
