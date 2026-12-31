@@ -1,4 +1,5 @@
 // Compares the reader of GGUF files with facts about small files that it writes itself.
+#include <mach/mach.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -45,6 +46,30 @@ bool throws(const std::function<void()> &what) {
   return false;
 }
 
+int copied_pages() {
+  task_events_info_data_t about{};
+  mach_msg_type_number_t count = TASK_EVENTS_INFO_COUNT;
+  assert(task_info(mach_task_self(), TASK_EVENTS_INFO, reinterpret_cast<task_info_t>(&about), &count) == 0);
+  return about.cow_faults;
+}
+
+// Somebody writes another file over the model while it is open. The settings stay, and macOS must not copy the
+// old weights into memory first, as they can be larger than that. Here they have 16 MB, which are 1,024 pages.
+void test_overwritten(const std::string &path) {
+  bytes = "GGUF";
+  put<uint32_t>(3), put<uint64_t>(1), put<uint64_t>(1);
+  put_text("name"), put<uint32_t>(8), put_text("tiny");
+  put_text("w"), put<uint32_t>(2), put<uint64_t>(1 << 20), put<uint64_t>(4), put<uint32_t>(0), put<uint64_t>(0);
+  while (bytes.size() % 32 != 0) bytes += '\0';
+  std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  assert(truncate(path.c_str(), static_cast<off_t>(bytes.size()) + (16 << 20)) == 0);
+  const rowhide::Gguf file(path);
+  const int before = copied_pages();
+  std::ofstream(path, std::ios::binary) << "another";
+  assert(copied_pages() - before < 100);
+  assert(file.text("name") == "tiny" && file.tensor("w").bytes == 16 << 20);
+}
+
 }  // namespace
 
 int main() {
@@ -76,6 +101,7 @@ int main() {
   make(uint64_t{1} << 62);
   save(bytes.size());
   assert(throws([&] { rowhide::Gguf file(path); }));
+  test_overwritten(path);
   std::remove(path.c_str());
   std::puts("gguf: ok");
 }

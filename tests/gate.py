@@ -641,6 +641,14 @@ MUTANTS = [
         says=("does not begin where the one before it ends",),
     ),
     Mutant(
+        "a model that stays open as a copy of its own",
+        "munmap(head, size_), head_",
+        "mmap(head, size_, PROT_READ, MAP_PRIVATE | MAP_FIXED, open(path.c_str(), O_RDONLY), 0),"
+        " head_",
+        "gguf.cpp",
+        "build/test_gguf",
+    ),
+    Mutant(
         "too many threads",
         "static_cast<int>(step.threads) > step.kernel.most_threads",
         "false",
