@@ -47,7 +47,7 @@ SOURCE = ROOT / "src"
 REFERENCE = ROOT / "build" / "reference"
 TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.stat().st_size)
 
-# The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11.
+# The largest values of a good engine so far are 1.7e-10, 2.5e-8 and 6.5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 # But in real models, a few tokens make every tiny error grow. For these, the limit is SPREAD times
 # the error of the reference when something shakes all of its numbers as much as the engine does,
@@ -108,6 +108,13 @@ MUTANTS = [
         "scores that are rounded as roughly as a large bias",
         "numbers[i] -= most;",
         "numbers[i] -= 0 * most;",
+        "model.cpp",
+        "many",
+    ),
+    Mutant(
+        "scores that are rounded because of one large bias",
+        "return std::abs(rest) <= std::abs(each) &&",
+        "return",
         "model.cpp",
         "many",
     ),
@@ -523,6 +530,7 @@ MUTANTS = [
         "if (!bring(m, part)) submit(",
         "model.cpp",
         "guesses",
+        ("a step has to wait for the one before",),
     ),
     Mutant(
         "a guess that has begun is dropped",
@@ -802,6 +810,7 @@ MUTANTS = [
         "cores->wait(1);",
         "batch.cpp",
         "many",
+        NONE,
     ),
     Mutant(
         "old names of experts after an error",
@@ -1784,8 +1793,9 @@ def real_case(model: Path) -> Case:
 def tiny_cases(folder: Path) -> list[Case]:
     """All kinds of models, with random tokens. The numbers of the first do not lie in the file as
     usual. The second has more experts than the store has spare slots. In the third, no expert is
-    good for some of the tokens, and it cannot read many at once. The fourth is wider, and its
-    queries and keys are so small that the smallest numbers in a formula matter."""
+    good for some of the tokens, and it cannot read many at once. The fourth is wider, its queries
+    and keys are so small that the smallest numbers in a formula matter, and one of its layers uses
+    the same expert for all tokens, because of a large bias."""
     kinds = {
         "lfm2moe": tiny("lfm2moe", align=4096),
         "minicpm5_moe": tiny("minicpm5_moe", experts=160),
@@ -1798,6 +1808,7 @@ def tiny_cases(folder: Path) -> list[Case]:
     }
     for name in ("q", "k"):
         kinds["wide"] = kinds["wide"].matrix(f"blk.1.attn_{name}.weight", spread=0.003)
+    kinds["wide"] = kinds["wide"].matrix("blk.2.exp_probs_b.bias", spread=0, first=100000)
     for layer in (1, 2):
         router = f"blk.{layer}.ffn_gate_inp.weight"
         kinds["no good expert"] = kinds["no good expert"].matrix(router, mean=0.7)
@@ -1926,7 +1937,8 @@ def check(
 
 
 def check_writing(version: Version, case: Case, folder: Path) -> bool:
-    """Writes ahead of the CPU, then reads that one by one, then in another way with less memory."""
+    """Writes ahead of the CPU, then reads that one by one, then in another way with less memory.
+    Writes the same with experts on the SSD."""
     model, texts = case.model, [text[:60] for text in case.texts.values()]
     files = [folder / name for name in ("tokens", "scores", "trace")]
     write_lines(files[0], texts)

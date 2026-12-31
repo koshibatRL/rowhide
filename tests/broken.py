@@ -64,6 +64,7 @@ class Matrix:
     format: int
     mean: float = 0
     spread: float = 1
+    first: float | None = None  # of the numbers, if it is not like the others
     claimed: int | None = None  # the format that the file names, if it is not the true one
     start: int | None = None  # the same for the place of the numbers
 
@@ -157,7 +158,10 @@ def gguf(model: Model) -> bytes:
         head.append(text(m.name) + struct.pack(f"<I{len(m.shape)}Q", len(m.shape), *m.shape))
         start = at if m.start is None else m.start
         head.append(struct.pack("<IQ", m.format if m.claimed is None else m.claimed, start))
-        data.append(padded(numbers(m.name, m.shape, m.format, m.mean, m.spread), align))
+        values = numbers(m.name, m.shape, m.format, m.mean, m.spread)
+        if m.first is not None:
+            values = struct.pack("<f", m.first) + values[4:]
+        data.append(padded(values, align))
         at += len(data[-1])
     return padded(b"".join(head), align) + b"".join(data)
 
