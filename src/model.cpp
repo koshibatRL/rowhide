@@ -536,12 +536,15 @@ size_t rows_in_cache(int context) { return static_cast<size_t>((context + 31) / 
 
 namespace {
 // The router of some models adds numbers of about 200 to its scores, which are at most 1. Then 32 bits leave
-// little for the score, and experts that are almost equally good change their places. As only the differences
-// count, this takes away what the numbers have in common, unless that rounds one of them.
+// little for the score, and experts that are almost equally good can change their places. As only the
+// differences count, this takes away the largest number. It leaves all as they are if one of them would become
+// larger, so that it would leave less for the scores, or would have to be rounded.
 void without_common_part(float *numbers, size_t count) {
   const float most = *std::max_element(numbers, numbers + count);
   if (std::all_of(numbers, numbers + count, [&](float each) {
-        return static_cast<double>(each - most) == static_cast<double>(each) - static_cast<double>(most);
+        const float rest = each - most;
+        return std::abs(rest) <= std::abs(each) &&
+               static_cast<double>(rest) == static_cast<double>(each) - static_cast<double>(most);
       })) {
     for (size_t i = 0; i < count; i++) numbers[i] -= most;
   }
