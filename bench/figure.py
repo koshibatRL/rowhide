@@ -83,7 +83,7 @@ def figure(theme: str, narrow: bool) -> str:
     scale = max(max(row.speeds.values()) for row in all_rows)
     width, step = (360, 144) if narrow else (830, 84)
     first = 86
-    parts = [text(0, 16, "Tokens per second while writing an answer", "b")]
+    parts = [text(0, 16, "Decode, in tokens per second", "b")]
     parts.append(text(0, 36, "On a MacBook Pro with M2 Pro and 16 GB of memory", "dim"))
     line = 60  # the key of the squares
     parts.append(text(0, line, "Experts:", "dim"))
