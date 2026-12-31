@@ -134,8 +134,8 @@ struct Needs {
 };
 
 // What a model may use, so that enough is left for macOS and the other programs. On a Mac with 16 GB,
-// a token took as long as ever while 7.6 GB were left, and twice as long with 7.3 GB. How it is with
-// more or less memory than that is only a guess.
+// a token took as long as ever while 7.6 GB were left. On December 30, 2026 it took twice as long with
+// 7.3 GB, and a day later only with about 7.0. How it is with more or less memory is only a guess.
 double most_for_model() {
   uint64_t all = 0;
   size_t size = sizeof(all);

@@ -30,8 +30,9 @@ struct Place {
   size_t offset = 0;
 };
 
-// The driver of the GPU keeps memory for the registers of threads. In measurements on an M2 Pro it was
-// 0.1 to 0.3 GB more as soon as a kernel ran with more than half of most_threads in a threadgroup.
+// The driver of the GPU takes memory for itself. On an M2 Pro it took 0.2 GB more when attend_128 ran with
+// more than about half of most_threads in a threadgroup. Why, we do not know, and add_many, which runs
+// with all of them, made no difference. docs/log.md has the measurements.
 struct Kernel {
   int id = -1;
   int most_threads = 0;  // in a threadgroup

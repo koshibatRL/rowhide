@@ -184,6 +184,24 @@ void test_sizes_of_trials() {
     gpu.wait(trial);
     assert(counted[0] == (groups == 1 ? 4 : 1));
   }
+  // The same if they are mixed, in any direction and in two trials: none gets the number of another one.
+  constexpr uint32_t kGroups[][2] = {{3, 1}, {1, 1}, {1, 5}, {1, 1}, {2, 4}};
+  std::vector<Step> mixed;
+  for (const auto &[x, y] : kGroups) {
+    mixed.push_back(step_of(count, memory, 32));
+    mixed.back().set_numbers(static_cast<int>(mixed.size())), mixed.back().groups_x = x, mixed.back().groups_y = y;
+  }
+  for (const bool back : {false, true}) {
+    std::memset(memory.data, 0, 6 * sizeof(uint32_t));
+    gpu.submit(first), gpu.try_out(mixed);
+    const uint64_t trial = gpu.try_out(mixed);
+    if (back) assert(gpu.take_back() == 6);
+    gpu.wait(trial);
+    for (size_t i = 0; i < mixed.size(); i++) {
+      const uint32_t groups = kGroups[i][0] * kGroups[i][1];
+      assert(counted[i + 1] == (back && groups > 1 ? 0 : 2 * groups));
+    }
+  }
 }
 
 // More memory than one buffer can have. What the GPU writes to must be in one of the two only, or a
@@ -219,10 +237,10 @@ void test_two_buffers() {
 // While the GPU runs ahead without some experts, a token may leave anything in its row of the cache,
 // and then the same token comes once more. The rows after it have no meaning, either.
 void test_old_rows(int width) {
-  constexpr int kHeads = 4, kSharedBy = 2, kRows = 80;
+  constexpr int kHeads = 4, kSharedBy = 2, kRows = 100;
   const auto numbers = static_cast<size_t>(width);
   const size_t row = kHeads / kSharedBy * numbers;
-  constexpr int16_t kNsg = 16;
+  constexpr int16_t kNsg = 14;  // as in the model: 42 rows at a time
   Gpu gpu;
   // queries, keys, values, results and turns are floats, the cache are halves
   enum { Q, K, V, TO, TURNS, KEYS, VALUES, COUNT };
@@ -243,7 +261,7 @@ void test_old_rows(int width) {
   step.groups_x = kHeads / 2;
   step.threads = kNsg * 32;
   step.group_memory = static_cast<uint32_t>((4 * width + kNsg * 2 * (2 + width))) * sizeof(float);
-  for (const int at : {0, 1, 2, 3, 4, 5, 6, 7, 31, 62, 63, 64, 65}) {
+  for (const int at : {0, 1, 2, 3, 4, 5, 6, 7, 31, 40, 41, 42, 43, 64, 82, 83, 84, 85}) {
     std::vector<char> first;
     for (const float old : {0.0f, std::numeric_limits<float>::infinity(), std::nanf("")}) {
       std::mt19937_64 same(static_cast<uint64_t>(at));

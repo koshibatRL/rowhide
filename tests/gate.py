@@ -56,7 +56,7 @@ LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 SPREAD = 11 * 41
 MOST = 1e-5
 TALKS = 100  # conversations
-AROUND = (0, 32, 64, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
+AROUND = (0, 32, 42, 64, 84, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong
 KERNELS = ("shared.h", "kernels.metal", "batch.metal")  # one after the other
 PARTS = (1024, 513, 100, 7)  # tokens at once, at most 40 times and then the rest
 TINY_TEXTS = (3, 17, 40, 300, 2100)  # tokens; the engine makes room for as many
@@ -1647,6 +1647,21 @@ MUTANTS = [
         "steps on trial get the sizes of later ones",
         "return number % (kKept + 1) * kMostLoose * 3;",
         "return number % 4 * kMostLoose * 3;",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "a step with one threadgroup moves the numbers of the others",
+        "      } else {\n        [encoder dispatchThreadgroups:",
+        "      } else {\n        place_of_groups += loose ? 3 : 0;\n"
+        "        [encoder dispatchThreadgroups:",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "a step with one column of threadgroups always runs",
+        "if (loose && step.groups_x * step.groups_y > 1) {",
+        "if (loose && step.groups_x > 1) {",
         "gpu.mm",
         "build/test_gpu",
     ),
