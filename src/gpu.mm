@@ -286,16 +286,19 @@ uint64_t Gpu::submit(std::span<const Step> steps, bool loose) {
   return in.count;
 }
 
-void Gpu::take_back() {
+size_t Gpu::take_back() {
   Inside &in = *inside_;
   auto *const groups = static_cast<uint32_t *>(in.groups.contents);
+  size_t unfinished = 0;
   // From the end, so that no step runs without those before it.
   for (size_t back = 0; back < in.loose.size(); back++) {
     size_t &steps = in.loose[in.loose.size() - 1 - back];
+    if (steps > 0 && !done(in.count - back)) unfinished += steps;
     for (; steps > 0; steps--) {
       std::atomic_ref(groups[in.row(in.count - back) + 3 * (steps - 1)]).store(0, std::memory_order_release);
     }
   }
+  return unfinished;
 }
 
 void Gpu::wait(uint64_t number) {

@@ -83,9 +83,10 @@ class Gpu {
   uint64_t submit(std::span<const Step> steps) { return submit(steps, false); }
 
   // The same for steps that may turn out to be of no use. After take_back(), the GPU leaves out those
-  // that it has not begun, always the last ones, and goes on with what it gets next.
+  // that it has not begun, always the last ones, and goes on with what it gets next. Returns how many
+  // it had not finished.
   uint64_t try_out(std::span<const Step> steps) { return submit(steps, true); }
-  void take_back();
+  size_t take_back();
 
   // Until the GPU has finished. The CPU core stays awake, because the GPU is faster meanwhile.
   // Throws std::runtime_error if the GPU has failed, but may notice it only at the next call.

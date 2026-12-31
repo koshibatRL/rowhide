@@ -1426,7 +1426,8 @@ MUTANTS = [
         "",
         "batch.cpp",
         "lent",
-        NONE,
+        # Experts get the numbers of a text, or it gets theirs. Then the GPU may also never end.
+        (*NONE, "the engine hangs", "the GPU failed"),
     ),
     Mutant(
         "a text from the SSD goes into lent memory",
@@ -1591,6 +1592,48 @@ MUTANTS = [
         "for (const Work::Job &job : work_->urgent) bytes",
         "reader.cpp",
         "build/test_reader",
+    ),
+    Mutant(
+        "the model lets the GPU write a text through both buffers",
+        "text_start > 0 ? text_start : SIZE_MAX);",
+        "SIZE_MAX);",
+        "model.cpp",
+        "access",
+    ),
+    Mutant(
+        "steps on trial go on when the experts are there",
+        "  taken_back += gpu.take_back();\n",
+        "",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "the GPU runs ahead for the same layers again",
+        "next = std::max(which + 2, scouted);",
+        "next = which + 2;",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "guesses are read before the GPU has made them",
+        "if (!runs.empty() && gpu.done(runs.front().number)) {",
+        "if (!runs.empty()) {",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "the next layer is never guessed",
+        "if (which + 1 < meetings.size()) runs.push_back({ahead, which + 1});",
+        "",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "steps on trial get the sizes of later ones",
+        "return number % (kKept + 1) * kMostLoose * 3;",
+        "return number % 4 * kMostLoose * 3;",
+        "gpu.mm",
+        "build/test_gpu",
     ),
 ]
 
@@ -1872,16 +1915,19 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     # Does the GPU run ahead while it waits, and is that of any use? The numbers do not show it.
     less = engine(version, "--share", str(SHARE), "write", model, files[0], str(WRITTEN))
     rows = [json.loads(line) for line in less.splitlines()]
-    missing, guessed, right, ahead = (
-        sum(row[name] for row in rows) for name in ("missing", "guessed", "right", "ahead")
+    missing, guessed, right, ahead, back = (
+        sum(row[name] for row in rows) for name in ("missing", "guessed", "right", "ahead", "back")
     )
     if model.stem in ("no good expert", "qwen3", "llama"):  # no room for guesses, or no experts
         return True
-    good = guessed > missing / 10 and right > guessed / 2
+    good = guessed > missing / 4 and right > guessed / 2
     # The small one of this kind has experts in only two layers, so there is none to run ahead for.
     good = good and (ahead > total / 2 or model.stem == "minicpm5_moe")
+    # The one with ten layers has eight of them ahead for each token, most of them only once. And
+    # the experts often come before the end of what the GPU does meanwhile.
+    good = good and (ahead < 12 * total or case.real) and (back > 0 or ahead < 4 * total)
     print(f"    {missing} experts from the SSD, {guessed} of them guessed, {right} right,", end=" ")
-    print(f"{ahead} layers ahead:", end=" ")
+    print(f"{ahead} layers ahead, {back} steps taken back:", end=" ")
     print("ok" if good else "WRONG", flush=True)
     return good
 
@@ -2037,13 +2083,14 @@ def check_drawing(version: Version, case: Case, folder: Path) -> bool:
 
 
 def check_access(version: Version, case: Case, folder: Path) -> bool:
-    """Puts the weights into two buffers. Then lets Metal look at each access of the kernels, as the
-    GPU itself says nothing about a wrong one. That takes long, so only for small models."""
+    """Puts the weights into two buffers. The second one begins at different places, as a wrong use
+    of both shows only at some. Then lets Metal look at each access of the kernels, as the GPU
+    itself says nothing about a wrong one. That takes long, so only for small models."""
     texts = [text[:600] for text in case.texts.values() if len(text) > 1]
     tokens, places, *out = (folder / name for name in ("tokens", "places", "s", "t"))
     write_lines(tokens, texts)
     write_lines(places, [[len(text) - 1] for text in texts])
-    two = {"ROWHIDE_BUFFER": "0.7"}
+    two = [{"ROWHIDE_BUFFER": part} for part in ("0.57", "0.66", "0.73", "0.78", "0.88", "0.7")]
     watched = {"MTL_SHADER_VALIDATION": "1", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1"}
     watched |= {"MTL_DEBUG_LAYER": "1", "MTL_DEBUG_LAYER_ERROR_MODE": "nslog"}
     own = {"ROWHIDE_KERNELS": str(version.kernels)} if version.kernels else {}
@@ -2051,7 +2098,7 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
     some = ["--share", str(SHARE), "--context", "4000"]  # so that memory for the text is lent
     for how in (["--share", "1"], some, [*some, "--single"]):
         ends = []
-        for more in ({}, two, two | watched):
+        for more in ({}, *two, two[-1] | watched):
             command: list[str | Path] = [version.program, *how, "--cpu", str(CPU), "scores"]
             command += [case.model, tokens, *out, places]
             environment = own_environment() | own | more
@@ -2064,7 +2111,8 @@ def check_access(version: Version, case: Case, folder: Path) -> bool:
             if done.returncode != 0:
                 raise EngineError(done.stderr)
             ends.append([path.read_bytes() for path in out])
-        same = same and ends[0] == ends[1]  # Metal watches other kernels, which round differently
+        # Metal watches other kernels, which round differently.
+        same = same and all(each == ends[0] for each in ends[:-1])
         clean = clean and "GPU Validation Enabled" in done.stderr
         clean = clean and "Invalid" not in done.stderr and "missing" not in done.stderr
     print("    in two buffers:", "the same bits," if same else "OTHER NUMBERS,", end=" ")

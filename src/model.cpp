@@ -383,7 +383,7 @@ void Model::Inside::update_table(size_t which) {
 // Meanwhile the GPU runs ahead. What it calculates without the missing experts is wrong and will be
 // repeated, but almost right: enough to guess which experts the next layers will need, so that the
 // SSD can read them already. Processors do the same while they wait for memory (runahead execution).
-// It gets the next layer before it has finished the last one, so that it never waits. And at the next
+// It gets the next layer before it has finished the last one, so that there is no gap. And at the next
 // layer that lacks experts it goes on from where it was, though that is a little older then. It stops
 // while the SSD has much to read that nobody needs yet: a guess that begins late does not help, and a
 // wrong one costs the time of the SSD.
@@ -436,7 +436,7 @@ bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
       gpu.keep_awake();
     }
   }
-  gpu.take_back();
+  taken_back += gpu.take_back();
   if (!store.wait(static_cast<int>(which), 0)) throw std::runtime_error("cannot read an expert");
   gpu.wait(ahead);
 
@@ -921,5 +921,7 @@ Store::Counts Model::experts() const {
 }
 
 uint64_t Model::ran_ahead() const { return inside_->ran_ahead; }
+
+uint64_t Model::taken_back() const { return inside_->taken_back; }
 
 }  // namespace rowhide

@@ -30,6 +30,10 @@ using namespace metal;
 kernel void add_one(device uint *to [[buffer(1)]], uint i [[thread_position_in_grid]]) {
   to[i] += 1;
 }
+kernel void count_groups(constant int &step [[buffer(0)]], device atomic_uint *to [[buffer(1)]],
+                         uint i [[thread_index_in_threadgroup]]) {
+  if (i == 0) atomic_fetch_add_explicit(&to[step], 1, memory_order_relaxed);
+}
 // Shows whether the step before it has run. Takes a while.
 kernel void count_on(constant int &step [[buffer(0)]], device uint *to [[buffer(1)]],
                      uint i [[thread_position_in_grid]]) {
@@ -109,7 +113,7 @@ void test_trials() {
     }
     return all;
   };
-  gpu.take_back();  // nothing
+  assert(gpu.take_back() == 0);  // nothing
   int fewer = 0;
   for (int round = 0; round < 60; round++) {
     std::memset(memory.data, 0, memory.bytes);
@@ -137,6 +141,43 @@ void test_trials() {
   const uint64_t last = gpu.try_out(some(1, 100));
   gpu.take_back(), gpu.wait(last);
   assert(now[100] == 101);
+}
+
+// Many command buffers on trial, all of them there before the GPU begins the first. Each step has another
+// number of threadgroups, and keeps it.
+void test_sizes_of_trials() {
+  Gpu gpu;
+  const int source = gpu.add_library(kSource);
+  const Kernel slow = gpu.kernel("count_on", {}, source), count = gpu.kernel("count_groups", {}, source);
+  constexpr int kParts = 60, kSteps = 3, kAll = kParts * kSteps;
+  const Memory memory = gpu.allocate((kAll + 100) * sizeof(uint32_t));
+  std::memset(memory.data, 0, memory.bytes);
+  std::vector<Step> first;
+  for (int i = 0; i < 90; i++) {
+    first.push_back(step_of(slow, memory, 32));
+    first.back().set_numbers(kAll + 1 + i), first.back().waits = true;
+  }
+  const uint64_t before = gpu.submit(first);
+  uint64_t last = 0;
+  for (int part = 0; part < kParts; part++) {
+    std::vector<Step> some;
+    for (int i = part * kSteps; i < (part + 1) * kSteps; i++) {
+      some.push_back(step_of(count, memory, 32));
+      some.back().set_numbers(i), some.back().groups_x = static_cast<uint32_t>(i) + 1;
+    }
+    last = gpu.try_out(some);
+  }
+  const bool in_time = !gpu.done(before);
+  gpu.wait(last);
+  auto *const counted = reinterpret_cast<uint32_t *>(memory.data);
+  for (uint32_t i = 0; i < kAll; i++) assert(counted[i] == i + 1);
+  assert(in_time);
+  assert(gpu.take_back() == 0);  // all have finished
+  gpu.submit(first);
+  const uint64_t trial = gpu.try_out(std::vector(3, step_of(count, memory, 32)));
+  assert(gpu.take_back() == 3 && gpu.take_back() == 0);
+  gpu.wait(trial);
+  assert(counted[0] == 1);
 }
 
 // More memory than one buffer can have. What the GPU writes to must be in one of the two only, or a
@@ -225,6 +266,7 @@ void test_old_rows(int width) {
 int main() {
   test_order_and_limits();
   test_trials();
+  test_sizes_of_trials();
   test_two_buffers();
   test_old_rows(64), test_old_rows(128);
   std::printf("gpu: ok\n");

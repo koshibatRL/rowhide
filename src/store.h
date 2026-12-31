@@ -69,7 +69,7 @@ class Store {
   // Whether wait() would return at once.
   bool ready(int layer) const;
 
-  // The bytes of experts that nobody needs yet and that the SSD has not begun to read.
+  // The bytes that the SSD has not begun to read, of guesses and of experts that fill empty slots.
   size_t waiting() const;
 
   // Until all experts of the last take() of the layer are there, see Reader::wait. If one could
