@@ -68,6 +68,15 @@ If your SSD is nearly full, macOS may put such a file into many small gaps. Mine
 build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
 ```
 
+With a second SSD, Rowhide can read each expert from both at once. This writes a copy of the model there and compares it with the original. Then name the copy each time:
+
+```bash
+build/rowhide copy Qwen3-30B-A3B-Q4_K_M.gguf /Volumes/NAME
+build/rowhide --copy /Volumes/NAME/Qwen3-30B-A3B-Q4_K_M.gguf.copy ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+The answers stay the same. If you pull the second SSD out, Rowhide goes on with the first one.
+
 For a conversation, use `chat`. It reads one question per line and remembers the ones before:
 
 ```bash
