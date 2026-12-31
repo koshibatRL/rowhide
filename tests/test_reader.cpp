@@ -423,31 +423,6 @@ bool refuses(const std::string &name, Reader::Setup setup) {
   return false;
 }
 
-// Four threads could begin four pieces at once, but only two of them may take what is not urgent.
-// So the third and the fourth can still be dropped, and an urgent one does not have to wait.
-void test_patience() {
-  constexpr size_t kBytes = 11 * kMega;
-  for (int tries = 0; tries < 200; tries++) {
-    std::vector<char> room(4 * kBytes), more(1000);
-    std::vector<Pending> pending(4);
-    Pending urgent;
-    Reader reader(path, {4, 16 * kMega, 2});
-    for (size_t i = 0; i < 4; i++) reader.read({i * kBytes, kBytes, &room[i * kBytes]}, pending[i], false);
-    std::this_thread::sleep_for(std::chrono::microseconds(300));
-    reader.read({7, more.size(), more.data()}, urgent, true);
-    const bool good = Reader::wait(urgent, 0);
-    const bool fourth = reader.drop(pending[3]), third = reader.drop(pending[2]);
-    const bool begun = !reader.drop(pending[1]) && !reader.drop(pending[0]);
-    if (!begun || pending[0].left.load() == 0 || pending[1].left.load() == 0) continue;  // too early or late
-    assert(good && same(more.data(), 7, more.size()) && third && fourth);
-    for (size_t i = 0; i < 2; i++) {
-      assert(Reader::wait(pending[i], 0) && same(&room[i * kBytes], i * kBytes, kBytes));
-    }
-    return;
-  }
-  assert(false);
-}
-
 // Which SSD brings how much
 void test_dividing() {
   constexpr size_t kBytes = 5 * kMega;
@@ -572,6 +547,32 @@ bool soon(const std::function<bool()> &what) {
     std::this_thread::yield();
   }
   return true;
+}
+
+// Four threads could begin four pieces at once, but only two of them may take what is not urgent.
+// So the third and the fourth can still be dropped, and an urgent one does not have to wait.
+void test_patience() {
+  constexpr size_t kBytes = 8000;
+  std::vector<char> room(4 * kBytes), more(1000);
+  std::vector<Pending> pending(4);
+  Pending urgent;
+  Gate gate{number_of(path), 8 * kMega, 12 * kMega};
+  gates[0] = &gate;
+  Reader reader(path, {4, 65536, 2});
+  for (size_t i = 0; i < 4; i++) {
+    reader.read({(8 + i) * kMega, kBytes, &room[i * kBytes]}, pending[i], false);
+  }
+  assert(soon([&] { return gate.waiting >= 2; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  assert(gate.waiting == 2);
+  reader.read({7, more.size(), more.data()}, urgent, true);
+  assert(soon([&] { return urgent.left == 0; }) && same(more.data(), 7, more.size()));
+  assert(reader.drop(pending[3]) && reader.drop(pending[2]) && !reader.drop(pending[1]) && !reader.drop(pending[0]));
+  gate.closed = false;
+  for (size_t i = 0; i < 2; i++) {
+    assert(Reader::wait(pending[i], 0) && same(&room[i * kBytes], (8 + i) * kMega, kBytes));
+  }
+  gates[0] = nullptr;
 }
 
 // The reader goes away while the copy still brings something, and just then the copy gets lost. What has

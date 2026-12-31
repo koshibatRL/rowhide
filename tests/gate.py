@@ -523,6 +523,7 @@ MUTANTS = [
         "if (!bring(m, part)) submit(",
         "model.cpp",
         "guesses",
+        says=("a step has to wait for the one before",),
     ),
     Mutant(
         "a guess that has begun is dropped",
