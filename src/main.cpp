@@ -67,9 +67,9 @@ std::string print_answer(rowhide::Talk &talk, const std::vector<int> &tokens, in
   });
   std::printf("\n");
   std::fflush(stdout);
-  std::fprintf(stderr, "%s%d tokens known, %d read in %.0f ms; %d written, %.1f ms each\n",
-               done.ended ? "" : "stopped at the limit; ", done.kept, done.read, done.read_ms,
-               done.written, done.write_ms / std::max(1, done.written));
+  std::fprintf(stderr, "%s%d tokens known, %d read in %.0f ms; %d written, %.1f ms each (%.1f per second)\n",
+               done.ended ? "" : "stopped at the limit; ", done.kept, done.read, done.read_ms, done.written,
+               done.write_ms / std::max(1, done.written), 1e3 * done.written / std::max(1e-3, done.write_ms));
   talk.keep();
   return all;
 }
