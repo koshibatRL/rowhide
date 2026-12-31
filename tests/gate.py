@@ -50,10 +50,11 @@ TEXTS = sorted((ROOT / "tests" / "texts").glob("*.txt"), key=lambda path: path.s
 # The largest values of a good engine so far are 1.7e-10, 0 and 6.5e-11.
 LIMITS = {"error": 5e-10, "choice": 1e-6, "state": 1e-10}
 # But in real models, a few tokens make every tiny error grow. For these, the limit is SPREAD times
-# the error of the reference when something shakes all of its numbers a little, and at most MOST.
+# the error of the reference when something shakes all of its numbers as much as the engine does,
+# and at most MOST.
 # docs/log.md tells where the number comes from. Only one token of a text may be like that, and one
 # more for every 20 that are checked.
-SPREAD = 11 * 41
+SPREAD = 11
 MOST = 1e-5
 TALKS = 100  # conversations
 AROUND = (0, 32, 42, 64, 84, 128, 256, 512, 1024, 2048)  # positions where a kernel may go wrong

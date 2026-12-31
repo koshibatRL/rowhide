@@ -19,7 +19,8 @@
 //           what is more than rounding
 // A few tokens make every tiny error grow from layer to layer, in any calculation. To see how much,
 // it calculates a token again if one of its errors is above USUAL, kShakes times, and changes each
-// result at random by about as much as rounding every product and sum to 32 bits would. It prints
+// result at random, by kEngine times as much as rounding it to 32 bits would. Then the errors of
+// ordinary tokens are as large as those of the engine, see docs/log.md. It prints
 //   shaken_error, shaken_state   the errors of these, on average; 0 if there was no need
 #include <sys/mman.h>
 
@@ -47,6 +48,9 @@
 #endif
 
 namespace {
+
+constexpr size_t kShakes = 64;
+const double kEngine = std::sqrt(41);
 
 using rowhide::Format;
 using rowhide::Gguf;
@@ -142,9 +146,9 @@ class Reference {
 
   // The scores after the token at a position. If there is an exact verdict already, it shakes all
   // results, and the state is how wrong that would be for an engine, compared with the exact one.
-  Vector scores(size_t token, size_t at, Verdict &verdict, const Verdict *exact = nullptr) const {
+  Vector scores(size_t token, size_t at, Verdict &verdict, const Verdict *exact = nullptr, size_t shake = 0) const {
     exact_ = exact;
-    if (exact == nullptr) random_.seed(at), normal_.reset();  // so that the next shakes are always the same
+    random_.seed(at * kShakes + shake), normal_.reset();  // so that each shake is always the same
     Vector x = row(file_.tensor("token_embd.weight"), token);
     for (size_t l = 0; l < layers_; l++) {
       const std::string layer = "blk." + std::to_string(l) + ".";
@@ -200,7 +204,7 @@ class Reference {
   // The relative error of a number that is rounded to 32 bits, as if it were random. It is at most
   // 2^-24 and evenly spread, and the sum of many of them follows the normal distribution.
   static double rounding() {
-    return std::ldexp(1, -24) / std::sqrt(3) * normal_(random_);
+    return kEngine * std::ldexp(1, -24) / std::sqrt(3) * normal_(random_);
   }
   static double rounded(double x) { return exact_ ? x * (1 + rounding()) : x; }
 
@@ -430,7 +434,7 @@ int main(int argc, char **argv) try {
   const size_t words = theirs.size() / static_cast<size_t>(argc - 5);
 
   std::atomic<int> next{5}, failed{0};
-  std::mutex printing;
+  std::mutex printing, shaking;
   const auto work = [&] {
     for (int i = next++; i < argc; i = next++) try {
       const size_t at = std::stoul(argv[i]);
@@ -440,12 +444,20 @@ int main(int argc, char **argv) try {
       const double error = error_of(theirs.data() + static_cast<size_t>(i - 5) * words, ours);
       double shaken_error = 0, shaken_state = 0;
       if (!(error <= USUAL && verdict.state <= USUAL)) {
-        constexpr int kShakes = 8;
-        for (int s = 0; s < kShakes; s++) {
-          Reference::Verdict shaken;
-          shaken_error += error_of(reference.scores(tokens[at], at, shaken, &verdict).data(), ours) / kShakes;
-          shaken_state += shaken.state / kShakes;
-        }
+        const std::lock_guard one_at_a_time(shaking);
+        std::atomic<size_t> shakes{0};
+        std::mutex adding;
+        const auto shake = [&] {
+          for (size_t s = shakes++; s < kShakes; s = shakes++) {
+            Reference::Verdict shaken;
+            const Vector its = reference.scores(tokens[at], at, shaken, &verdict, s);
+            const std::lock_guard lock(adding);
+            shaken_error += error_of(its.data(), ours) / kShakes, shaken_state += shaken.state / kShakes;
+          }
+        };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; t++) threads.emplace_back(shake);
+        for (std::thread &thread : threads) thread.join();
       }
       const std::lock_guard lock(printing);
       std::printf("{\"at\": %zu, \"error\": %.3g, \"choice\": %.3g, \"state\": %.3g, "
