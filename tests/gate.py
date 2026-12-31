@@ -1280,6 +1280,7 @@ MUTANTS = [
         "place < second ? w + (long)place*UNIT",
         "true ? w + (long)place*UNIT",
         test="access",
+        says=NONE,
     ),
     Mutant(
         "the second buffer begins later",
