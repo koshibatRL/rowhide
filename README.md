@@ -154,11 +154,11 @@ Every single time behind the tables is in [bench](bench), and those of the runs 
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 261 of them into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 18 with MiniCPM5. At the other two, the best two tokens were almost tied in one of the programs.
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 261 of them into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B, at 19 with LFM2.5 and at 18 with MiniCPM5. At the other three, the best two tokens were almost tied in one of the programs.
 
 At a few tokens, the tiny differences that come from rounding grow from layer to layer. There, the tests allow a larger difference. One such token of Qwen3-30B-A3B failed all the same. I found no mistake in the engine, but I can't rule one out. I then made the limit wider, although I had decided before not to. The [log](docs/log.md) says why, and what a separate Claude agent found when it checked that.
 
-`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model. With my three, that took 26 to 125 minutes while other tests were running.
+`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model. With my three, that took 26 to 125 minutes while other tests were running. I did it with slightly older versions. For four texts, each read in three ways, this one gives the same results as those, to the last bit.
 
 ## More
 
