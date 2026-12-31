@@ -534,6 +534,20 @@ size_t work_for(const Shape &s, int context);
 size_t rows_in_cache(int context) { return static_cast<size_t>((context + 31) / 32 * 32); }
 }  // namespace
 
+namespace {
+// The router of some models adds numbers of about 200 to its scores, which are at most 1. Then 32 bits leave
+// little for the score, and experts that are almost equally good change their places. As only the differences
+// count, this takes away what the numbers have in common, unless that rounds one of them.
+void without_common_part(float *numbers, size_t count) {
+  const float most = *std::max_element(numbers, numbers + count);
+  if (std::all_of(numbers, numbers + count, [&](float each) {
+        return static_cast<double>(each - most) == static_cast<double>(each) - static_cast<double>(most);
+      })) {
+    for (size_t i = 0; i < count; i++) numbers[i] -= most;
+  }
+}
+}  // namespace
+
 Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), file(f) {
   // As in the file, the place of a tensor may be anywhere in a block, so that the SSD can write
   // into it directly. Neighbors in the file stay neighbors, and are read in one piece.
@@ -627,6 +641,12 @@ Weights::Weights(Gpu &g, const Gguf &f, double share, int context) : gpu(g), fil
     throw;
   }
   if (!Reader::wait(pending, 0)) throw std::runtime_error("cannot read " + file.path());
+  for (int l = shape.dense_layers; !shape.softmax && l < shape.layers; l++) {
+    const Tensor &bias = file.tensor("blk." + std::to_string(l) + ".exp_probs_b.bias");
+    if (bias.format != Format::kF32 || bias.bytes == 0) continue;  // the model will complain about it
+    without_common_part(reinterpret_cast<float *>(memory.data + places_.at(bias.name)),
+                        static_cast<size_t>(bias.bytes) / sizeof(float));
+  }
   if (!layers.empty()) {
     store = std::make_unique<Store>(*reader, layers, setup, memory.data + store_start);
     store->fill();

@@ -259,7 +259,8 @@ def tiny(
         parts: list[tuple[str, tuple[int, ...]]] = [("", ())]
         if has_experts and (number > 0 or kind == "qwen3moe"):
             router = Matrix(layer + "ffn_gate_inp.weight", (width, experts), F32, 0, 0.06)
-            bias = Matrix(layer + "exp_probs_b.bias", (experts,), F32, 0, 0.02)
+            # That of MiniCPM5 is about 200. Even larger ones show better what rounding does.
+            bias = Matrix(layer + "exp_probs_b.bias", (experts,), F32, 3000 if minicpm else 0, 0.02)
             matrices += [router, bias] if lfm or minicpm else [router]
             parts = [("_exps", (experts,))] + ([("_shexp", ())] if minicpm else [])
         for end, copies in parts:

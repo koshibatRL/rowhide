@@ -104,6 +104,13 @@ MUTANTS = [
     Mutant("all experts alike", "weight[c]*scale}", "args.scale/args.chosen}"),
     Mutant("one expert missing", "i < n_chosen*n", "i < (n_chosen - 1)*n"),
     Mutant("no bias", ": left[i] + 1/(1 + exp(-p[i]))", ": 1/(1 + exp(-p[i]))"),
+    Mutant(
+        "scores that are rounded as roughly as a large bias",
+        "numbers[i] -= most;",
+        "numbers[i] -= 0 * most;",
+        "model.cpp",
+        "many",
+    ),
     Mutant("SiLU without its gate", "/(1 + exp(-sums[0][i]))", ""),
     Mutant("a wrong rotation", "turns[args.at*(D/2) + n]", "turns[args.at*(D/2) + (n ^ 1)]"),
     Mutant("the key is not kept", "[lane] = new_k;", "[lane] = 0;"),
@@ -1860,9 +1867,10 @@ def positions(length: int, everything: bool) -> list[int]:
     return sorted(at for at in near if 0 <= at < length)
 
 
-def grows(row: dict[str, float], what: str) -> bool:
-    """Whether an error above the limit is no more than what the token makes of tiny ones."""
-    return row[what] <= min(SPREAD * row.get(f"shaken_{what}", 0), MOST)
+def growth(row: dict[str, float], what: str) -> float:
+    """How many times as large an error is as those that the token makes of tiny ones."""
+    shaken = row.get(f"shaken_{what}", 0)
+    return row[what] / shaken if shaken > 0 else math.inf
 
 
 def check(
@@ -1880,6 +1888,7 @@ def check(
         files[2].write_bytes(ours[1])
         worst = dict.fromkeys(LIMITS, 0.0)
         count = rough = 0
+        most = 0.0
         with subprocess.Popen(
             [REFERENCE, model, *files, *map(str, wanted)], stdout=subprocess.PIPE, text=True
         ) as program:
@@ -1889,7 +1898,10 @@ def check(
                 count += 1
                 worst = {what: max(value, row[what]) for what, value in worst.items()}
                 over = [what for what, limit in LIMITS.items() if not row[what] <= limit]
-                good = not over or (case.real and all(grows(row, what) for what in over))
+                most = max([most, *(growth(row, what) for what in over)])
+                good = not over or (
+                    case.real and most <= SPREAD and all(row[what] <= MOST for what in over)
+                )
                 rough += bool(over)
                 good = good and rough <= 1 + len(wanted) // 20
                 if not good:
@@ -1900,7 +1912,11 @@ def check(
             f"    {name}, {'one by one' if single else f'many at once, {cpu:.0%} by the CPU'}:",
             f"{count} of {len(text)} checked,",
             ", ".join(f"{what} {value:.1e}" for what, value in worst.items()),
-            *([f"({rough} of them where errors grow)"] if rough and good else []),
+            *(
+                [f"({rough} of them where errors grow, up to {most:.1f} times)"]
+                if rough and good
+                else []
+            ),
             "ok" if good else "WRONG",
             flush=True,
         )
@@ -1919,6 +1935,15 @@ def check_writing(version: Version, case: Case, folder: Path) -> bool:
     written = [json.loads(line)["tokens"] for line in out.splitlines()]
     longer = [text + more for text, more in together(texts, written)]
     ends = [path.read_bytes() for path in files[1:]]
+    # Does it write the same if experts have to come from the SSD?
+    how = ["--single", "--share", str(SHARE)]
+    out = engine(version, *how, "write", model, files[0], str(WRITTEN), *files[1:])
+    good = [json.loads(line)["tokens"] for line in out.splitlines()] == written
+    good = good and [path.read_bytes() for path in files[1:]] == ends
+    print(f"    {SHARE:.0%} of the experts in memory, writes:", end=" ")
+    print("the same tokens and bits ok" if good else "OTHER ONES WRONG", flush=True)
+    if not good:
+        return False
     first = run(version, model, longer, folder)
     best = 0
     for text, more, (raw, _) in together(texts, written, first):
@@ -2275,6 +2300,11 @@ def main() -> int:
         else:
             missed = []
             mutants = [m for m in MUTANTS if options.only in m.name or options.only in m.file]
+            # A test that complains about the engine as it is would seem to notice everything.
+            for mutant in {each.test: each for each in mutants}.values():
+                print(f"== {mutant.test}, nothing broken", flush=True)
+                if is_noticed(replace(mutant, new=mutant.old, says=("",)), cases, folder):
+                    raise RuntimeError(f"no use as a test: {mutant.test}")
             for mutant in mutants:
                 print(f"== {mutant.name}", flush=True)
                 if not is_noticed(mutant, cases, folder):
