@@ -3,10 +3,10 @@
     python3 tests/gate.py [--all | --mutants [--only PART_OF_A_NAME]] [MODEL.gguf ...]
 
 Without models, it makes tiny ones with random weights, which takes seconds. A real model takes
-about half an hour, and shows errors that only large sums have. The engine reads texts one token at
-a time, and then again with many at once. For some of the tokens (with --all, for each), a slow
-program in double precision checks the result, see tests/reference.cpp. Then the engine goes on
-writing. It passes if
+half an hour to two hours, and shows errors that only large sums have. The engine reads texts one
+token at a time, and then again with many at once. For some of the tokens (with --all, for each), a
+slow program in double precision checks the result, see tests/reference.cpp. Then the engine goes
+on writing. It passes if
   - the errors of the scores and of what it keeps for later tokens are below LIMITS, except for a
     few tokens of real models, see SPREAD,
   - it never leaves an expert out that is better than a chosen one by more than the limit,
