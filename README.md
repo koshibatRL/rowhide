@@ -95,6 +95,7 @@ Rowhide always picks the most likely token, unless you set a `--temperature`. In
 - **Decode gets slower after a long text.** With MiniCPM5 and all experts in memory, a new token takes about 11 ms after a short text, but 15 ms after 8,000 tokens. llama.cpp slows down as well there, from 15 to 21 ms. (One or two runs each, with an older version, so they don't quite fit the figure.)
 - **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so. At temperature 0, it accepts top-p, because there it changes nothing.
 - **One answer at a time.** Other requests wait.
+- **It doesn't notice when a model changes.** It reads experts from the file all the time, so don't write over a model while Rowhide uses it.
 - **One Mac tested,** an M2 Pro with 16 GB.
 
 ## All the numbers
