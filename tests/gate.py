@@ -632,6 +632,20 @@ MUTANTS = [
         "build/test_gpu",
     ),
     Mutant(
+        "a step with one threadgroup can be taken back, too",
+        "loose && step.groups_x * step.groups_y > 1",
+        "loose",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
+        "a step with a few threadgroups always runs, too",
+        "loose && step.groups_x * step.groups_y > 1",
+        "loose && step.groups_x * step.groups_y > 2",
+        "gpu.mm",
+        "build/test_gpu",
+    ),
+    Mutant(
         "numbers that are none",
         "std::isfinite(x)",
         "std::isfinite(x) || true",

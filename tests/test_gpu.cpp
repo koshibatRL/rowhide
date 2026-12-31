@@ -110,6 +110,7 @@ void test_trials() {
     for (int i = from; i < from + steps; i++) {
       all.push_back(step_of(count, memory, 32));
       all.back().set_numbers(i), all.back().waits = true;
+      all.back().groups_x = 2;  // the second one changes nothing
     }
     return all;
   };
@@ -173,11 +174,16 @@ void test_sizes_of_trials() {
   for (uint32_t i = 0; i < kAll; i++) assert(counted[i] == i + 1);
   assert(in_time);
   assert(gpu.take_back() == 0);  // all have finished
-  gpu.submit(first);
-  const uint64_t trial = gpu.try_out(std::vector(3, step_of(count, memory, 32)));
-  assert(gpu.take_back() == 3 && gpu.take_back() == 0);
-  gpu.wait(trial);
-  assert(counted[0] == 1);
+  // Only a step with a single threadgroup runs even if it is taken back.
+  Step step = step_of(count, memory, 32);
+  for (const uint32_t groups : {2u, 1u}) {
+    gpu.submit(first);
+    step.groups_x = groups;
+    const uint64_t trial = gpu.try_out(std::vector(3, step));
+    assert(gpu.take_back() == (groups == 1 ? 0 : 3) && gpu.take_back() == 0);
+    gpu.wait(trial);
+    assert(counted[0] == (groups == 1 ? 4 : 1));
+  }
 }
 
 // More memory than one buffer can have. What the GPU writes to must be in one of the two only, or a

@@ -85,10 +85,10 @@ class Gpu {
   uint64_t submit(std::span<const Step> steps) { return submit(steps, false); }
 
   // The same for steps that may turn out to be of no use. After take_back(), the GPU leaves out those
-  // that it has not begun, always the last ones, and goes on with what it gets next. Returns how many
-  // it had not finished. A step with a single threadgroup always runs: nothing is won without it, and
-  // for each kernel with steps to be left out the driver keeps memory as for many threadgroups. So such
-  // a step may only write what the next steps write again.
+  // that it has not begun, always the last ones, and goes on with what it gets next. But a step with a
+  // single threadgroup always runs: nothing is won without it, and for each kernel with steps to be left
+  // out the driver keeps memory as for many threadgroups. So such a step may only write what later steps
+  // write again. Returns how many of the others it had not finished.
   uint64_t try_out(std::span<const Step> steps) { return submit(steps, true); }
   size_t take_back();
 
