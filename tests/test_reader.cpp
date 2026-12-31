@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <csignal>
@@ -221,8 +222,8 @@ void test_many_callers() {
 // Keeps the only thread busy while others queue up. Says whether that was long enough.
 class Blocker {
  public:
-  explicit Blocker(Reader &reader) : room_(5 * kMega) {
-    reader.read({7, room_.size(), room_.data()}, pending_, false);
+  explicit Blocker(Reader &reader, bool urgent = false) : room_(5 * kMega) {
+    reader.read({7, room_.size(), room_.data()}, pending_, urgent);
     while (reader.bytes_read() == 0) std::this_thread::yield();
   }
   bool busy() const { return pending_.left == 1; }
@@ -233,6 +234,36 @@ class Blocker {
   std::vector<char> room_;
   Pending pending_;
 };
+
+void test_waiting() {
+  constexpr size_t kBytes = 30000;
+  for (int attempt = 0;; attempt++) {
+    assert(attempt < 20);
+    std::array<std::vector<char>, 3> rooms;
+    Reader reader(path, {1, 8192});
+    Blocker blocker(reader, true);
+    std::array<Pending, 3> pending;
+    const size_t before = reader.waiting();
+    for (size_t i = 0; i < rooms.size(); i++) {
+      rooms[i].resize(kBytes);
+      reader.read({i * kBytes, kBytes, rooms[i].data()}, pending[i], false);
+    }
+    const size_t all = reader.waiting();
+    reader.hurry(rooms[1].data());
+    const size_t after_hurry = reader.waiting();
+    const bool dropped = reader.drop(pending[2]);
+    const size_t after_drop = reader.waiting();
+    if (!blocker.busy()) continue;  // too late to say anything
+    assert(before == 0 && all == 3 * kBytes && after_hurry == 2 * kBytes);
+    assert(dropped && after_drop == kBytes);
+    assert(blocker.wait() && Reader::wait(pending[0], 0) && Reader::wait(pending[1], 0));
+    assert(reader.waiting() == 0);
+    break;
+  }
+  Reader reader(path, {1, 8192});
+  Blocker blocker(reader);  // not urgent, and a thread has begun it
+  assert(reader.waiting() < 5 * kMega && blocker.wait() && reader.waiting() == 0);
+}
 
 // Two pieces for the same bytes of memory show which one came last.
 void test_overtaking() {
@@ -402,6 +433,7 @@ int main() {
   test_end_of_file();
   test_shorter_than_it_was();
   test_many_callers();
+  test_waiting();
   test_overtaking();
   test_dropping();
   test_dropping_what_has_begun();

@@ -1571,6 +1571,27 @@ MUTANTS = [
         "guesses",
         ("the store has no layer",),
     ),
+    Mutant(
+        "the GPU runs ahead only while the SSD has much to read",
+        "store.waiting() < kMostWaiting",
+        "store.waiting() >= kMostWaiting",
+        "model.cpp",
+        "writing",
+    ),
+    Mutant(
+        "a piece waits as a whole until its last part has begun",
+        "bytes += job.piece.bytes - job.given;",
+        "bytes += job.piece.bytes;",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "urgent pieces count as those that can wait",
+        "for (const Work::Job &job : work_->later) bytes",
+        "for (const Work::Job &job : work_->urgent) bytes",
+        "reader.cpp",
+        "build/test_reader",
+    ),
 ]
 
 

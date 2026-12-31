@@ -226,6 +226,13 @@ bool Reader::drop(Pending &pending) {
   return true;
 }
 
+size_t Reader::waiting() const {
+  const std::lock_guard lock(work_->mutex);
+  size_t bytes = 0;
+  for (const Work::Job &job : work_->later) bytes += job.piece.bytes - job.given;
+  return bytes;
+}
+
 bool Reader::wait(Pending &pending, int spin_us) {
   const auto left = [&] { return pending.left.load(std::memory_order_acquire) > 0; };
   const auto start = std::chrono::steady_clock::now();

@@ -384,9 +384,11 @@ void Model::Inside::update_table(size_t which) {
 // repeated, but almost right: enough to guess which experts the next layers will need, so that the
 // SSD can read them already. Processors do the same while they wait for memory (runahead execution).
 // It gets the next layer before it has finished the last one, so that it never waits. And at the next
-// layer that lacks experts it goes on from where it was, though that is a little older then.
+// layer that lacks experts it goes on from where it was, though that is a little older then. It stops
+// while the SSD has much to read that nobody needs yet: a guess that begins late does not help, and a
+// wrong one costs the time of the SSD.
 bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
-  constexpr size_t kLayersAhead = 12, kAtOnce = 2;
+  constexpr size_t kLayersAhead = 12, kAtOnce = 2, kMostWaiting = 12'000'000;
   Store &store = *weights.store;
   const Meeting &meeting = meetings[which];
   const auto chosen_ones = [&](size_t layer) {
@@ -423,7 +425,7 @@ bool Model::Inside::bring(size_t which, std::vector<Step> &again) {
       runs.pop_front();
       store.prepare(static_cast<int>(layer), chosen_ones(layer));
       scouted = std::max(scouted, layer + 1);
-    } else if (runs.size() < kAtOnce && next < end) {
+    } else if (runs.size() < kAtOnce && next < end && store.waiting() < kMostWaiting) {
       const size_t from = meetings[next - 1].after, to = meetings[next].after;
       update_table(next);
       last = gpu.try_out(std::span(plan).subspan(from, to - from));

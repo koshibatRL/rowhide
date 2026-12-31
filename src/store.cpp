@@ -767,6 +767,8 @@ size_t Store::first_lent(Part part) const {
   return first;
 }
 
+size_t Store::waiting() const { return work_->reader.waiting(); }
+
 Store::Part Store::spare_part() const { return work_->spare_part; }
 
 Store::Counts Store::counts() const { return work_->counts; }

@@ -45,6 +45,9 @@ class Reader {
   // Says whether it did. Then nothing is left, and nobody writes into the memory any more.
   bool drop(Pending &pending);
 
+  // The bytes that no thread has asked the SSD for yet, of all pieces that are not urgent.
+  size_t waiting() const;
+
   // Waits until none is left, without sleeping for the first spin_us. Returns false if one failed.
   static bool wait(Pending &pending, int spin_us);
 
