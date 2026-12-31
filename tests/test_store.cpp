@@ -1420,6 +1420,8 @@ void test_lending_corners() {
     std::vector<Names> uses(kExperts);
     uses[random() % 4] = {0};
     store.expect(0);
+    // Without a pause, the sweep begins before a thread has begun to read into a spare slot.
+    for (volatile int wait = i * 10; wait > 0;) wait = wait - 1;
     store.begin(0, 1, uses);
     for (int each = 0; each < kExperts; each++) {
       if (uses[static_cast<size_t>(each)].empty()) continue;

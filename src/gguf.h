@@ -56,8 +56,7 @@ class Gguf {
   int64_t integer_at(uint32_t kind, size_t at) const;
 
   std::string path_;
-  std::vector<char> own_;       // the head of the file, without the weights; views point into it
-  const char *head_ = nullptr;
+  std::vector<char> head_;  // of the file, without the weights; views point into it
   size_t size_ = 0;
   std::unordered_map<std::string, Value> settings_;
   std::vector<Tensor> tensors_;

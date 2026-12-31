@@ -1,14 +1,11 @@
 #include "gguf.h"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+
+#include "file.h"
 
 namespace rowhide {
 namespace {
@@ -27,32 +24,45 @@ size_t bytes_of(uint32_t kind) {
   }
 }
 
-// Walks through the head of the file and never beyond the end.
+// Walks through the head of the file, never beyond the end, and reads it into memory on the way. A view of a
+// text is good until the next step.
+//
+// The file is not mapped. If somebody empties a mapped file, a private mapping makes macOS copy all of it into
+// memory first, and with a shared one, the next look at it ends the program.
 class Cursor {
  public:
-  Cursor(const char *head, size_t size) : head_(head), size_(size) {}
+  Cursor(const File &file, std::vector<char> &head) : file_(file), head_(head) {}
 
   size_t skip(size_t bytes) {
-    if (bytes > size_ - at_) throw std::runtime_error("the file ends too early");
-    const size_t was = at_;
+    constexpr size_t kAtFirst = 1 << 20, kMost = 1 << 28;
+    if (bytes > file_.size() - at_) throw std::runtime_error("the file ends too early");
+    const size_t was = at_, had = head_.size();
     at_ += bytes;
+    if (at_ > kMost) throw std::runtime_error("more than 256 MB of settings");
+    if (at_ > had) {
+      head_.resize(std::min<size_t>(std::max({at_, 2 * had, kAtFirst}), file_.size()));
+      file_.read(head_.data() + had, head_.size() - had, had);
+    }
     return was;
   }
   template <typename T>
   T take() {
     T found;
-    std::memcpy(&found, head_ + skip(sizeof(T)), sizeof(T));
+    const size_t at = skip(sizeof(T));
+    std::memcpy(&found, head_.data() + at, sizeof(T));
     return found;
   }
   std::string_view text() {
     const auto length = take<uint64_t>();
-    return {head_ + skip(length), length};
+    const size_t at = skip(length);
+    return {head_.data() + at, length};
   }
   size_t at() const { return at_; }
 
  private:
-  const char *head_;
-  size_t size_, at_ = 0;
+  const File &file_;
+  std::vector<char> &head_;
+  size_t at_ = 0;
 };
 
 }  // namespace
@@ -75,20 +85,10 @@ size_t row_bytes(Format format, int64_t weights) {
 }
 
 Gguf::Gguf(const std::string &path) : path_(path) {
-  const int file = open(path.c_str(), O_RDONLY);
-  if (file < 0) throw std::runtime_error("cannot open " + path);
-  struct stat about {};
-  void *head = MAP_FAILED;
-  if (fstat(file, &about) == 0 && about.st_size > 0) {
-    size_ = static_cast<size_t>(about.st_size);
-    // Not MAP_PRIVATE: when somebody empties such a file, macOS first copies all of it into memory.
-    head = mmap(nullptr, size_, PROT_READ, MAP_SHARED, file, 0);
-  }
-  close(file);
-  if (head == MAP_FAILED) throw std::runtime_error("cannot read " + path);
-  head_ = static_cast<const char *>(head);
+  const File file(path, O_RDONLY);
+  size_ = file.size();
   try {
-    Cursor cursor(head_, size_);
+    Cursor cursor(file, head_);
     if (cursor.take<uint32_t>() != 0x46554747) throw std::runtime_error("not a GGUF file");
     if (const auto version = cursor.take<uint32_t>(); version != 2 && version != 3) {
       throw std::runtime_error("an unknown version of GGUF");
@@ -160,12 +160,10 @@ Gguf::Gguf(const std::string &path) : path_(path) {
       at = (tensor->offset + tensor->bytes + align - 1) / align * align;
     }
     if (!sorted.empty() && size_ > at) throw std::runtime_error("there is more after the tensors");
-    own_.assign(head_, head_ + cursor.at());
+    head_.resize(cursor.at()), head_.shrink_to_fit();
   } catch (const std::exception &error) {
-    munmap(head, size_);
     throw std::runtime_error(path + ": " + error.what());
   }
-  munmap(head, size_), head_ = own_.data();
 }
 
 const Tensor *Gguf::find(const std::string &name) const {
@@ -195,7 +193,7 @@ const Gguf::Value &Gguf::value(const std::string &key) const {
 
 int64_t Gguf::integer_at(uint32_t kind, size_t at) const {
   const auto as = [&](auto example) {
-    std::memcpy(&example, head_ + at, sizeof(example));
+    std::memcpy(&example, head_.data() + at, sizeof(example));
     return static_cast<int64_t>(example);
   };
   switch (kind) {
@@ -220,12 +218,12 @@ double Gguf::real(const std::string &key) const {
   const Value &found = value(key);
   if (found.kind == kFloat) {
     float number;
-    std::memcpy(&number, head_ + found.at, sizeof(number));
+    std::memcpy(&number, head_.data() + found.at, sizeof(number));
     return static_cast<double>(number);
   }
   if (found.kind == kDouble) {
     double number;
-    std::memcpy(&number, head_ + found.at, sizeof(number));
+    std::memcpy(&number, head_.data() + found.at, sizeof(number));
     return number;
   }
   return static_cast<double>(integer_at(found.kind, found.at));
@@ -235,8 +233,8 @@ std::string_view Gguf::text(const std::string &key) const {
   const Value &found = value(key);
   if (found.kind != kText) throw std::runtime_error(path_ + ": " + key + " is not a text");
   uint64_t length;
-  std::memcpy(&length, head_ + found.at, sizeof(length));
-  return {head_ + found.at + sizeof(length), length};
+  std::memcpy(&length, head_.data() + found.at, sizeof(length));
+  return {head_.data() + found.at + sizeof(length), length};
 }
 
 std::vector<int64_t> Gguf::integers(const std::string &key) const {
@@ -259,8 +257,8 @@ std::vector<std::string_view> Gguf::texts(const std::string &key) const {
   size_t at = found.at;
   for (uint64_t i = 0; i < found.count; i++) {
     uint64_t length;
-    std::memcpy(&length, head_ + at, sizeof(length));
-    all.emplace_back(head_ + at + sizeof(length), length);
+    std::memcpy(&length, head_.data() + at, sizeof(length));
+    all.emplace_back(head_.data() + at + sizeof(length), length);
     at += sizeof(length) + length;
   }
   return all;

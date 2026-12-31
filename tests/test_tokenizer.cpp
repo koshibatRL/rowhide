@@ -1,5 +1,6 @@
 // Compares the tokenizer with tokens that llama.cpp b13728 gave for the same texts.
 // Usage: test_tokenizer [LFM2.5-8B-A1B MiniCPM5-15B-A2.5B Qwen3-30B-A3B], all as GGUF files.
+#include <malloc/malloc.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +22,15 @@
 #include "unicode.h"
 
 using namespace std::string_view_literals;
+
+// What is freed loses its bytes at once, so nothing can go on using it by luck.
+void operator delete(void *memory) noexcept {
+  if (memory == nullptr) return;
+  volatile char *const bytes = static_cast<char *>(memory);  // or the compiler leaves the loop out
+  for (size_t i = 0, count = malloc_size(memory); i < count; i++) bytes[i] = 0x5a;
+  std::free(memory);
+}
+void operator delete(void *memory, size_t) noexcept { operator delete(memory); }
 
 namespace {
 

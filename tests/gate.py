@@ -642,12 +642,21 @@ MUTANTS = [
     ),
     Mutant(
         "a model that stays open as a copy of its own",
-        "munmap(head, size_), head_",
-        "mmap(head, size_, PROT_READ, MAP_PRIVATE | MAP_FIXED, open(path.c_str(), O_RDONLY), 0),"
-        " head_",
+        "Gguf::Gguf(const std::string &path) : path_(path) {",
+        'extern "C" void *mmap(void *, size_t, int, int, int, off_t);\n'
+        "Gguf::Gguf(const std::string &path) : path_(path) {\n"
+        "  mmap(nullptr, 1 << 24, 1, 2, open(path.c_str(), O_RDONLY), 0);",  # private, to read
         "gguf.cpp",
         "build/test_gguf",
     ),
+    Mutant(
+        "long settings begin again and again",
+        "head_.size() - had, had);",
+        "head_.size() - had, 0);",
+        "gguf.cpp",
+        "build/test_gguf",
+    ),
+    Mutant("settings of any size", "at_ > kMost", "false", "gguf.cpp", "build/test_gguf"),
     Mutant(
         "too many threads",
         "static_cast<int>(step.threads) > step.kernel.most_threads",
