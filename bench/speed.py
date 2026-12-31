@@ -7,11 +7,12 @@ do not stop at the end of an answer. They take turns, in a random order, and all
 With --read, it is the time until the first token of an answer that counts: both read the first
 TOKENS tokens of each file in long/, all at once. For llama.cpp that is not the default, but it was
 the fastest way in trials. In the second round, another text comes first.
-With a share below 1, only that share of the experts fits into memory, and llama.cpp gets the same
-number of bytes for its cache of experts (--moe-cache-mib). Neither of them may use the copies of
-the file that macOS keeps in memory, because then the SSD would not matter. LLAMA_SERVER is the
-program llama-server of llama.cpp b13728. Leave the computer alone while this runs, and connect its
-charger.
+With a share below 1, only that share of the experts fits into memory. llama.cpp gets as many bytes
+for its cache of experts (--moe-cache-mib) as Rowhide sets aside for them. While Rowhide writes, it
+also puts experts into memory that it otherwise needs for reading, which is not counted. Neither of
+them may use the copies of the file that macOS keeps in memory, because then the SSD would not
+matter. LLAMA_SERVER is the program llama-server of llama.cpp b13728. Leave the computer alone while
+this runs, and connect its charger.
 """
 
 from __future__ import annotations

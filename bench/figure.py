@@ -16,17 +16,18 @@ COLORS = {  # text, less important text, llama.cpp, Rowhide
     "light": ("#1f2328", "#59636e", "#818b98", "#0969da"),
     "dark": ("#f0f6fc", "#9198a1", "#656c76", "#4493f8"),
 }
-SHOWN = (  # model, share of the experts in memory, title, what that share is
-    ("Qwen3-30B-A3B", "0.45", "Qwen3-30B-A3B, an 18.6 GB file", "45% of the experts"),
-    ("MiniCPM5-15B-A2.5B", "0.5", "MiniCPM5-15B-A2.5B, a 9.1 GB file", "Half of the experts"),
-    ("MiniCPM5-15B-A2.5B", "1.0", "MiniCPM5-15B-A2.5B, a 9.1 GB file", "All experts"),
+SHOWN = (  # model, share of the experts in memory, size of the file, what that share is
+    ("Qwen3-30B-A3B", "0.45", "18.6 GB file", "45% of the experts"),
+    ("MiniCPM5-15B-A2.5B", "0.5", "9.1 GB file", "50% of the experts"),
+    ("MiniCPM5-15B-A2.5B", "1.0", "9.1 GB file", "All experts"),
 )
 COLUMNS, TILE, STEP = 20, 11, 14  # of the squares that stand for the experts
 BAR = 20
 
 
 class Row(NamedTuple):
-    title: str
+    model: str
+    file: str
     what: str
     share: float
     speeds: dict[str, float]  # tokens per second
@@ -34,13 +35,13 @@ class Row(NamedTuple):
 
 def rows() -> list[Row]:
     found = []
-    for model, share, title, what in SHOWN:
+    for model, share, file, what in SHOWN:
         answers = json.loads((HERE / f"{model}-Q4_K_M.json").read_text())["shares"][share]
         speeds = {}
         for name in ("llama.cpp", "rowhide"):
             times = [a["ms"] for a in answers if a["program"] == name]
             speeds[name] = 1e3 * len(times) / sum(times)
-        found.append(Row(title, what, float(share), speeds))
+        found.append(Row(model, file, what, float(share), speeds))
     return found
 
 
@@ -94,9 +95,9 @@ def figure(theme: str, narrow: bool) -> str:
         times = f"{row.speeds['rowhide'] / row.speeds['llama.cpp']:.1f}×"
         parts += [
             f'<path d="M0 {y - 10.5:g}H{width}" class="rule"/>',
-            text(0, y + 15, row.title, "b"),
+            text(0, y + 15, f'{row.model}<tspan class="file">, {row.file}</tspan>', "b"),
             squares(0, y + 46, row.share),
-            text(0, y + 35, f"{row.what} in memory", "dim"),
+            text(0, y + 35, f"{row.what} in memory"),
             text(width, y + (98 if narrow else 31), times, "times", end=True),
             text(width, y + (116 if narrow else 49), "as fast", "dim", end=True),
             bars(0, y + 74, row, 180, scale) if narrow else bars(330, y + 10, row, 320, scale),
@@ -104,7 +105,7 @@ def figure(theme: str, narrow: bool) -> str:
     height = first + len(all_rows) * step - (12 if narrow else 14)
     style = (
         f"text{{font:14px {FONT};fill:{ink}}}text.b{{font-weight:600}}text.dim{{fill:{dim}}}"
-        f"text.times{{font-size:22px;font-weight:600}}.in{{fill:{dim}}}"
+        f".file{{font-weight:400;fill:{dim}}}text.times{{font-size:22px;font-weight:600}}.in{{fill:{dim}}}"
         f".out{{fill:none;stroke:{dim};stroke-opacity:.7}}.l{{fill:{gray}}}.r{{fill:{blue}}}"
         f".rule{{stroke:{dim};stroke-opacity:.25}}"
     )
