@@ -91,7 +91,7 @@ Rowhide always picks the most likely token, unless you set a `--temperature`. In
 ## What it can't do yet
 
 - **Only three models tested:** LFM2.5-8B-A1B, [MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) and [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF), all as Q4_K_M files. Others of the same three kinds may work, but I haven't tried any. There's code for Qwen3 and Llama models without experts, but I've only tried it with tiny ones made of random numbers, and Llama's chat format is still missing.
-- **It can't use all of the memory.** With 16 GB, 48% of the experts of Qwen3-30B-A3B is the most that works well. Above that, macOS had too little memory left, and a token took about twice as long: with 50% on one day, and with 51% on the next. Rowhide never chooses more than 48% by itself, and less for long conversations. I don't know how that is on Macs with more memory.
+- **It can't use all of the memory.** With 16 GB, 48% of the experts of Qwen3-30B-A3B is the most that worked well on both days I tried. With more, macOS can run out of memory, and a token then took about twice as long: from 50% on one day, and from 51% on the next, with a newer version. Rowhide never chooses more than 48% by itself, and less for long conversations. I don't know how that is on Macs with more memory.
 - **Decode gets slower after a long text.** With MiniCPM5 and all experts in memory, a new token takes about 11 ms after a short text, but 15 ms after 8,000 tokens. llama.cpp slows down as well there, from 15 to 21 ms. (These are from a separate trial with a slightly older version, one or two runs each. That's why they don't quite fit the figure.)
 - **Only a part of the API:** no tools, no JSON output, no images, no top-p. The server refuses these and says so. At temperature 0, it accepts top-p, because there it changes nothing.
 - **One answer at a time.** Other requests wait.
@@ -148,13 +148,17 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 python3 bench/speed.py path/to/llama-server Qwen3-30B-A3B-Q4_K_M.gguf 0.45 0.25
 ```
 
+The tables are from commit d47c934. Since then I have changed the attention, so that the GPU driver takes 0.1 to 0.2 GB less for itself, and corrected how the experts of MiniCPM5 are chosen. In smaller trials, a token took between 2% less and 1% more time after the first change, but I haven't measured the tables again.
+
 Every single time behind the tables is in [bench](bench), and those of the runs that they don't use are in [bench/other-runs](bench/other-runs). The times of the day before are in commit 4171124.
 
 ## Does it calculate correctly?
 
-A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 254 of them into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 19 with MiniCPM5. At the other one, the best two tokens of llama.cpp were almost tied (8.2% and 8.0%).
+A slow second program, also mine, calculates the same model in double precision, and the tests compare the two for some of the tokens, one token at a time. The results also have to be identical to the last bit, whether the experts are on the SSD or in memory. To see if the tests notice mistakes, I put 260 of them into the engine, one at a time. Some got through at first, and I changed the tests until they found each of them. In case I misread how the models work, I also compared the most likely next token with that of llama.cpp, at 20 places for each model. It was the same at all 20 with Qwen3-30B-A3B and LFM2.5, and at 18 with MiniCPM5. At one of the other two, the best two tokens were almost tied in llama.cpp, with 8.2% and 8.0%. At the other they were tied in Rowhide, with 22.2% each, while llama.cpp gave them 22.2% and 19.2%.
 
-`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model. With my three, that took 18 to 49 minutes.
+At a few tokens, the tiny differences that come from rounding grow from layer to layer. There, the tests allow a larger difference, and I made it larger once more after the correct engine had failed at such a token. The [log](docs/log.md) says why, and what an audit of that found.
+
+`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model. With my three, that took 26 to 125 minutes while other tests were running.
 
 ## More
 
