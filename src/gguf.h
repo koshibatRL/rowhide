@@ -28,7 +28,6 @@ struct Tensor {
 class Gguf {
  public:
   explicit Gguf(const std::string &path);  // throws std::runtime_error
-  ~Gguf();
   Gguf(const Gguf &) = delete;
   Gguf &operator=(const Gguf &) = delete;
 
@@ -57,7 +56,8 @@ class Gguf {
   int64_t integer_at(uint32_t kind, size_t at) const;
 
   std::string path_;
-  const char *head_ = nullptr;  // the file in the memory; views point into it
+  std::vector<char> own_;       // the head of the file, without the weights; views point into it
+  const char *head_ = nullptr;
   size_t size_ = 0;
   std::unordered_map<std::string, Value> settings_;
   std::vector<Tensor> tensors_;

@@ -113,7 +113,7 @@ class Reference {
   explicit Reference(const std::string &path) : file_(path) {
     const int fd = open(path.c_str(), O_RDONLY);
     for (const Tensor &t : file_.tensors()) size_ = std::max(size_, t.offset + t.bytes);
-    data_ = static_cast<const uint8_t *>(mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0));
+    data_ = static_cast<const uint8_t *>(mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0));
     close(fd);
     if (data_ == MAP_FAILED) throw std::runtime_error("cannot map the file");
     kind_ = std::string(file_.text("general.architecture"));

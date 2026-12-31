@@ -81,7 +81,8 @@ Gguf::Gguf(const std::string &path) : path_(path) {
   void *head = MAP_FAILED;
   if (fstat(file, &about) == 0 && about.st_size > 0) {
     size_ = static_cast<size_t>(about.st_size);
-    head = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, file, 0);
+    // Not MAP_PRIVATE: when somebody empties such a file, macOS first copies all of it into memory.
+    head = mmap(nullptr, size_, PROT_READ, MAP_SHARED, file, 0);
   }
   close(file);
   if (head == MAP_FAILED) throw std::runtime_error("cannot read " + path);
@@ -159,13 +160,13 @@ Gguf::Gguf(const std::string &path) : path_(path) {
       at = (tensor->offset + tensor->bytes + align - 1) / align * align;
     }
     if (!sorted.empty() && size_ > at) throw std::runtime_error("there is more after the tensors");
+    own_.assign(head_, head_ + cursor.at());
   } catch (const std::exception &error) {
-    munmap(const_cast<char *>(head_), size_);
+    munmap(head, size_);
     throw std::runtime_error(path + ": " + error.what());
   }
+  munmap(head, size_), head_ = own_.data();
 }
-
-Gguf::~Gguf() { munmap(const_cast<char *>(head_), size_); }
 
 const Tensor *Gguf::find(const std::string &name) const {
   const auto found = places_.find(name);
