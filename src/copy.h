@@ -16,7 +16,8 @@ namespace rowhide {
 bool write_copy(const Gguf &file, const std::string &path, double share,
                 const std::function<bool(double)> &progress = {});
 
-// Throws std::runtime_error if the file is no complete copy of this model.
+// Throws std::runtime_error if the file is no complete copy of a model with this name, these settings, and
+// the same weights wherever it looks: at least once in 8 MB. Who changes a model has to make a new copy.
 Copy find_copy(const Gguf &file, const std::string &path);
 
 }  // namespace rowhide

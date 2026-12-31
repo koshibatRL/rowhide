@@ -26,6 +26,7 @@ import fcntl
 import json
 import math
 import random
+import re
 import signal
 import string
 import struct
@@ -570,7 +571,13 @@ def ask(command: list[str | Path]) -> Answer:
     """Runs the engine. The time that it waits for another program's model does not count."""
     while True:
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=SECONDS)
+            done = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,  # else chat would wait for a question
+                capture_output=True,
+                text=True,
+                timeout=SECONDS,
+            )
             return Answer(done.returncode, done.stdout, done.stderr)
         except subprocess.TimeoutExpired as late:
             if b"waiting until another program" not in (late.stderr or b""):
@@ -724,6 +731,7 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         (["--copy", "", "write", path, tokens, "5"], "--copy needs a file"),
         (["--copy", folder / "none", "write", path, tokens, "5"], "cannot open"),
         (["--copy", path, "write", path, tokens, "5"], "is no complete copy"),
+        (["--share", "0.5", "copy", path, folder / "other"], "comes last"),
     ]
     for command, reason in commands:
         answer = ask([ENGINE, *command])
@@ -736,6 +744,34 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
     )
     if closed.returncode == 0:
         yield "tokens, with a closed output", "ends as if all were well"
+
+
+def copies(folder: Path) -> Iterator[tuple[str, str]]:
+    """Whether ask, chat and serve get a part of the model from its copy. The answers are the same,
+    so only what they say while they load shows that. gate.py looks at the numbers."""
+    path, second = folder / "twice.gguf", folder / "second"
+    path.write_bytes(gguf(tiny("lfm2moe")))
+    second.mkdir()
+    made = ask([ENGINE, "copy", path, second])
+    copy = second / "twice.gguf.copy"
+    if made.code != 0 or "is complete" not in made.out or not copy.exists():
+        yield "copy into a folder", f"has code {made.code} and says {(made.out + made.error)!r}"
+        return
+    if "lies on the same SSD" not in made.out:
+        yield "a copy next to the model", f"is right for {made.out!r}"
+    alone = ask([ENGINE, "ask", path, "ab(c", str(ANSWER)])
+    commands: list[list[str | Path]] = [["ask", path, "ab(c", str(ANSWER)], ["chat", path]]
+    for command in commands:
+        both = ask([ENGINE, "--copy", copy, *command])
+        brought = re.search(r"(\d+)% of what was loaded came from the copy", both.error)
+        if both.code != 0 or not brought or not 20 <= int(brought[1]) <= 80:
+            yield f"{command[0]} with a copy", f"has code {both.code} and says {both.error!r}"
+        if command[0] == "ask" and (alone.code != 0 or both.out != alone.out):
+            yield "ask with a copy", f"answers {both.out!r}, and not {alone.out!r}"
+    copy.write_bytes(copy.read_bytes()[:-1])
+    said = ask([ENGINE, "--copy", copy, "chat", path])
+    if said.code != 1 or "is damaged" not in said.error:
+        yield "chat with a damaged copy", f"has code {said.code} and says {said.error!r}"
 
 
 def half_tidy(folder: Path) -> Iterator[tuple[str, str]]:
@@ -867,7 +903,7 @@ def main() -> int:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
         others = [
             each
-            for find in (wrong_commands, half_tidy, wrong_shares, lost_ends)
+            for find in (wrong_commands, copies, half_tidy, wrong_shares, lost_ends)
             if some in find.__name__
             for each in find(folder)
         ]

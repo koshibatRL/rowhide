@@ -34,7 +34,7 @@ constexpr uint64_t kBlock = 4096;
 std::string folder = temporary("test_copy");
 std::string at(const char *name) { return folder + "/" + name; }
 void remove_all() {
-  for (const char *name : {"model", "other", "copy", "half"}) unlink(at(name).c_str());
+  for (const char *name : {"model", "other", "copy", "half", "other.tidy"}) unlink(at(name).c_str());
   rmdir(folder.c_str());
 }
 
@@ -165,10 +165,31 @@ void test_refusals(const Gguf &file) {
     assert(!rowhide::write_copy(file, at("other"), 1, [&](double part) { return part < stop; }));
     assert(!there("other"));
   }
-  assert(!refusal([&] {
-    rowhide::write_copy(file, at("other"), 1, [](double) -> bool { throw std::runtime_error("no"); });
-  }).empty());
+  // While it writes and compares, something happens after this part of the work.
+  const auto after = [&](double part, const std::function<void()> &what) {
+    bool done = false;
+    return refusal([&] {
+      rowhide::write_copy(file, at("other"), 1, [&](double now) {
+        if (now >= part && !done) what(), done = true;
+        return true;
+      });
+      assert(done);
+    });
+  };
+  assert(says(after(0, [] { throw std::runtime_error("no"); }), "no") && !there("other"));
+  const std::string model = all_of(at("model"));
+  assert(says(after(0.5, [&] {  // the SSD keeps something else than it got
+    const int its = open(at("other").c_str(), O_WRONLY);
+    assert(pwrite(its, "wrong", 5, 2'000'000) == 5 && fsync(its) == 0 && close(its) == 0);
+  }), "does not give back"));
   assert(!there("other"));
+  assert(says(after(0.5, [&] { save(at("model"), model); }), "has changed meanwhile") && !there("other"));
+  // Whoever finds it before the end, for example because the power has gone, must not take it for complete.
+  for (const double part : {0.5, 1.0}) {
+    std::string said;
+    assert(after(part, [&] { said = refusal([&] { rowhide::find_copy(file, at("other")); }); }).empty());
+    assert(says(said, "is no complete copy") && unlink(at("other").c_str()) == 0);
+  }
 }
 
 // What is not a complete copy of this model must not be used.
@@ -216,6 +237,20 @@ void test_other_files(const Gguf &file, const std::string &model) {
   }
   save(at("model"), model);
   assert(refusal([&] { rowhide::find_copy(Gguf(at("model")), at("copy")); }).empty());
+
+  // A gap: anywhere, if it has a part in 50 of the copy, and at the end already if it has one block
+  const std::string whole = all_of(at("copy"));
+  const size_t head = 4096, gap = (whole.size() - head) / 50;
+  for (size_t from = head; from + gap <= whole.size(); from += gap / 2) {
+    its = whole, std::fill_n(its.begin() + static_cast<std::ptrdiff_t>(from), gap, '\0');
+    assert(says(refused(its), "has other weights"));
+  }
+  its = whole, std::fill(its.end() - 4096, its.end(), '\0');
+  assert(says(refused(its), "has other weights"));
+  // rowhide tidy moves the parts of any file. If it was stopped, one of them may be missing.
+  assert(refused(whole).empty());
+  save(at("other.tidy"), "");
+  assert(says(refused(whole), "is not whole") && unlink(at("other.tidy").c_str()) == 0);
 }
 
 }  // namespace

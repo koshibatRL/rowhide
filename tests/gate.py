@@ -1780,10 +1780,69 @@ MUTANTS = [
     ),
     Mutant(
         "looks only at the first weights",
-        "const uint64_t from = bytes / kSamples * sample - before;",
-        "const uint64_t from = 0;",
+        "check(run, sample - before);",
+        "check(run, 0);",
         "copy.cpp",
         "build/test_copy",
+    ),
+    Mutant(
+        "looks at too few of the weights",
+        "constexpr uint64_t kSamples = 64;",
+        "constexpr uint64_t kSamples = 20;",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "does not look at the last weights",
+        "  check(found.runs.back(), found.runs.back().bytes - 1);\n",
+        "",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a copy that lacks a part because of tidy",
+        'if (is_half_tidy(path)) throw wrong("is not whole',
+        'if (false) throw wrong("is not whole',
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a copy that the SSD has changed",
+        "} else if (!same(model, copy, run, at, part, room.get())) {",
+        "} else if (false) {",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "a copy of two versions of a model",
+        'throw std::runtime_error("the model has changed meanwhile");',
+        "",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "says too early that the copy is complete",
+        "  uint64_t bytes = 0, done = 0;\n",
+        "  uint64_t bytes = 0, done = 0;\n"
+        "  copy.write(reinterpret_cast<const char *>(runs.data()),"
+        " runs.size() * sizeof(Copy::Run), sizeof(Head));\n"
+        "  copy.write(reinterpret_cast<const char *>(&head), sizeof(Head), 0);\n",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "nobody can read a piece, without a word",
+        "    if (!good) job->pending",
+        "    if (!good && &drive == &drives[0]) job->pending",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "a question without the copy",
+        "rowhide::Weights weights(gpu, file, share, size, copy);",
+        "rowhide::Weights weights(gpu, file, share, size);",
+        "main.cpp",
+        "broken copies",
     ),
     Mutant(
         "a copy that has become shorter",

@@ -511,6 +511,24 @@ void test_losing_the_copy() {
   close(file), unlink(copy.path.c_str());
 }
 
+// Neither the file nor the copy can be read any more. This must not look like success.
+void test_losing_both() {
+  Copy both = {temporary("test_reader"), {{0, kMega, 0}}};
+  std::string file = temporary("test_reader");
+  const int first = mkstemp(file.data()), second = mkstemp(both.path.data());
+  for (const int each : {first, second}) assert(ftruncate(each, kMega) == 0);
+  std::vector<char> room(kMega);
+  Reader reader(file, {2, 65536, 1, 10000, SIZE_MAX}, &both);
+  Pending good, bad;
+  reader.read({0, kMega, room.data()}, good, true);
+  assert(Reader::wait(good, 0));
+  for (const int each : {first, second}) assert(ftruncate(each, 0) == 0 && close(each) == 0);
+  reader.divide(1);  // then only the threads of the copy have to do with it
+  reader.read({0, kMega, room.data()}, bad, true);
+  assert(!Reader::wait(bad, 0));
+  unlink(file.c_str()), unlink(both.path.c_str());
+}
+
 bool refuses_copy(Copy::Run run, const std::string &name = whole.path) {
   const Copy copy{name, {{0, 100, 0}, run}};
   try {
@@ -596,6 +614,7 @@ int main() {
   test_dividing();
   test_balance();
   test_losing_the_copy();
+  test_losing_both();
   assert(refuses(path + ".not", {}) && refuses("/tmp", {}));
   assert(refuses(path, {0, kMega}) && refuses(path, {1, 0}) && refuses(path, {1, ~size_t{0}}));
   assert(!refuses_copy({4097, 10, 1}) && refuses_copy({4097, 10, 2}) && refuses_copy({99, 10, 99}));

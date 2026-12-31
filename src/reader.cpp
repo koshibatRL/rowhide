@@ -243,6 +243,8 @@ Reader::Work::~Work() {
   for (Drive &drive : drives) drive.wake.notify_all();
   for (Drive &drive : drives) {
     for (std::thread &thread : drive.threads) thread.join();
+  }
+  for (const Drive &drive : drives) {  // now that nobody reads: those of the copy may need the file, too
     if (drive.file >= 0) close(drive.file);
   }
 }
@@ -322,7 +324,7 @@ void Reader::hurry(const char *to) {
     });
     if (job == drive.later.end()) continue;
     drive.urgent.splice(drive.urgent.end(), drive.later, job);
-    drive.wake.notify_one();
+    for (Work::Drive &each : work_->drives) each.wake.notify_one();  // the other one may be able to help
   }
 }
 

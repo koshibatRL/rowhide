@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -281,28 +282,48 @@ void put_together(const std::string &path) {
   }
 }
 
-void copy_model(const Gguf &file, std::string path, double share) {
+// Whether macOS gives both files the same disk, such as disk3 for /dev/disk3s5. Two of its disks may still be
+// parts of one SSD, if somebody has divided it that way.
+bool on_same_disk(const std::string &one, const std::string &two) {
+  const auto disk_of = [](const std::string &path) {
+    struct statfs about {};
+    if (statfs(path.c_str(), &about) != 0) return path;
+    const std::string name = about.f_mntfromname;
+    const size_t number = name.rfind("disk");
+    return number == std::string::npos ? name : name.substr(0, name.find('s', number + 4));
+  };
+  return disk_of(one) == disk_of(two);
+}
+
+void say_what_copy_brought(const rowhide::Weights &weights) {
+  const uint64_t all = weights.reader->bytes_read(), its = weights.reader->bytes_of_copy();
+  std::fprintf(stderr, "%.0f%% of what was loaded came from the copy\n",
+               100 * static_cast<double>(its) / static_cast<double>(std::max<uint64_t>(all, 1)));
+}
+
+// Returns whether the copy is complete.
+bool copy_model(const Gguf &file, std::string path, double share) {
   struct stat about {};
   if (stat(path.c_str(), &about) == 0 && S_ISDIR(about.st_mode)) {  // for example /Volumes/Fast
     path += "/" + file.path().substr(file.path().rfind('/') + 1) + ".copy";
   }
   const bool seen = isatty(STDERR_FILENO) != 0;
-  std::signal(SIGINT, [](int) { stopped = 1; });
+  for (const int signal : {SIGINT, SIGTERM, SIGHUP}) std::signal(signal, [](int) { stopped = 1; });
   const bool done = rowhide::write_copy(file, path, share, [&](double part) {
     if (seen && stopped == 0) std::fprintf(stderr, "\r%3.0f%%", part * 100);
     return stopped == 0;
   });
   if (seen) std::fprintf(stderr, "\r    \r");
   if (!done) {
-    std::printf("Stopped. There is no copy.\n");
-    return;
+    std::fprintf(stderr, "Stopped. There is no copy.\n");
+    return false;
   }
   std::printf("%s is complete. This uses it: rowhide --copy \"%s\" chat \"%s\"\n", path.c_str(), path.c_str(),
               file.path().c_str());
-  struct stat model {};
-  if (stat(file.path().c_str(), &model) == 0 && stat(path.c_str(), &about) == 0 && model.st_dev == about.st_dev) {
-    std::printf("But it lies on the same SSD as the model, and only a second SSD makes the model faster.\n");
+  if (on_same_disk(file.path(), path)) {
+    std::printf("But it lies on the same SSD as the model, and only a second SSD can help.\n");
   }
+  return true;
 }
 
 int run(int argc, char **argv) {
@@ -370,12 +391,15 @@ int run(int argc, char **argv) {
   if (what == "copy") {
     const double wanted = argc == 5 ? number(argv[4]) : 1;
     if (!(wanted > 0 && wanted <= 1)) throw std::runtime_error("SHARE is a number above 0 and up to 1");
-    copy_model(file, argv[3], wanted);
-    return 0;
+    if (options.share > 0) throw std::runtime_error("the share of a copy comes last: copy MODEL FILE SHARE");
+    return copy_model(file, argv[3], wanted) ? 0 : 1;
   }
   std::optional<rowhide::Copy> second;
   if (!options.copy.empty()) second = rowhide::find_copy(file, options.copy);
   const rowhide::Copy *const copy = second ? &*second : nullptr;
+  if (copy != nullptr && on_same_disk(file.path(), copy->path)) {
+    std::fprintf(stderr, "the copy lies on the same SSD as the model, so it does not help\n");
+  }
   if (what == "tokens") {
     std::ifstream in(argv[3], std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -409,6 +433,7 @@ int run(int argc, char **argv) {
     warn_of_pieces(file, share);
     const std::string mark = rowhide::mark_of_file(file.path());
     rowhide::Weights weights(gpu, file, share, size, copy);
+    if (copy != nullptr) say_what_copy_brought(weights);
     weights.cpu = options.cpu;
     Model model(weights, size);
     model.choose_by(options.sampling);

@@ -30,7 +30,7 @@ $(OUT)/reference: tests/reference.cpp $(OUT)/gguf.o
 
 # each test needs only the parts that it tests
 $(OUT)/test_pieces: $(OUT)/pieces.o
-$(OUT)/test_copy: $(OUT)/copy.o $(OUT)/reader.o $(OUT)/gguf.o
+$(OUT)/test_copy: $(OUT)/copy.o $(OUT)/pieces.o $(OUT)/reader.o $(OUT)/gguf.o
 $(OUT)/test_json: $(OUT)/json.o
 $(OUT)/test_gguf: $(OUT)/gguf.o
 $(OUT)/test_tokenizer: $(OUT)/tokenizer.o $(OUT)/unicode.o $(OUT)/gguf.o

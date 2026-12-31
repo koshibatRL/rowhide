@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "file.h"
+#include "pieces.h"
 
 namespace rowhide {
 namespace {
@@ -21,7 +22,7 @@ namespace {
 constexpr size_t kBlock = 4096, kPart = 8 << 20;
 constexpr uint64_t kLeast = 1 << 30;  // bytes that stay free on the SSD
 constexpr uint64_t kMost = 1 << 24;   // runs
-constexpr uint64_t kSamples = 64;     // blocks that show whether a copy belongs to the model
+constexpr uint64_t kSamples = 64;     // blocks, at least, that show whether a copy belongs to the model
 constexpr char kKind[8] = {'R', 'o', 'w', 'h', 'C', 'o', 'p', '1'};
 
 // The copy begins with this and the runs. It gets there last, so what is not complete has none.
@@ -155,10 +156,14 @@ bool write_copy(const Gguf &file, const std::string &path, double share,
 Copy find_copy(const Gguf &file, const std::string &path) {
   const File model(file.path(), O_RDONLY), copy(path, O_RDONLY);
   const auto wrong = [&](const std::string &what) { return std::runtime_error(path + " " + what); };
+  const auto check_pieces = [&] {  // tidy moves the parts of any file, and one of them may be missing
+    if (is_half_tidy(path)) throw wrong("is not whole: rowhide tidy is not done with it, or was stopped");
+  };
+  check_pieces();
   Head head{};
   if (copy.size() >= sizeof(Head)) copy.read(reinterpret_cast<char *>(&head), sizeof(Head), 0);
   if (std::memcmp(head.kind, kKind, sizeof(kKind)) != 0) {
-    throw wrong("is no complete copy; rowhide copy makes one");
+    throw wrong("is no complete copy. If rowhide copy was stopped, delete this file and start it again");
   }
   if (head.all != copy.size() || head.runs == 0 || head.runs > kMost ||
       head.runs * sizeof(Copy::Run) > copy.size() - sizeof(Head)) {
@@ -170,19 +175,25 @@ Copy find_copy(const Gguf &file, const std::string &path) {
   Head right = head;
   sign(right, found.runs, model, start_of(file));
   if (right.sum != head.sum) throw wrong("is the copy of another model, or damaged");
-  // Models with the same settings and other weights differ everywhere.
+  // To compare all would take as long as to read the model. So this sees another model, and any gap of 8 MB,
+  // but not every change that is smaller, for example of a single expert.
   uint64_t bytes = 0;
   for (const Copy::Run &run : found.runs) bytes += run.bytes;
+  const uint64_t step = std::min<uint64_t>(bytes / kSamples + 1, kPart);
   const Bytes room = make_bytes(2 * kPart);
+  const auto check = [&](const Copy::Run &run, uint64_t from) {
+    const uint64_t front = (run.offset + from) % kBlock;  // whole blocks do not go through the page cache
+    from -= std::min(front, from);
+    const size_t part = static_cast<size_t>(std::min<uint64_t>(kBlock, run.bytes - from));
+    if (!same(model, copy, run, from, part, room.get())) throw wrong("has other weights than the model");
+  };
   uint64_t before = 0, sample = 0;
   for (const Copy::Run &run : found.runs) {
-    for (; sample < kSamples && bytes / kSamples * sample < before + run.bytes; sample++) {
-      const uint64_t from = bytes / kSamples * sample - before;
-      const size_t part = static_cast<size_t>(std::min<uint64_t>(kBlock, run.bytes - from));
-      if (!same(model, copy, run, from, part, room.get())) throw wrong("has other weights than the model");
-    }
+    for (; sample < before + run.bytes; sample += step) check(run, sample - before);
     before += run.bytes;
   }
+  check(found.runs.back(), found.runs.back().bytes - 1);
+  check_pieces();  // it may have begun meanwhile
   return found;
 }
 
