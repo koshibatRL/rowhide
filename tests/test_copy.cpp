@@ -1,8 +1,10 @@
 // Writes copies of a small model that the test makes itself, and compares what they have with the model.
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <csignal>
@@ -74,6 +76,14 @@ std::string all_of(const std::string &path) {
 }
 void save(const std::string &path, const std::string &what) {
   std::ofstream(path, std::ios::binary).write(what.data(), static_cast<std::streamsize>(what.size()));
+}
+// The model with other weights, but with the date that it had, if somebody has not written it but damaged it
+void save_with_date(const std::string &path, const std::string &what) {
+  struct stat about {};
+  assert(stat(path.c_str(), &about) == 0);
+  save(path, what);
+  const timespec times[] = {about.st_atimespec, about.st_mtimespec};
+  assert(utimensat(AT_FDCWD, path.c_str(), times, 0) == 0);
 }
 bool there(const char *name) { return access(at(name).c_str(), F_OK) == 0; }
 
@@ -157,7 +167,7 @@ void test_refusals(const Gguf &file) {
   assert(says(refusal([&] { rowhide::write_copy(file, at("other"), 1e-9); }), "is nothing"));
   assert(!there("other"));
   const std::string before = all_of(at("copy"));
-  assert(says(refusal([&] { rowhide::write_copy(file, at("copy"), 1); }), "exists"));
+  assert(says(refusal([&] { rowhide::write_copy(file, at("copy"), 1); }), "exists already"));
   assert(all_of(at("copy")) == before);  // nobody loses a file
   assert(says(refusal([&] { rowhide::write_copy(file, at("none/copy"), 1); }), "cannot open"));
   // stopped at once, and while it compares
@@ -204,7 +214,7 @@ void test_other_files(const Gguf &file, const std::string &model) {
     assert(says(refused(its), "is no complete copy"));
   }
   std::string its = good;
-  std::fill(its.begin(), its.begin() + 64, '\0');  // as if the power had gone before the end
+  std::fill(its.begin(), its.begin() + 72, '\0');  // as if the power had gone before the end
   assert(says(refused(its), "is no complete copy"));
   assert(says(refused(good.substr(0, good.size() - 1)), "is damaged"));
   assert(says(refused(good + "x"), "is damaged"));
@@ -212,7 +222,7 @@ void test_other_files(const Gguf &file, const std::string &model) {
   assert(says(refused(its), "is damaged"));
   its[19] = '\1';
   assert(says(refused(its), "is damaged"));
-  for (const size_t place : {size_t{40}, size_t{64}, size_t{64 + 24 * 6 + 8}}) {  // the sum, or a run
+  for (const size_t place : {size_t{48}, size_t{72}, size_t{72 + 24 * 6 + 8}}) {  // the sum, or a run
     its = good, its[place] ^= 1;
     assert(says(refused(its), "another model, or damaged"));
   }
@@ -232,11 +242,24 @@ void test_other_files(const Gguf &file, const std::string &model) {
   for (const size_t from : {size_t{3'000'000}, size_t{1'000'000}}) {
     its = model;
     for (size_t i = 0; i < 200'000; i++) its[from + i] ^= 1;
+    save_with_date(at("model"), its);
+    assert(says(refusal([&] { rowhide::find_copy(Gguf(at("model")), at("copy")); }), "has other weights"));
+  }
+  save(at("model"), model);
+  // Only one number is another one, as if somebody had changed a single expert. The date tells that something
+  // may be different, and then it compares all.
+  for (const size_t place : {size_t{5000}, size_t{1'500'001}, model.size() - 1}) {
+    its = model, its[place] ^= 1;
     save(at("model"), its);
     assert(says(refusal([&] { rowhide::find_copy(Gguf(at("model")), at("copy")); }), "has other weights"));
   }
   save(at("model"), model);
   assert(refusal([&] { rowhide::find_copy(Gguf(at("model")), at("copy")); }).empty());
+
+  // From here on, the date is that of the copies, so that it only looks at some places.
+  for (const char *name : {"copy", "half"}) unlink(at(name).c_str());
+  assert(rowhide::write_copy(Gguf(at("model")), at("copy"), 1));
+  assert(rowhide::write_copy(Gguf(at("model")), at("half"), 0.5));
 
   // A gap: anywhere, if it has a part in 50 of the copy, and at the end already if it has one block
   const std::string whole = all_of(at("copy"));
@@ -253,9 +276,59 @@ void test_other_files(const Gguf &file, const std::string &model) {
   assert(says(refused(whole), "is not whole") && unlink(at("other.tidy").c_str()) == 0);
 }
 
+// Between the look at a copy and its use, another file gets its name. Nobody has looked at that one.
+void test_other_file_later(const Gguf &file, const std::string &model) {
+  const std::string good = all_of(at("copy"));
+  save(at("other"), good);
+  const Copy found = rowhide::find_copy(file, at("other"));
+  assert(unlink(at("other").c_str()) == 0);
+  save(at("other"), std::string(good.size(), 'x'));
+  rowhide::Reader reader(at("model"), {4, 65536, 3, 0, SIZE_MAX}, &found);
+  reader.divide(1);
+  const Tensor &large = file.tensor("large.weight");
+  std::string room(large.bytes, 'y');
+  rowhide::Pending pending;
+  reader.read({large.offset, large.bytes, room.data()}, pending, true);
+  assert(rowhide::Reader::wait(pending, 0) && reader.bytes_of_copy() > large.bytes / 2);
+  assert(std::memcmp(room.data(), &model[large.offset], large.bytes) == 0);
+}
+
+// For a model of 18 GB with 18,432 matrices, and for small ones: whatever part of 8 MB is missing in the copy,
+// one of the places lies in it. And there are not many more than that needs.
+void test_places() {
+  constexpr uint64_t kMost = 8 << 20, kSmall = 64 * 4096;
+  for (const uint64_t size : {uint64_t{1'000'003}, uint64_t{4099}, uint64_t{40'000'000}}) {
+    for (const uint64_t parts : {1u, 7u, 300u, 18432u}) {
+      for (const double share : {1.0, 0.5, 0.1, 0.002}) {
+        if (parts * size > 20'000'000'000) continue;
+        std::vector<Copy::Run> runs;
+        uint64_t end = 5 * kBlock;
+        for (uint64_t i = 0; i < parts; i++) {
+          const uint64_t offset = 777 + i * size;
+          const auto part = static_cast<uint64_t>(share * static_cast<double>(size));
+          runs.push_back({offset, std::max<uint64_t>(part, 1), end + offset % kBlock});
+          end = (runs.back().place + runs.back().bytes + kBlock - 1) / kBlock * kBlock;
+        }
+        const std::vector<uint64_t> places = rowhide::places_to_compare(runs);
+        const uint64_t last = runs.back().place + runs.back().bytes, all = last - runs[0].place;
+        assert(places.front() == runs[0].place && places.back() == last - 1);
+        size_t run = 0;
+        for (size_t i = 0; i < places.size(); i++) {
+          while (places[i] >= runs[run].place + runs[run].bytes) run++;
+          assert(run < runs.size() && places[i] >= runs[run].place);
+          if (i > 0) assert(places[i] >= places[i - 1] && places[i] - places[i - 1] < kMost);
+          if (i > 0) assert(all > kSmall * 64 || places[i] - places[i - 1] <= all / 64 + 2 * kBlock + 1);
+        }
+        assert(places.size() <= std::max<uint64_t>(64, all / (kMost - 4 * kBlock)) + 2);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_places();
   assert(mkdtemp(folder.data()) != nullptr);
   std::signal(SIGABRT, [](int) { remove_all(); });  // also if an assert fails
   make("model", "tiny", 1);
@@ -264,6 +337,7 @@ int main() {
     const Gguf file(at("model"));
     test_shares(file, model);
     test_refusals(file);
+    test_other_file_later(file, model);
     test_other_files(file, model);
   }
   remove_all();

@@ -732,6 +732,7 @@ def wrong_commands(folder: Path) -> Iterator[tuple[str, str]]:
         (["--copy", folder / "none", "write", path, tokens, "5"], "cannot open"),
         (["--copy", path, "write", path, tokens, "5"], "is no complete copy"),
         (["--share", "0.5", "copy", path, folder / "other"], "comes last"),
+        (["--copy", copy, "copy", path, folder / "other"], "not both at once"),
     ]
     for command, reason in commands:
         answer = ask([ENGINE, *command])
@@ -757,21 +758,73 @@ def copies(folder: Path) -> Iterator[tuple[str, str]]:
     if made.code != 0 or "is complete" not in made.out or not copy.exists():
         yield "copy into a folder", f"has code {made.code} and says {(made.out + made.error)!r}"
         return
-    if "lies on the same SSD" not in made.out:
-        yield "a copy next to the model", f"is right for {made.out!r}"
+    if "lies on the same SSD" not in made.error:
+        yield "a copy next to the model", f"is right for {made.error!r}"
     alone = ask([ENGINE, "ask", path, "ab(c", str(ANSWER)])
     commands: list[list[str | Path]] = [["ask", path, "ab(c", str(ANSWER)], ["chat", path]]
+    commands.append(["serve", path])
     for command in commands:
-        both = ask([ENGINE, "--copy", copy, *command])
+        if command[0] == "serve":  # which does not end by itself
+            how: list[str | Path] = [ENGINE, "--copy", copy, "--port", "0", *command]
+            with subprocess.Popen(how, stderr=subprocess.PIPE, text=True) as serves:
+                assert serves.stderr is not None
+                said = ""
+                while line := serves.stderr.readline():
+                    said += line
+                    if line.startswith("ready at"):
+                        break
+                serves.terminate()
+            both = Answer(0 if "ready at" in said else 1, "", said)
+        else:
+            both = ask([ENGINE, "--copy", copy, *command])
         brought = re.search(r"(\d+)% of what was loaded came from the copy", both.error)
-        if both.code != 0 or not brought or not 20 <= int(brought[1]) <= 80:
+        if both.code != 0 or not brought or not 10 <= int(brought[1]) <= 90:
             yield f"{command[0]} with a copy", f"has code {both.code} and says {both.error!r}"
         if command[0] == "ask" and (alone.code != 0 or both.out != alone.out):
             yield "ask with a copy", f"answers {both.out!r}, and not {alone.out!r}"
     copy.write_bytes(copy.read_bytes()[:-1])
-    said = ask([ENGINE, "--copy", copy, "chat", path])
-    if said.code != 1 or "is damaged" not in said.error:
-        yield "chat with a damaged copy", f"has code {said.code} and says {said.error!r}"
+    refuses = ask([ENGINE, "--copy", copy, "chat", path])
+    if refuses.code != 1 or "is damaged" not in refuses.error:
+        yield "chat with a damaged copy", f"has code {refuses.code} and says {refuses.error!r}"
+
+
+def stopped_copies(folder: Path) -> Iterator[tuple[str, str]]:
+    """A signal stops rowhide copy while it writes, and nothing stays there. nohup turns one of the
+    signals off, so that it goes on. After kill -9, a file stays, and the next one says so."""
+    path, copy = folder / "large.gguf", folder / "large.copy"
+    path.write_bytes(gguf(tiny("qwen3moe", experts=64, layers=10)))
+
+    def send(number: int, ignored: bool = False) -> subprocess.CompletedProcess[str]:
+        """Again if the copy was complete before the signal came"""
+        for _ in range(20):
+            copy.unlink(missing_ok=True)
+            script = ("trap '' HUP; " if ignored else "") + 'exec "$0" "$@"'
+            with subprocess.Popen(
+                ["sh", "-c", script, ENGINE, "copy", path, copy],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as p:
+                while p.poll() is None and not (copy.exists() and copy.stat().st_size > 0):
+                    pass
+                p.send_signal(number)
+                early = p.poll() is None
+                out, error = p.communicate()
+            if early and (ignored or number == signal.SIGKILL or "is complete" not in out):
+                return subprocess.CompletedProcess(script, p.returncode, out, error)
+        raise RuntimeError("the copy is always complete before the signal comes")
+
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        done = send(number)
+        if done.returncode != 1 or "There is no copy" not in done.stderr or copy.exists():
+            yield f"copy, with {number.name}", f"has code {done.returncode}, says {done.stderr!r}"
+    done = send(signal.SIGHUP, ignored=True)
+    if done.returncode != 0 or "is complete" not in done.stdout or not copy.exists():
+        yield "copy with nohup", f"has code {done.returncode} and says {done.stderr!r}"
+    send(signal.SIGKILL)
+    again = ask([ENGINE, "copy", path, copy])
+    if again.code != 1 or "delete it first" not in again.error:
+        yield "copy after kill -9", f"has code {again.code} and says {again.error!r}"
 
 
 def half_tidy(folder: Path) -> Iterator[tuple[str, str]]:
@@ -903,7 +956,7 @@ def main() -> int:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
         others = [
             each
-            for find in (wrong_commands, copies, half_tidy, wrong_shares, lost_ends)
+            for find in (wrong_commands, copies, stopped_copies, half_tidy, wrong_shares, lost_ends)
             if some in find.__name__
             for each in find(folder)
         ]

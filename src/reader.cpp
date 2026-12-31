@@ -22,6 +22,8 @@
 #include <thread>
 #include <vector>
 
+#include "file.h"
+
 namespace rowhide {
 namespace {
 
@@ -108,6 +110,7 @@ struct Reader::Work {
   ~Work();
   void add(Drive &drive, const Job &job, bool urgent);
   Choice next(const Drive &drive);
+  void wake();  // whoever sleeps although there is something to do now
   void run(Drive &drive, char *spare);
   void finish_if_done(Jobs::iterator job);  // a job in going
   // The bytes from an offset on that are in the copy without a gap, and where. None if it is lost.
@@ -178,6 +181,12 @@ Reader::Work::Choice Reader::Work::next(const Drive &drive) {
   return {};
 }
 
+void Reader::Work::wake() {
+  for (Drive &each : drives) {
+    if (next(each).queue != nullptr) each.wake.notify_one();
+  }
+}
+
 void Reader::Work::run(Drive &drive, char *own) {
   std::unique_lock lock(mutex);
   for (;;) {
@@ -200,7 +209,7 @@ void Reader::Work::run(Drive &drive, char *own) {
     drive.patient += !is_urgent;
     if (drive.busy++ == 0) drive.since = std::chrono::steady_clock::now();
     if (job->given == job->piece.bytes) going.splice(going.end(), *choice.queue, job);
-    if (next(drive).queue != nullptr) drive.wake.notify_one();  // nobody may have been free to begin it
+    wake();  // nobody may have been free to begin the next one, or it is the first that the copy has
     lock.unlock();
     uint64_t place = 0;
     bool good = false;
@@ -255,8 +264,8 @@ Reader::Reader(const std::string &path, Setup setup, const Copy *copy) : work_(s
   }
   Work &work = *work_;
   work.setup = setup;
-  const auto size_of = [](Work::Drive &drive, const std::string &name) {
-    drive.file = open(name.c_str(), O_RDONLY);
+  const auto size_of = [](Work::Drive &drive, const std::string &name, const File *opened) {
+    drive.file = opened != nullptr ? fcntl(opened->id, F_DUPFD_CLOEXEC, 0) : open(name.c_str(), O_RDONLY | O_CLOEXEC);
     if (drive.file < 0) throw std::runtime_error("cannot open " + name);
     struct stat about {};
     if (fstat(drive.file, &about) != 0 || !S_ISREG(about.st_mode) || fcntl(drive.file, F_NOCACHE, 1) != 0) {
@@ -264,9 +273,9 @@ Reader::Reader(const std::string &path, Setup setup, const Copy *copy) : work_(s
     }
     return static_cast<uint64_t>(about.st_size);
   };
-  work.size = size_of(work.drives[0], path);
+  work.size = size_of(work.drives[0], path, nullptr);
   if (copy != nullptr) {
-    const uint64_t size = size_of(work.drives[1], copy->path);
+    const uint64_t size = size_of(work.drives[1], copy->path, copy->file.get());
     uint64_t end = 0;
     for (const Copy::Run &run : copy->runs) {
       const bool inside = run.bytes <= work.size && run.offset <= work.size - run.bytes && run.bytes <= size &&
@@ -324,7 +333,7 @@ void Reader::hurry(const char *to) {
     });
     if (job == drive.later.end()) continue;
     drive.urgent.splice(drive.urgent.end(), drive.later, job);
-    for (Work::Drive &each : work_->drives) each.wake.notify_one();  // the other one may be able to help
+    work_->wake();  // also the other one, which may be able to help
   }
 }
 
@@ -344,6 +353,7 @@ bool Reader::drop(Pending &pending) {
     });
   }
   for (; count > 0; count--) take_off(pending);
+  work_->wake();
   return true;
 }
 

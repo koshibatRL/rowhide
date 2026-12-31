@@ -1,16 +1,22 @@
 // Compares pieces that the reader brings with a file of random bytes that the test writes itself.
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <random>
@@ -21,6 +27,31 @@
 
 #include "reader.h"
 #include "temporary.h"
+
+// The reads of the reader go through this one, not through that of the system, so that a test can hold some
+// of them back, and let them fail afterwards.
+struct Gate {
+  ino_t file = 0;    // whose reads wait here, 0 for those of any file
+  off_t from = 0, to = 0;  // only those that begin there; for the copy, these are places in the copy
+  bool fail = false;
+  std::atomic<int> waiting{0};
+  std::atomic<bool> closed{true};
+};
+std::atomic<Gate *> gates[4];
+extern "C" ssize_t preadv(int file, const iovec *to, int count, off_t offset) {
+  static const auto real =
+      reinterpret_cast<ssize_t (*)(int, const iovec *, int, off_t)>(dlsym(RTLD_NEXT, "preadv"));
+  for (std::atomic<Gate *> &each : gates) {
+    Gate *const gate = each.load();
+    struct stat about {};
+    if (gate == nullptr || offset < gate->from || offset >= gate->to) continue;
+    if (gate->file != 0 && (fstat(file, &about) != 0 || about.st_ino != gate->file)) continue;
+    gate->waiting++;
+    while (gate->closed) std::this_thread::yield();
+    if (gate->fail) return errno = EIO, -1;
+  }
+  return real(file, to, count, offset);
+}
 
 namespace {
 
@@ -529,6 +560,96 @@ void test_losing_both() {
   unlink(file.c_str()), unlink(both.path.c_str());
 }
 
+ino_t number_of(const std::string &name) {
+  struct stat about {};
+  assert(stat(name.c_str(), &about) == 0);
+  return about.st_ino;
+}
+bool soon(const std::function<bool()> &what) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!what()) {
+    if (std::chrono::steady_clock::now() > end) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+// The reader goes away while the copy still brings something, and just then the copy gets lost. What has
+// begun must arrive, and so the threads of the copy need the file of the model until they end.
+void test_losing_the_copy_at_the_end() {
+  std::vector<char> room(20000);
+  Pending pending;
+  Gate gate{number_of(whole.path), 0, 1 << 30, true};
+  gates[0] = &gate;
+  auto reader = std::make_unique<Reader>(path, Reader::Setup{2, 65536, 1, 0, SIZE_MAX}, &whole);
+  reader->divide(1);
+  reader->read({5 * kMega, 16384, room.data()}, pending, true);
+  assert(soon([&] { return gate.waiting > 0; }));
+  std::thread end([&] { reader.reset(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  assert(pending.left > 0);
+  gate.closed = false;
+  end.join();
+  gates[0] = nullptr;
+  assert(pending.left == 0 && !pending.failed && same(room.data(), 5 * kMega, 16384));
+}
+
+// Whoever sleeps has to notice that there is something to do for it now. In each part, the threads of the
+// file are busy, and a thread of the copy could bring the last piece.
+void test_waking() {
+  constexpr size_t kSmall = 500, kLarge = 8000;
+  const Copy some{whole.path, {{0, kMega, 8192}}};  // of the model, the copy has only the first MB
+  const ino_t model = number_of(path);
+  // hurry() makes a piece urgent. Before, the thread of the copy that is free may not begin it, as another one
+  // works on a piece that is not urgent.
+  {
+    std::vector<char> room(2 * kSmall), other(600), last(kLarge);
+    Pending busy, patient, pending;
+    Gate file{model, 20 * kMega, 21 * kMega}, copy{0, 8192 + 40960, 8192 + 40961};
+    gates[0] = &file, gates[1] = &copy;
+    Reader reader(path, {2, 65536, 1, 0, 1000}, &some);
+    reader.divide(1);
+    // The copy brings the 500 bytes up to the end of a block. They are too few for the file to help.
+    reader.read({40960 + 3596, 600, other.data()}, patient, false);
+    assert(soon([&] { return copy.waiting == 1; }));
+    reader.divide(0);
+    for (size_t i = 0; i < 2; i++) reader.read({20 * kMega + 8192 * i, kSmall, &room[i * kSmall]}, busy, true);
+    assert(soon([&] { return file.waiting == 2; }));
+    reader.read({4096, kLarge, last.data()}, pending, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(pending.left == 1);
+    reader.hurry(last.data());
+    const bool came = soon([&] { return pending.left == 0; });
+    file.closed = copy.closed = false;
+    assert(came && Reader::wait(busy, 0) && Reader::wait(patient, 0) && Reader::wait(pending, 0));
+    assert(same(last.data(), 4096, kLarge));
+    gates[0] = gates[1] = nullptr;
+  }
+  // The copy does not have the first piece in the queue, but the second one. The first one goes away, because
+  // a thread of the file begins it, or because nobody needs it any more.
+  for (const bool drops : {false, true}) {
+    std::vector<char> room(kSmall), second(kLarge), last(kLarge);
+    Pending busy, first, pending;
+    Gate file{model, 20 * kMega, 21 * kMega}, next{model, 30 * kMega, 31 * kMega};
+    gates[0] = &file, gates[1] = &next;
+    Reader reader(path, {1, 65536, 1, 0, 1000}, &some);
+    reader.divide(0);
+    reader.read({20 * kMega, kSmall, room.data()}, busy, true);
+    assert(soon([&] { return file.waiting == 1; }));
+    reader.read({30 * kMega, kLarge, second.data()}, first, false);
+    reader.read({4096, kLarge, last.data()}, pending, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(pending.left == 1);
+    if (drops) assert(reader.drop(first));
+    else file.closed = false;
+    const bool came = soon([&] { return pending.left == 0; });
+    file.closed = next.closed = false;
+    assert(came && Reader::wait(busy, 0) && Reader::wait(pending, 0) && same(last.data(), 4096, kLarge));
+    assert(Reader::wait(first, 0) && (drops || same(second.data(), 30 * kMega, kLarge)));
+    gates[0] = gates[1] = nullptr;
+  }
+}
+
 bool refuses_copy(Copy::Run run, const std::string &name = whole.path) {
   const Copy copy{name, {{0, 100, 0}, run}};
   try {
@@ -615,6 +736,8 @@ int main() {
   test_balance();
   test_losing_the_copy();
   test_losing_both();
+  test_losing_the_copy_at_the_end();
+  test_waking();
   assert(refuses(path + ".not", {}) && refuses("/tmp", {}));
   assert(refuses(path, {0, kMega}) && refuses(path, {1, 0}) && refuses(path, {1, ~size_t{0}}));
   assert(!refuses_copy({4097, 10, 1}) && refuses_copy({4097, 10, 2}) && refuses_copy({99, 10, 99}));

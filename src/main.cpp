@@ -264,11 +264,16 @@ void warn_of_pieces(const Gguf &file, double share) {
 }
 
 volatile std::sig_atomic_t stopped = 0;
+void stop_on(std::initializer_list<int> signals) {
+  for (const int each : signals) {  // but not on those that nohup, for example, has turned off
+    if (std::signal(each, SIG_IGN) != SIG_IGN) std::signal(each, [](int) { stopped = 1; });
+  }
+}
 
 void put_together(const std::string &path) {
   const bool seen = isatty(STDERR_FILENO) != 0;
   // Ctrl-C ends it when the part that it is at is done.
-  std::signal(SIGINT, [](int) { stopped = 1; });
+  stop_on({SIGINT});
   const rowhide::Tidied done = rowhide::tidy(path, [&](double part) {
     if (seen && stopped == 0) std::fprintf(stderr, "\r%3.0f%%", part * 100);
     return stopped == 0;
@@ -307,8 +312,13 @@ bool copy_model(const Gguf &file, std::string path, double share) {
   if (stat(path.c_str(), &about) == 0 && S_ISDIR(about.st_mode)) {  // for example /Volumes/Fast
     path += "/" + file.path().substr(file.path().rfind('/') + 1) + ".copy";
   }
+  const size_t slash = path.rfind('/');
+  const std::string folder = slash == std::string::npos ? "." : path.substr(0, slash + 1);
   const bool seen = isatty(STDERR_FILENO) != 0;
-  for (const int signal : {SIGINT, SIGTERM, SIGHUP}) std::signal(signal, [](int) { stopped = 1; });
+  if (on_same_disk(file.path(), folder)) {
+    std::fprintf(stderr, "This lies on the same SSD as the model, and only a second SSD can help.\n");
+  }
+  stop_on({SIGINT, SIGTERM, SIGHUP});
   const bool done = rowhide::write_copy(file, path, share, [&](double part) {
     if (seen && stopped == 0) std::fprintf(stderr, "\r%3.0f%%", part * 100);
     return stopped == 0;
@@ -320,9 +330,6 @@ bool copy_model(const Gguf &file, std::string path, double share) {
   }
   std::printf("%s is complete. This uses it: rowhide --copy \"%s\" chat \"%s\"\n", path.c_str(), path.c_str(),
               file.path().c_str());
-  if (on_same_disk(file.path(), path)) {
-    std::printf("But it lies on the same SSD as the model, and only a second SSD can help.\n");
-  }
   return true;
 }
 
@@ -392,6 +399,7 @@ int run(int argc, char **argv) {
     const double wanted = argc == 5 ? number(argv[4]) : 1;
     if (!(wanted > 0 && wanted <= 1)) throw std::runtime_error("SHARE is a number above 0 and up to 1");
     if (options.share > 0) throw std::runtime_error("the share of a copy comes last: copy MODEL FILE SHARE");
+    if (!options.copy.empty()) throw std::runtime_error("--copy uses a copy, and copy makes one: not both at once");
     return copy_model(file, argv[3], wanted) ? 0 : 1;
   }
   std::optional<rowhide::Copy> second;

@@ -10,6 +10,8 @@
 
 namespace rowhide {
 
+struct File;  // file.h
+
 // Counts pieces that are still on their way, or the halves of one that two SSDs read.
 struct Pending {
   std::atomic<int> left{0};
@@ -30,6 +32,9 @@ struct Copy {
   };
   std::string path;
   std::vector<Run> runs;  // in rising order, and none touches the next one
+  // The copy that somebody has looked at and still holds open, so that nobody can put another file there
+  // before the reader has it, and rowhide tidy leaves it alone.
+  std::shared_ptr<const File> file{};
 };
 
 // With a copy, two SSDs bring a piece together: one its beginning, the other the rest. If one has much
