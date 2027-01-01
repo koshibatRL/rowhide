@@ -158,7 +158,7 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 python3 bench/speed.py path/to/llama-server Qwen3-30B-A3B-Q4_K_M.gguf 0.45 0.25
 ```
 
-The tables are from commits d47c934 and a4a1d05, which have the same engine. I haven't measured them again since then, but two things have changed. The GPU code for attention splits its work differently, so the GPU driver takes 0.1 to 0.2 GB less for itself. In smaller trials, a token took between 2% less and 1% more time after that, as long as enough memory was left for macOS. And I corrected a mistake: rounding sometimes swapped two almost equal experts of MiniCPM5, in 7 of 4,482 choices in one text.
+The tables are from commits d47c934 and a4a1d05, which have the same engine. I haven't measured them again since then, but three things have changed. The GPU code for attention splits its work differently, so the GPU driver takes 0.1 to 0.2 GB less for itself. In smaller trials, a token took between 2% less and 1% more time after that, as long as enough memory was left for macOS. I also rewrote the part that reads from the SSD, so that it can use two. With one SSD, a token of Qwen3-30B-A3B took between 2% less and 1% more time after that. And I corrected a mistake: rounding sometimes swapped two almost equal experts of MiniCPM5, in 7 of 4,482 choices in one text.
 
 Every single time behind the tables is in [bench](bench), and those of the runs that they don't use are in [bench/other-runs](bench/other-runs). The times of the day before are in commit 4171124.
 
