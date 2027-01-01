@@ -313,8 +313,6 @@ void test_too_large(const Gguf &file) {
   assert(!there("other"));
 }
 
-// For a model of 18 GB with 18,432 matrices, and for small ones: whatever part of 8 MB is missing in the copy,
-// one of the places lies in it. And there are not many more than that needs.
 // Who stops a copy may have deleted its file before, and begun another one with the same name.
 void test_another_with_its_name(const Gguf &file) {
   const auto replace = [](double) {
@@ -343,6 +341,8 @@ void test_experts_of_nothing() {
   assert(comes.wait_for(std::chrono::seconds(20)) == std::future_status::ready && comes.get());
 }
 
+// For a model of 18 GB with 18,432 matrices, and for small ones: whatever part of 8 MB is missing in the copy,
+// one of the places lies in it. And there are not many more than that needs.
 void test_places() {
   constexpr uint64_t kMost = 8 << 20, kSmall = 64 * 4096;
   for (const uint64_t size : {uint64_t{1'000'003}, uint64_t{4099}, uint64_t{40'000'000}}) {

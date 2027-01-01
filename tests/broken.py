@@ -23,6 +23,7 @@ These changes are missing on purpose, because the model is as good as before:
 from __future__ import annotations
 
 import fcntl
+import itertools
 import json
 import math
 import os
@@ -35,8 +36,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -942,45 +944,82 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
             )
 
 
+@contextmanager
+def waiting(
+    command: list[str | Path], home: Path
+) -> Iterator[tuple[subprocess.Popen[str], Callable[[], str]]]:
+    """An engine that has looked at the head of its model and waits for its turn. The function gives
+    it the turn, and returns what the engine says until its end."""
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=os.environ | {"HOME": str(home)},
+        ) as p:
+            assert p.stderr is not None
+            while (line := p.stderr.readline()) and not line.startswith("waiting until"):
+                pass
+
+            def turn() -> str:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                watch = threading.Timer(900, p.kill)
+                watch.start()
+                said = p.communicate()[1].strip()
+                watch.cancel()
+                return said
+
+            yield p, turn
+
+
+def early_tidy(folder: Path) -> Iterator[tuple[str, str]]:
+    """`rowhide tidy` may not begin while the engine waits for its turn: a part of the file could be
+    missing when it reads the weights."""
+    path = folder / "wanted.gguf"
+    path.write_bytes(gguf(tiny("lfm2moe")))
+    with waiting([ENGINE, "ask", path, "ab(c", str(ANSWER)], folder) as (p, turn):
+        early = ask([ENGINE, "tidy", path])
+        said = turn()
+    if early.code != 1 or "another program uses" not in early.error:
+        yield "tidy while the engine waits", f"has code {early.code} and says {early.error!r}"
+    if p.returncode != 0:
+        yield "the engine after an early tidy", f"has code {p.returncode} and says {said!r}"
+
+
 def changed_models(folder: Path) -> Iterator[tuple[str, str]]:
     """Another model of the same size gets the name of the first one while the engine waits for its
     turn. It must not calculate with the settings of one and the weights of the other, nor keep the
     states of one for the other."""
-    path, copy, home = folder / "first.gguf", folder / "first.copy", folder / "home"
+    path, copy = folder / "first.gguf", folder / "first.copy"
     data = gguf(tiny("lfm2moe"))
     other = data[:-1000] + bytes(1000)
-    home.mkdir()
+    question = "ab(c" * 200  # long enough to be kept
     ways: list[list[str | Path]] = [[], ["--copy", copy]]
-    for options in ways:
+    for options, changes in itertools.product(ways, (False, True)):
+        home = folder / f"home-{len(options)}-{changes}"
+        home.mkdir()
         path.write_bytes(data)
         # so that the copy takes it for the same model without a look at all of it
         os.utime(path, ns=(DATE, DATE))
         copy.unlink(missing_ok=True)
         if (made := ask([ENGINE, "copy", path, copy])).code != 0:
             yield "a copy of the first model", f"has code {made.code} and says {made.error!r}"
-        with LOCK.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with subprocess.Popen(
-                [ENGINE, "--keep", "1", *options, "ask", path, "ab(c", str(ANSWER)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=os.environ | {"HOME": str(home)},
-            ) as p:
-                assert p.stderr is not None
-                while (line := p.stderr.readline()) and not line.startswith("waiting until"):
-                    pass
+        command = [ENGINE, "--keep", "1", *options, "ask", path, question, str(ANSWER)]
+        with waiting(command, home) as (p, turn):
+            if changes:
                 (folder / "next").write_bytes(other)
                 (folder / "next").replace(path)
-                fcntl.flock(lock, fcntl.LOCK_UN)
-                watch = threading.Timer(900, p.kill)
-                watch.start()
-                said = p.stderr.read().strip()
-                watch.cancel()
+            said = turn()
         kept = [each.name for each in home.rglob("*") if each.is_file()]
-        if p.returncode != 1 or "has changed while it was loaded" not in said or kept:
+        if changes:
+            good = p.returncode == 1 and "has changed while it was loaded" in said and not kept
+        else:
+            good = p.returncode == 0 and len(kept) > 0
+        if not good:
             yield (
-                f"another model gets the name, {'with' if options else 'without'} a copy",
+                f"{'another' if changes else 'no other'} model gets the name, with {options}",
                 f"has code {p.returncode}, says {said!r} and keeps {kept}",
             )
 
@@ -1016,6 +1055,7 @@ def main() -> int:
                 wrong_shares,
                 lost_ends,
                 changed_models,
+                early_tidy,
             )
             if some in find.__name__
             for each in find(folder)

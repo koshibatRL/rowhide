@@ -642,10 +642,10 @@ MUTANTS = [
     ),
     Mutant(
         "a model that stays open as a copy of its own",
-        "Gguf::Gguf(const std::string &path) : path_(path) {",
+        "Gguf::Gguf(const std::string &path) : file_(path, O_RDONLY), size_(file_.size()) {",
         'extern "C" void *mmap(void *, size_t, int, int, int, off_t);\n'
-        "Gguf::Gguf(const std::string &path) : path_(path) {\n"
-        "  mmap(nullptr, 1 << 24, 1, 2, open(path.c_str(), O_RDONLY), 0);",  # private, to read
+        "Gguf::Gguf(const std::string &path) : file_(path, O_RDONLY), size_(file_.size()) {\n"
+        "  mmap(nullptr, 1 << 24, 1, 2, file_.id, 0);",  # private, to read
         "gguf.cpp",
         "build/test_gguf",
     ),
@@ -2033,6 +2033,14 @@ MUTANTS = [
         "broken changed_models",
     ),
     Mutant(
+        "nobody sees who waits with a model",
+        "    uint64_t at = start;",
+        """    dup2(open("/dev/null", O_RDONLY), file_.id);
+    uint64_t at = start;""",
+        "gguf.cpp",
+        "broken early_tidy",
+    ),
+    Mutant(
         "a copy for which there is no room",
         "if (free < head.all + spare) {",
         "if (false) {",
@@ -2628,7 +2636,8 @@ def check_copy(version: Version, case: Case, folder: Path) -> bool:
         ends.append([read, [row["tokens"] for row in rows], *(path.read_bytes() for path in out)])
         brought.append(sum(row["copy_mb"] for row in rows))
     good = all(each == ends[0] for each in ends)
-    experts = "_exps." in model.read_bytes()[: 1 << 20].decode("latin-1")
+    with model.open("rb") as file:
+        experts = b"_exps." in file.read(1 << 25)  # the settings of a real one have 5 to 9 MB
     used = brought[0] == 0 and (not experts or brought[-1] > 0)
     used = used and (not experts or case.real or brought[2] < 0.9 * brought[1])
     print(

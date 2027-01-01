@@ -84,11 +84,9 @@ size_t row_bytes(Format format, int64_t weights) {
   return static_cast<size_t>(weights / block) * bytes;
 }
 
-Gguf::Gguf(const std::string &path) : path_(path) {
-  const File file(path, O_RDONLY);
-  about_ = file.about, size_ = file.size();
+Gguf::Gguf(const std::string &path) : file_(path, O_RDONLY), size_(file_.size()) {
   try {
-    Cursor cursor(file, head_);
+    Cursor cursor(file_, head_);
     if (cursor.take<uint32_t>() != 0x46554747) throw std::runtime_error("not a GGUF file");
     if (const auto version = cursor.take<uint32_t>(); version != 2 && version != 3) {
       throw std::runtime_error("an unknown version of GGUF");
@@ -173,7 +171,7 @@ const Tensor *Gguf::find(const std::string &name) const {
 
 const Tensor &Gguf::tensor(const std::string &name) const {
   const Tensor *found = find(name);
-  if (found == nullptr) throw std::runtime_error(path_ + ": no tensor " + name);
+  if (found == nullptr) throw std::runtime_error(file_.path + ": no tensor " + name);
   return *found;
 }
 
@@ -187,7 +185,7 @@ std::vector<std::string> Gguf::settings() const {
 
 const Gguf::Value &Gguf::value(const std::string &key) const {
   const auto found = settings_.find(key);
-  if (found == settings_.end()) throw std::runtime_error(path_ + ": no setting " + key);
+  if (found == settings_.end()) throw std::runtime_error(file_.path + ": no setting " + key);
   return found->second;
 }
 
@@ -205,7 +203,7 @@ int64_t Gguf::integer_at(uint32_t kind, size_t at) const {
     case kI32: return as(int32_t{});
     case kU64: return as(uint64_t{});
     case kI64: return as(int64_t{});
-    default: throw std::runtime_error(path_ + ": a setting is not an integer");
+    default: throw std::runtime_error(file_.path + ": a setting is not an integer");
   }
 }
 
@@ -231,7 +229,7 @@ double Gguf::real(const std::string &key) const {
 
 std::string_view Gguf::text(const std::string &key) const {
   const Value &found = value(key);
-  if (found.kind != kText) throw std::runtime_error(path_ + ": " + key + " is not a text");
+  if (found.kind != kText) throw std::runtime_error(file_.path + ": " + key + " is not a text");
   uint64_t length;
   std::memcpy(&length, head_.data() + found.at, sizeof(length));
   return {head_.data() + found.at + sizeof(length), length};
@@ -241,7 +239,7 @@ std::vector<int64_t> Gguf::integers(const std::string &key) const {
   const Value &found = value(key);
   if (found.kind != kList) return {integer_at(found.kind, found.at)};
   std::vector<int64_t> numbers;
-  if (found.of == kText) throw std::runtime_error(path_ + ": " + key + " is a list of texts");
+  if (found.of == kText) throw std::runtime_error(file_.path + ": " + key + " is a list of texts");
   for (uint64_t i = 0; i < found.count; i++) {
     numbers.push_back(integer_at(found.of, found.at + i * bytes_of(found.of)));
   }
@@ -251,7 +249,7 @@ std::vector<int64_t> Gguf::integers(const std::string &key) const {
 std::vector<std::string_view> Gguf::texts(const std::string &key) const {
   const Value &found = value(key);
   if (found.kind != kList || found.of != kText) {
-    throw std::runtime_error(path_ + ": " + key + " is not a list of texts");
+    throw std::runtime_error(file_.path + ": " + key + " is not a list of texts");
   }
   std::vector<std::string_view> all;
   size_t at = found.at;
