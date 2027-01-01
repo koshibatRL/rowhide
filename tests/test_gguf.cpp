@@ -66,6 +66,7 @@ void test_long(const std::string &path) {
   bytes.append(12, 'x');
   assert(head > 4 << 20);
   std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  assert(!throws([&] { rowhide::Gguf file(path); }));
   const rowhide::Gguf file(path);
   const auto words = file.texts("words");
   assert(words.size() == kTexts && file.tensor("w").offset == head);

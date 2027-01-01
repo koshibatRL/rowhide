@@ -400,7 +400,7 @@ double Reader::balance() {
     std::chrono::duration<double> spent = drive.spent;
     if (drive.busy > 0) spent += std::chrono::steady_clock::now() - drive.since;
     const auto bytes = static_cast<double>(drive.bytes_read.load(std::memory_order_relaxed));
-    if (spent.count() > 0) speeds[i] = bytes / spent.count();
+    if (spent.count() > work_->setup.known) speeds[i] = bytes / spent.count();
   }
   if (speeds[0] > 0 && speeds[1] > 0) {
     const double part = speeds[1] / (speeds[0] + speeds[1]);

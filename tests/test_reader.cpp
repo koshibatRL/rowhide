@@ -469,7 +469,7 @@ void test_dividing() {
 void test_balance() {
   for (const bool copy_is_slow : {false, true}) {
     std::vector<char> room(5 * kMega);
-    Reader reader(path, {4, kMega, 2, 0, SIZE_MAX}, &whole);
+    Reader reader(path, {4, kMega, 2, 0, SIZE_MAX, 0}, &whole);
     const auto bring = [&](uint64_t offset, size_t bytes, bool from_copy) {
       reader.divide(from_copy ? 1 : 0);
       Pending pending;
@@ -501,7 +501,7 @@ void test_slow_drive() {
   for (const bool copy_is_slow : {false, true}) {
     slow = number_of(copy_is_slow ? whole.path : path);
     std::vector<char> room(20 * kMega);
-    Reader reader(path, {4, kMega, 2, 0, kMega / 2}, &whole);
+    Reader reader(path, {4, kMega, 2, 0, kMega / 2, 0}, &whole);
     const auto bring = [&](size_t bytes) {
       const uint64_t before = reader.bytes_of_copy();
       Pending pending;
@@ -509,11 +509,36 @@ void test_slow_drive() {
       assert(Reader::wait(pending, 0) && same(room.data(), 0, bytes));
       return reader.bytes_of_copy() - before;
     };
-    for (const double share : {0.0, 1.0}) reader.divide(share), bring(kMega);
+    for (const double share : {0.0, 1.0}) {
+      reader.divide(share);
+      assert(bring(kMega / 4) == (share > 0 ? kMega / 4 : 0));  // so little that the other one does not help
+    }
     assert(reader.balance() == (copy_is_slow ? 0 : 1));
     assert(bring(6 * kMega) == (copy_is_slow ? 0 : 6 * kMega));
     slow = 0;
   }
+}
+
+// A small part of a small model is there at once, and that says nothing about the speed.
+void test_hardly_known() {
+  std::vector<char> room(3 * kMega);
+  Reader reader(path, {4, kMega, 2, 0, SIZE_MAX, 0.05}, &whole);
+  const auto bring = [&](size_t bytes, bool from_copy, bool slowly) {
+    slow = slowly ? number_of(from_copy ? whole.path : path) : 0;
+    reader.divide(from_copy ? 1 : 0);
+    Pending pending;
+    reader.read({0, bytes, room.data()}, pending, true);
+    assert(Reader::wait(pending, 0));
+    slow = 0;
+    reader.divide(0.5);
+  };
+  bring(4096, true, false), bring(4096, false, false);
+  assert(reader.balance() == 0.5);
+  bring(kMega, true, true);
+  assert(reader.balance() == 0.5);  // now one is known
+  bring(3 * kMega, false, true);
+  const double share = reader.balance();
+  assert(share > 0.15 && share < 0.35);
 }
 
 // What the program says on stderr meanwhile. There must be no assert in it, as nobody would see that.
@@ -569,6 +594,7 @@ void test_saying_it_once() {
   assert(ftruncate(file, 0) == 0);
   std::vector<char> room(kMega);
   bool good = true;
+  slow = number_of(copy.path);  // so that all four threads have begun before the first one knows
   const std::string said = said_by([&] {
     for (int i = 0; i < 3; i++) {
       Pending pending;
@@ -576,6 +602,7 @@ void test_saying_it_once() {
       good = good && Reader::wait(pending, 0) && same(room.data(), 0, kMega);
     }
   });
+  slow = 0;
   const std::string words = "cannot read the copy";
   assert(good && said.find(words) != std::string::npos && said.find(words) == said.rfind(words));
   close(file), unlink(copy.path.c_str());
@@ -795,6 +822,7 @@ int main() {
   test_dividing();
   test_balance();
   test_slow_drive();
+  test_hardly_known();
   test_losing_the_copy();
   test_saying_it_once();
   test_losing_both();

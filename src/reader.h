@@ -51,6 +51,7 @@ class Reader {
     size_t divided = 128 << 10;  // smaller pieces stay whole
     // One SSD helps the other one if that needs longer for what waits for it than the first one for this.
     size_t help = 4 << 20;
+    double known = 0.01;  // seconds that each has to read before balance() believes its speed
   };
 
   // Throws std::runtime_error.
@@ -82,7 +83,7 @@ class Reader {
   // From now on, the copy brings this share of a piece, if it has that. A half at first.
   void divide(double share);
   // The same with the share that lets both end at once, if they stay as fast as they were so far
-  // while they had something to do. Returns it. Changes nothing if one of them has read nothing yet.
+  // while they had something to do. Returns it. Changes nothing if one of them has hardly read yet.
   // One that would get less than a tenth gets nothing: a piece would wait for it longer than it helps.
   double balance();
 
