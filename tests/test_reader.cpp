@@ -463,6 +463,9 @@ void test_dividing() {
   Pending pending;
   reader.read({4090, 100, room.data()}, pending, true);  // too small to be divided
   assert(pending.left <= 1 && Reader::wait(pending, 0) && reader.bytes_of_copy() == 0);
+  reader.divide(1);  // but the copy can have all of it
+  reader.read({4090, 100, room.data()}, pending, true);
+  assert(Reader::wait(pending, 0) && reader.bytes_of_copy() == 100);
 }
 
 // Whoever brings more in the same time gets more to do.
@@ -514,7 +517,10 @@ void test_slow_drive() {
       assert(bring(kMega / 4) == (share > 0 ? kMega / 4 : 0));  // so little that the other one does not help
     }
     assert(reader.balance() == (copy_is_slow ? 0 : 1));
-    assert(bring(6 * kMega) == (copy_is_slow ? 0 : 6 * kMega));
+    // also what is no multiple of a block
+    for (const size_t bytes : {6 * kMega, 6 * kMega + 1000, size_t{700}}) {
+      assert(bring(bytes) == (copy_is_slow ? 0 : bytes));
+    }
     slow = 0;
   }
 }

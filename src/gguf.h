@@ -1,6 +1,8 @@
 // Reads the head of a GGUF file: its settings and where its tensors are.
 #pragma once
 
+#include <sys/stat.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,7 @@ class Gguf {
   Gguf &operator=(const Gguf &) = delete;
 
   const std::string &path() const { return path_; }
+  const struct stat &about() const { return about_; }  // the file when it was opened
   const std::vector<Tensor> &tensors() const { return tensors_; }
   const Tensor *find(const std::string &name) const;  // null if there is none
   const Tensor &tensor(const std::string &name) const;  // throws if there is none
@@ -56,6 +59,7 @@ class Gguf {
   int64_t integer_at(uint32_t kind, size_t at) const;
 
   std::string path_;
+  struct stat about_ {};
   std::vector<char> head_;  // of the file, without the weights; views point into it
   size_t size_ = 0;
   std::unordered_map<std::string, Value> settings_;

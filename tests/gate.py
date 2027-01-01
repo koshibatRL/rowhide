@@ -1998,6 +1998,41 @@ MUTANTS = [
         "build/test_reader",
     ),
     Mutant(
+        "a much slower SSD still gets the end of each piece",
+        "share >= 1 && there >= piece.bytes",
+        "false",
+        "reader.cpp",
+        "build/test_reader",
+    ),
+    Mutant(
+        "deletes whatever has the name of a copy that stops",
+        "ours.st_ino == there.st_ino && ours.st_dev == there.st_dev",
+        "ours.st_dev == there.st_dev",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "looks at each expert of a matrix without weights",
+        "bytes > 0 && i < count",
+        "i < count",
+        "copy.cpp",
+        "build/test_copy",
+    ),
+    Mutant(
+        "the settings of one model and the weights of another",
+        "if (rowhide::mark_of_file(file.path()) != mark) {",
+        "if (false) {",
+        "main.cpp",
+        "broken changed_models",
+    ),
+    Mutant(
+        "looks too late which model it is",
+        "const std::string mark = rowhide::mark_of(file.about());",
+        "const std::string mark = rowhide::mark_of_file(file.path());",
+        "main.cpp",
+        "broken changed_models",
+    ),
+    Mutant(
         "a copy for which there is no room",
         "if (free < head.all + spare) {",
         "if (false) {",
@@ -2038,6 +2073,7 @@ class Version:
     # as there is room for, as usual: small ones would not need the SSD any more.
     lent: int | None = 0
     copy: Path | None = None  # of the model, as if on a second SSD
+    whole: int | None = 1  # smaller matrices do not get divided. Without it, as usual
 
 
 def together(*lists: Sequence[Any]) -> Iterator[Any]:
@@ -2093,8 +2129,9 @@ def engine(version: Version, *arguments: str | Path) -> str:
         environment["ROWHIDE_KERNELS"] = str(version.kernels)
     if version.lent is not None:
         environment["ROWHIDE_LEND"] = str(version.lent)
-    if version.copy:  # small models have small matrices, and those would stay whole
-        environment["ROWHIDE_DIVIDED"] = "1"
+    if version.copy and version.whole is not None:
+        environment["ROWHIDE_DIVIDED"] = str(version.whole)
+    if version.copy:
         arguments = ("--copy", version.copy, *arguments)
     good = version.program == Version().program and not version.kernels
     patience = None if good else 150  # a broken one may never end
@@ -2572,16 +2609,18 @@ def check_lent(version: Version, case: Case, folder: Path) -> bool:
 
 
 def check_copy(version: Version, case: Case, folder: Path) -> bool:
-    """With a copy of the model, or of a part of each matrix, that brings some of the bytes"""
+    """With a copy of the model, or of a part of each matrix, that brings some of the bytes. Small
+    models have small matrices, which would stay whole. The copy of a real one needs a lot of space,
+    so there is only the small one."""
     model, texts = case.model, list(case.texts.values())
     tokens, *out = (folder / name for name in ("tokens", "scores", "trace"))
     ends, brought = [], []
-    for share in (None, 1, 0.5):
+    for share in (None, 0.25) if case.real else (None, 1, 0.25):
         copy = folder / "second"
         copy.unlink(missing_ok=True)
         if share:
             engine(version, "copy", model, copy, str(share))
-        its = replace(version, copy=copy if share else None)
+        its = replace(version, copy=copy if share else None, whole=None if case.real else 1)
         read = run(its, model, texts, folder, share=SHARE, single=False)
         write_lines(tokens, texts)
         said = engine(its, "--share", str(SHARE), "write", model, tokens, str(WRITTEN), *out)
@@ -2590,7 +2629,8 @@ def check_copy(version: Version, case: Case, folder: Path) -> bool:
         brought.append(sum(row["copy_mb"] for row in rows))
     good = all(each == ends[0] for each in ends)
     experts = "_exps." in model.read_bytes()[: 1 << 20].decode("latin-1")
-    used = brought[0] == 0 and (not experts or 0 < brought[2] < brought[1])
+    used = brought[0] == 0 and (not experts or brought[-1] > 0)
+    used = used and (not experts or case.real or brought[2] < 0.9 * brought[1])
     print(
         f"    with a copy: {', '.join(f'{each:.1f}' for each in brought)} MB from there,", end=" "
     )
@@ -2611,7 +2651,7 @@ def passes(case: Case, folder: Path, everything: bool) -> bool:
             and check_parts(now, case, folder)
             and (case.real or check_guesses(now, case, folder))
             and check_lent(now, case, folder)
-            and (case.real or check_copy(now, case, folder))
+            and check_copy(now, case, folder)
             and (case.real or check_access(now, case, folder))
             and check_writing(now, case, folder)
             and check_back(now, case, folder)

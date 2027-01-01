@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -14,10 +15,12 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -312,6 +315,34 @@ void test_too_large(const Gguf &file) {
 
 // For a model of 18 GB with 18,432 matrices, and for small ones: whatever part of 8 MB is missing in the copy,
 // one of the places lies in it. And there are not many more than that needs.
+// Who stops a copy may have deleted its file before, and begun another one with the same name.
+void test_another_with_its_name(const Gguf &file) {
+  const auto replace = [](double) {
+    unlink(at("other").c_str());
+    save(at("other"), "another");
+    return false;
+  };
+  unlink(at("other").c_str());
+  assert(!rowhide::write_copy(file, at("other"), 1, replace, 0) && all_of(at("other")) == "another");
+}
+
+// A matrix without weights, but for 2^62 experts
+void test_experts_of_nothing() {
+  bytes = "GGUF";
+  put<uint32_t>(3), put<uint64_t>(2), put<uint64_t>(0);
+  put_text("w"), put<uint32_t>(1), put<uint64_t>(8), put<uint32_t>(0), put<uint64_t>(0);
+  put_text("blk.0.ffn_up_exps.weight"), put<uint32_t>(3), put<uint64_t>(0), put<uint64_t>(1);
+  put<uint64_t>(uint64_t{1} << 62), put<uint32_t>(0), put<uint64_t>(32);
+  while (bytes.size() % 32 != 0) bytes += '\0';
+  save(at("other"), bytes + std::string(32, 'x'));
+  const Gguf file(at("other"));
+  unlink(at("half").c_str());
+  std::promise<bool> done;
+  std::future<bool> comes = done.get_future();
+  std::thread([&] { done.set_value(rowhide::write_copy(file, at("half"), 1, {}, 0)); }).detach();
+  assert(comes.wait_for(std::chrono::seconds(20)) == std::future_status::ready && comes.get());
+}
+
 void test_places() {
   constexpr uint64_t kMost = 8 << 20, kSmall = 64 * 4096;
   for (const uint64_t size : {uint64_t{1'000'003}, uint64_t{4099}, uint64_t{40'000'000}}) {
@@ -357,7 +388,9 @@ int main() {
     test_other_file_later(file, model);
     test_other_files(file, model);
     test_too_large(file);
+    test_another_with_its_name(file);
   }
+  test_experts_of_nothing();
   remove_all();
   std::puts("copy: ok");
 }

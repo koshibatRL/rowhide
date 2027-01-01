@@ -439,8 +439,13 @@ int run(int argc, char **argv) {
     }
     warn_of_memory(needs, share);
     warn_of_pieces(file, share);
-    const std::string mark = rowhide::mark_of_file(file.path());
     rowhide::Weights weights(gpu, file, share, size, copy);
+    // The settings come from the start of the program, and the weights from now. With a copy, they come from a
+    // file that is open since then, even if its name belongs to another one now.
+    const std::string mark = rowhide::mark_of(file.about());
+    if (rowhide::mark_of_file(file.path()) != mark) {
+      throw std::runtime_error(file.path() + " has changed while it was loaded");
+    }
     if (copy != nullptr) say_what_copy_brought(weights);
     weights.cpu = options.cpu;
     Model model(weights, size);
@@ -449,9 +454,6 @@ int run(int argc, char **argv) {
     if (options.keep > 0) {
       const char *const home = std::getenv("HOME");
       if (!home || !*home) throw std::runtime_error("--keep needs the variable HOME");
-      if (rowhide::mark_of_file(file.path()) != mark) {
-        throw std::runtime_error(file.path() + " has changed while it was loaded");
-      }
       room.emplace(std::string(home) + "/Library/Caches/rowhide", options.keep,
                    mark + all_of_program());
     }

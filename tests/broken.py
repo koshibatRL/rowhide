@@ -25,6 +25,7 @@ from __future__ import annotations
 import fcntl
 import json
 import math
+import os
 import random
 import re
 import signal
@@ -43,6 +44,7 @@ from typing import Union
 
 ENGINE = Path(__file__).resolve().parent.parent / "build" / "rowhide"
 LOCK = Path("/tmp/one-model-at-a-time.lock")  # see wait_for_turn() in main.cpp
+DATE = 1_700_000_000_000_000_000  # of a file, in nanoseconds
 SECONDS = 20
 AT_ONCE = 2  # engines; each compiles its kernels, and many at once bring the computer to its knees
 WRITTEN = 5  # tokens
@@ -940,6 +942,49 @@ def lost_ends(folder: Path) -> Iterator[tuple[str, str]]:
             )
 
 
+def changed_models(folder: Path) -> Iterator[tuple[str, str]]:
+    """Another model of the same size gets the name of the first one while the engine waits for its
+    turn. It must not calculate with the settings of one and the weights of the other, nor keep the
+    states of one for the other."""
+    path, copy, home = folder / "first.gguf", folder / "first.copy", folder / "home"
+    data = gguf(tiny("lfm2moe"))
+    other = data[:-1000] + bytes(1000)
+    home.mkdir()
+    ways: list[list[str | Path]] = [[], ["--copy", copy]]
+    for options in ways:
+        path.write_bytes(data)
+        # so that the copy takes it for the same model without a look at all of it
+        os.utime(path, ns=(DATE, DATE))
+        copy.unlink(missing_ok=True)
+        if (made := ask([ENGINE, "copy", path, copy])).code != 0:
+            yield "a copy of the first model", f"has code {made.code} and says {made.error!r}"
+        with LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                [ENGINE, "--keep", "1", *options, "ask", path, "ab(c", str(ANSWER)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=os.environ | {"HOME": str(home)},
+            ) as p:
+                assert p.stderr is not None
+                while (line := p.stderr.readline()) and not line.startswith("waiting until"):
+                    pass
+                (folder / "next").write_bytes(other)
+                (folder / "next").replace(path)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                watch = threading.Timer(900, p.kill)
+                watch.start()
+                said = p.stderr.read().strip()
+                watch.cancel()
+        kept = [each.name for each in home.rglob("*") if each.is_file()]
+        if p.returncode != 1 or "has changed while it was loaded" not in said or kept:
+            yield (
+                f"another model gets the name, {'with' if options else 'without'} a copy",
+                f"has code {p.returncode}, says {said!r} and keeps {kept}",
+            )
+
+
 def main() -> int:
     some = sys.argv[1] if len(sys.argv) > 1 else ""
     kinds = {
@@ -963,7 +1008,15 @@ def main() -> int:
             faults = list(pool.map(lambda way: fault(run(way, folder)), ways))
         others = [
             each
-            for find in (wrong_commands, copies, stopped_copies, half_tidy, wrong_shares, lost_ends)
+            for find in (
+                wrong_commands,
+                copies,
+                stopped_copies,
+                half_tidy,
+                wrong_shares,
+                lost_ends,
+                changed_models,
+            )
             if some in find.__name__
             for each in find(folder)
         ]

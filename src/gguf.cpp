@@ -86,7 +86,7 @@ size_t row_bytes(Format format, int64_t weights) {
 
 Gguf::Gguf(const std::string &path) : path_(path) {
   const File file(path, O_RDONLY);
-  size_ = file.size();
+  about_ = file.about, size_ = file.size();
   try {
     Cursor cursor(file, head_);
     if (cursor.take<uint32_t>() != 0x46554747) throw std::runtime_error("not a GGUF file");

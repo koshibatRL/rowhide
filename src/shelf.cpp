@@ -125,12 +125,16 @@ std::runtime_error cannot(const std::string &what, const std::string &path) {
 
 }  // namespace
 
+std::string mark_of(const struct stat &about) {
+  // A file with another content has at least another time. A copy counts as another file, too.
+  return std::to_string(about.st_ino) + " " + std::to_string(about.st_size) + " " +
+         std::to_string(about.st_mtimespec.tv_sec) + " " + std::to_string(about.st_mtimespec.tv_nsec);
+}
+
 std::string mark_of_file(const std::string &path) {
   struct stat info;
   if (stat(path.c_str(), &info) != 0) throw cannot("read", path);
-  // A file with another content has at least another time. A copy counts as another file, too.
-  return std::to_string(info.st_ino) + " " + std::to_string(info.st_size) + " " +
-         std::to_string(info.st_mtimespec.tv_sec) + " " + std::to_string(info.st_mtimespec.tv_nsec);
+  return mark_of(info);
 }
 
 Shelf::Shelf(const std::string &folder, uint64_t most, const std::string &mark)

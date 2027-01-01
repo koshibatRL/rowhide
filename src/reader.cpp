@@ -317,8 +317,12 @@ void Reader::read(const Piece &piece, Pending &pending, bool urgent) {
   }
   size_t front = 0;  // for the copy
   uint64_t place = 0;
-  if (const uint64_t there = work.in_copy(piece.offset, place); there > 0 && piece.bytes >= work.setup.divided) {
-    front = static_cast<size_t>(static_cast<double>(piece.bytes) * work.share.load(std::memory_order_relaxed));
+  const uint64_t there = work.in_copy(piece.offset, place);
+  const double share = work.share.load(std::memory_order_relaxed);
+  if (share >= 1 && there >= piece.bytes) {
+    front = piece.bytes;  // not even the end of a block for the file, which is much slower
+  } else if (there > 0 && piece.bytes >= work.setup.divided) {
+    front = static_cast<size_t>(static_cast<double>(piece.bytes) * share);
     // ends with a block, so that the two do not need the same one
     const uint64_t end = std::min(piece.offset + front, piece.offset + there) / kBlock * kBlock;
     front = end > piece.offset ? static_cast<size_t>(end - piece.offset) : 0;

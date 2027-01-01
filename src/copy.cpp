@@ -73,7 +73,7 @@ std::vector<Copy::Run> runs_for(const Gguf &file, double share) {
   for (const Tensor *tensor : sorted) {
     const bool experts = tensor->name.find("_exps.") != std::string::npos && tensor->shape[2] > 0;
     const uint64_t count = experts ? static_cast<uint64_t>(tensor->shape[2]) : 1, bytes = tensor->bytes / count;
-    for (uint64_t i = 0; i < count; i++) {
+    for (uint64_t i = 0; bytes > 0 && i < count; i++) {  // a broken file can have any count of nothing
       const uint64_t begin = tensor->offset + i * bytes;
       uint64_t end = begin + bytes;
       if (share < 1) end = (begin + static_cast<uint64_t>(share * static_cast<double>(bytes))) / kBlock * kBlock;
@@ -139,12 +139,14 @@ bool write_copy(const Gguf &file, const std::string &path, double share,
   const File copy = new_file(path);
   bool complete = false;
   struct End {  // whatever happens
-    const std::string &path;
+    const File &copy;
     const bool &complete;
     ~End() {
-      if (!complete) unlink(path.c_str());
+      struct stat ours {}, there {};  // somebody may have deleted ours and begun another one with this name
+      if (complete || fstat(copy.id, &ours) != 0 || lstat(copy.path.c_str(), &there) != 0) return;
+      if (ours.st_ino == there.st_ino && ours.st_dev == there.st_dev) unlink(copy.path.c_str());
     }
-  } const end{path, complete};
+  } const end{copy, complete};
 
   struct statfs disk {};
   if (fstatfs(copy.id, &disk) != 0) throw cannot("look at the SSD of", path);
@@ -231,7 +233,8 @@ Copy find_copy(const Gguf &file, const std::string &path) {
   // To compare all takes too long for each start. Some places show another model, and a part that is missing,
   // but not a change of a single expert. For that, there is the date.
   if (head.date != date_of(model.about)) {
-    std::fprintf(stderr, "the model has another date than when it was copied, so first, all of it is compared\n");
+    std::fprintf(stderr, "the model has another date than when it was copied, so first, all of it is compared. "
+                 "A new copy would not need that\n");
     for_all_parts(found.runs, check);
     return found;
   }

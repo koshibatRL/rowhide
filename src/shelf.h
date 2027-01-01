@@ -4,6 +4,8 @@
 // their first blocks, and no file ever changes.
 #pragma once
 
+#include <sys/stat.h>
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -15,6 +17,7 @@
 namespace rowhide {
 
 // Changes with the file
+std::string mark_of(const struct stat &about);
 std::string mark_of_file(const std::string &path);  // throws std::runtime_error
 
 class Shelf {
