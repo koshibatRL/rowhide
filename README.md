@@ -68,14 +68,14 @@ If your SSD is nearly full, macOS may put such a file into many small gaps. Mine
 build/rowhide tidy Qwen3-30B-A3B-Q4_K_M.gguf
 ```
 
-With a second SSD, Rowhide can read from both at once. This is for models whose experts don't all fit into memory. I've only tried it with a copy on the same SSD so far, so I don't know yet if it's faster. Here, `NAME` is the second SSD. The first command writes a copy of the model there, which needs as much space as the model, and compares the two. The second command uses the copy:
+With a second SSD, Rowhide can read from both at once. This is for models whose experts don't all fit into memory. I've only tried it with a copy on the same SSD so far, so I don't know yet if it's faster. Here, `NAME` is the second SSD. The first command copies the model there and checks the copy. It needs as much space as the model. The second command uses the copy:
 
 ```bash
 build/rowhide copy Qwen3-30B-A3B-Q4_K_M.gguf /Volumes/NAME
 build/rowhide --copy /Volumes/NAME/Qwen3-30B-A3B-Q4_K_M.gguf.copy ask Qwen3-30B-A3B-Q4_K_M.gguf "Why is the sky blue?"
 ```
 
-The answers stay the same. If the copy can't be read any more, for example because you pull the second SSD out, Rowhide goes on with the first one.
+The answers stay the same. If the copy can't be read any more, Rowhide goes on with the original.
 
 For a conversation, use `chat`. It reads one question per line and remembers the ones before:
 
@@ -158,7 +158,7 @@ macOS likes to keep a copy of files in spare memory. When experts were on the SS
 python3 bench/speed.py path/to/llama-server Qwen3-30B-A3B-Q4_K_M.gguf 0.45 0.25
 ```
 
-The tables are from commits d47c934 and a4a1d05, which have the same engine. I haven't measured them again since then, but three things have changed. The GPU code for attention splits its work differently, so the GPU driver takes 0.1 to 0.2 GB less for itself. In smaller trials, a token took between 2% less and 1% more time after that, as long as enough memory was left for macOS. I also rewrote the part that reads from the SSD, so that it can use two. With one SSD, a token of Qwen3-30B-A3B took between 2% less and 1% more time after that. And I corrected a mistake: rounding sometimes swapped two almost equal experts of MiniCPM5, in 7 of 4,482 choices in one text.
+The tables are from commits d47c934 and a4a1d05, which have the same engine. I haven't measured them again since then, but three things have changed. The GPU code for attention splits its work differently, so the GPU driver takes 0.1 to 0.2 GB less for itself. In smaller trials, a token took between 2% less and 1% more time than before, as long as enough memory was left for macOS. I also rewrote the part that reads from the SSD, so that it can use two SSDs. With one, decode with Qwen3-30B-A3B took between 2% less and 1% more time than before. And I corrected a mistake: because of rounding, MiniCPM5 sometimes got the wrong one of two almost equal experts, in 7 of 4,482 choices in one text.
 
 Every single time behind the tables is in [bench](bench), and those of the runs that they don't use are in [bench/other-runs](bench/other-runs). The times of the day before are in commit 4171124.
 
@@ -168,7 +168,7 @@ A slow second program, also mine, calculates the same model in double precision,
 
 At a few tokens, the tiny differences that come from rounding grow from layer to layer. There, the tests allow a larger difference. One such token of Qwen3-30B-A3B failed all the same. I found no mistake in the engine, but I can't rule one out. I then made the limit wider, although I had decided before not to. The [log](docs/log.md) says why, and what a separate Claude agent found when it checked that.
 
-`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` compares a real model. With my three, that took 26 to 125 minutes while other tests were running. I did it with slightly older versions. For four texts, each read in three ways, this one gives the same results as those, to the last bit.
+`make check` runs the tests with tiny models that it makes itself. `python3 tests/gate.py MODEL.gguf` checks a real model, and needs free space for a quarter of it. With my three, that took 26 to 125 minutes while other tests were running. I did that with slightly older versions. For four texts, each read in three ways, all three models still give the same results, to the last bit.
 
 ## More
 
