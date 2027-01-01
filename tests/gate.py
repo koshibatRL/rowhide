@@ -1798,8 +1798,8 @@ MUTANTS = [
     ),
     Mutant(
         "what is not complete stays there",
-        "if (!complete) unlink(path.c_str());",
-        "",
+        "unlink(copy.path.c_str());",
+        "{}",
         "copy.cpp",
         "build/test_copy",
     ),
